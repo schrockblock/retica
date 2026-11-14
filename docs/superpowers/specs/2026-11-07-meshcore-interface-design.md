@@ -504,6 +504,10 @@ Until lane E passes, the MeshCore section is compiled out of Release builds (`#i
 (My call: nothing in this stack has run on a MeshCore radio, including the code being moved.) Removing the gate
 is the last commit of lane E.
 
+**Gate removed 2026-11-13 at the user's request, ahead of lane E.** MeshCore now ships in Release builds, still
+under the "Experimental" header. Lane E is NOT done: the §8 hardware checklist has not been run and the aggregate
+caps are still pre-hardware estimates.
+
 ## 8. Testing
 
 - **A:** existing MeshCore tests move with the code (56 `@Test`s; frame and mock-transport tests move cleanly,

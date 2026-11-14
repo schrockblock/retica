@@ -3,6 +3,9 @@
 **Date:** 2026-11-08
 **Status:** written without a question round, at the user's request; every open question was decided by the
 controller and is listed in §10 for the user to check
+**Lane E (hardware): DONE 2026-11-13.** The user confirmed the RNode works on hardware and the Release gate (§7) was
+removed in ReTiCAMsgr the same day. No checklist results were recorded here: the §8 items lane E was to measure
+(firmware queue drops, the post-subscribe settle delay, the response-driven handshake) have no written numbers.
 **Repos:** `pods/RNodeKit` (new), `pods/ReTiCA`, `apps/ReTiCAMsgr`
 **Modelled on:** `2026-11-07-meshcore-interface-design.md` (this directory) and, through it,
 `2026-10-16-meshtastic-interface-design.md`. Their contracts, stop semantics, FCB scan rules and slow-link timing (the
@@ -548,6 +551,9 @@ Until lane E passes, the RNode Settings section (with its "Choose radio…" butt
 Release builds with `#if DEBUG`, and `chooseRNodeRadioTapped` does nothing while the gate is off, through an `RNodeReleaseGate.isCompiledIn` value logic reads as `AppFeature.State.rnodeAvailable`, the
 pattern of `MeshCoreReleaseGate`. Stale defaults can't start a slot in Release, because `rnodeWillDial` requires
 `rnodeAvailable`. Removing the gate is lane E's last commit.
+
+**Removed 2026-11-13.** `RNodeReleaseGate.isCompiledIn` is now constant true and the `#if DEBUG` sites are gone, so
+RNode ships in Release builds. `rnodeAvailable` stays on the state so tests can turn the radio off.
 
 ## 8. Testing
 
