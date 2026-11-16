@@ -41,9 +41,12 @@ public struct AutoInterface {
         var ownAddresses: Set<String> = []
         /// NICs whose multicast join failed this session (spec R11): not re-adopted while present.
         var skippedNICs: Set<String> = []
-        var sessionStart: Date?
-        /// A send failed with an errno that local-network denial produces (spec §8.4).
-        var deniedSendSeen = false
+        /// Our own multicast echo arrived this session: the local network is plainly allowed. Kept
+        /// when a NIC is adopted anew (its own `firstEcho` starts again at nil).
+        public internal(set) var echoHeard = false
+        /// The current unbroken run of announces that failed with a denial errno (spec §8.4), nil
+        /// when the latest announce did not.
+        var deniedRun: DeniedRun?
         var localNetworkDeniedReported = false
         /// `.stop` launched `driver.stop()` and its `.driverStopped` has not arrived. The driver's
         /// `stop()` ends whatever session is live when it runs, so a `run` must not precede it.
@@ -90,6 +93,22 @@ public struct AutoInterface {
         public var lastOutbound: Date
     }
 
+    /// Announces failing one after another with a denial errno: when the run began and its latest
+    /// failure. Two failures further apart than `deniedRunMaxGap` are two runs.
+    struct DeniedRun: Equatable, Sendable {
+        var since: Date
+        var last: Date
+    }
+
+    /// What one announce send says about local-network denial.
+    public enum AnnounceOutcome: Equatable, Sendable {
+        case sent
+        /// Failed with one of `deniedErrnos`.
+        case denied
+        /// Failed some other way (the NIC was unbound meanwhile): says nothing either way.
+        case failedOtherwise
+    }
+
     struct MIFEntry: Equatable, Sendable {
         var hash: Data
         var time: Date
@@ -105,9 +124,8 @@ public struct AutoInterface {
         case socketEvent(AutoSocketEvent)
         /// The 1.92 s initial peering wait passed (`AI:353-356`). Internal.
         case peeringWaitElapsed
-        /// A send failed with a local-network-denial errno (spec §8.4). Internal.
-        /// `generation` is the epoch the send was issued in. Internal.
-        case sendFailed(errno: Int32, generation: Int)
+        /// One announce send returned (spec §8.4). `generation` is the epoch it was issued in. Internal.
+        case announceReturned(AnnounceOutcome, generation: Int)
         /// `driver.stop()` returned: a deferred `.start` may now run. Internal.
         case driverStopped
         case delegate(Delegate)
@@ -142,7 +160,11 @@ public struct AutoInterface {
     private enum CancelID: Hashable { case stream, announce, peerJob, peeringWait }
 
     /// Send errors that local-network denial or a missing multicast entitlement produce (spec §8.4).
+    /// A network that is still coming up produces the same ones, so one of them alone proves nothing.
     static let deniedErrnos: Set<Int32> = [EHOSTUNREACH, ENETUNREACH, EPERM]
+    /// Two denied announces further apart than this belong to different runs: announces go out every
+    /// 1.6 s, so a longer silence means none were sent (no NIC, or a NIC that was down).
+    static let deniedRunMaxGap: TimeInterval = 2 * AutoInterfaceWire.announceInterval
 
     public init() {}
 
@@ -206,7 +228,8 @@ public struct AutoInterface {
                 return .run { [driver] send in
                     for s in sends {
                         guard epoch.current == generation else { return }
-                        await Self.report(await driver.sendMulticast(s.nic, s.token, port), generation, send)
+                        let outcome = Self.outcome(await driver.sendMulticast(s.nic, s.token, port))
+                        await send(.announceReturned(outcome, generation: generation))
                     }
                 }
 
@@ -222,16 +245,31 @@ public struct AutoInterface {
                 guard isLive(state), let peer = state.peers[addr] else { return .none }
                 let port = state.config.dataPort
                 let epoch = state.epoch, generation = epoch.current
-                return .run { [driver] send in
+                // The result is not evidence of denial: a peer that left fails the same way.
+                return .run { [driver] _ in
                     guard epoch.current == generation else { return }
-                    await Self.report(await driver.sendUnicast(addr, peer.index, port, data), generation, send)
+                    _ = await driver.sendUnicast(addr, peer.index, port, data)
                 }
 
-            case let .sendFailed(_, generation):
+            case let .announceReturned(outcome, generation):
                 // A send of an earlier session (its effect is not cancellable) must not mark this one.
                 guard isLive(state), generation == state.epoch.current else { return .none }
-                state.deniedSendSeen = true
-                return checkLocalNetworkDenied(&state, now: date.now)
+                let now = date.now
+                switch outcome {
+                case .sent:
+                    // Denial fails every announce, so one that went out ends the run.
+                    state.deniedRun = nil
+                    return .none
+                case .failedOtherwise:
+                    return .none
+                case .denied:
+                    if let run = state.deniedRun, now.timeIntervalSince(run.last) <= Self.deniedRunMaxGap {
+                        state.deniedRun?.last = now
+                    } else {
+                        state.deniedRun = DeniedRun(since: now, last: now)
+                    }
+                    return checkLocalNetworkDenied(&state, now: now)
+                }
 
             case .delegate:
                 return .none
@@ -247,14 +285,14 @@ public struct AutoInterface {
     /// announce (at once, then every 1.6 s), peer-job (every 4.0 s) and 1.92 s accept timers.
     private func startSession(_ state: inout State) -> Effect<Action> {
         let now = date.now
-        state.sessionStart = now
         state.accepting = false
         state.peers = [:]
         state.mif = []
         state.nics = [:]
         state.ownAddresses = []
         state.skippedNICs = []
-        state.deniedSendSeen = false
+        state.echoHeard = false
+        state.deniedRun = nil
         state.localNetworkDeniedReported = false
         var bindings: [AutoBinding] = []
         for nic in driver.interfaces() where state.config.isEligible(nicName: nic.name) {
@@ -383,6 +421,7 @@ public struct AutoInterface {
         // Echo: our own address. It belongs to the NIC whose adopted address it is, whichever NIC
         // it arrived on, and it never creates a peer (`AI:527-537`).
         if state.ownAddresses.contains(src) || state.nics.values.contains(where: { $0.linkLocal == src }) {
+            state.echoHeard = true
             if let name = state.nics.first(where: { $0.value.linkLocal == src })?.key {
                 state.nics[name]?.lastEcho = now
                 if state.nics[name]?.firstEcho == nil { state.nics[name]?.firstEcho = now }
@@ -458,10 +497,10 @@ public struct AutoInterface {
         if !reverse.isEmpty {
             let port = state.config.unicastDiscoveryPort
             let epoch = state.epoch, generation = epoch.current
-            effects.append(.run { [driver, reverse] send in
+            effects.append(.run { [driver, reverse] _ in
                 for r in reverse {
                     guard epoch.current == generation else { return }
-                    await Self.report(await driver.sendUnicast(r.addr, r.index, port, r.token), generation, send)
+                    _ = await driver.sendUnicast(r.addr, r.index, port, r.token)
                 }
             })
         }
@@ -489,7 +528,6 @@ public struct AutoInterface {
             }
             state.nics[name] = nic
         }
-        effects.append(checkLocalNetworkDenied(&state, now: now))
         return .merge(effects)
     }
 
@@ -574,23 +612,24 @@ public struct AutoInterface {
         return .none
     }
 
-    /// Spec §8.4: denied-class send errors and no echo on any NIC 6.5 s into the session. Only NICs
-    /// with no failed plane count as evidence: one that is down announces nothing, so its silence
-    /// proves nothing (any echo, from any NIC, still disproves denial).
+    /// Spec §8.4: every announce for more than 6.5 s has failed with a denial errno, and no echo has
+    /// arrived this session. Called when a denied announce returns, so the run is current. A single
+    /// such error is not enough: a network coming up (Wi-Fi joining, an address still tentative, a
+    /// NIC adopted anew) fails a few sends the same way and then works. An echo at any time in the
+    /// session disproves denial, even one heard by a NIC that has since been adopted anew.
     private func checkLocalNetworkDenied(_ state: inout State, now: Date) -> Effect<Action> {
-        guard state.deniedSendSeen, !state.localNetworkDeniedReported, let start = state.sessionStart,
-              now.timeIntervalSince(start) > AutoInterfaceWire.multicastEchoTimeout,
-              state.nics.values.contains(where: { $0.failed.isEmpty }),
-              !state.nics.values.contains(where: { $0.firstEcho != nil }) else { return .none }
+        guard let run = state.deniedRun, !state.localNetworkDeniedReported, !state.echoHeard,
+              now.timeIntervalSince(run.since) > AutoInterfaceWire.multicastEchoTimeout else { return .none }
         state.localNetworkDeniedReported = true
         return .send(.delegate(.localNetworkDenied))
     }
 
     // MARK: Helpers
 
-    private static func report(_ result: AutoSendResult, _ generation: Int, _ send: Send<Action>) async {
-        if case let .failed(errno) = result, deniedErrnos.contains(errno) {
-            await send(.sendFailed(errno: errno, generation: generation))
+    static func outcome(_ result: AutoSendResult) -> AnnounceOutcome {
+        switch result {
+        case .sent: .sent
+        case let .failed(errno): deniedErrnos.contains(errno) ? .denied : .failedOtherwise
         }
     }
 

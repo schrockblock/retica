@@ -347,8 +347,8 @@ Actions and behaviour, numbered to match §4:
    with a vanished NIC) is reported in ONE `.peersRemoved(addrs:)`, emitted first (final-review fix
    M1: one delegate per peer let each host arm see the others still registered, so the shared
    maintenance loop never stopped when the last two left together).
-6. `.send(addr:data:)`: `sendUnicast(addr, peer.index, dataPort, data)`. `.failed(EHOSTUNREACH |
-   ENETUNREACH | EPERM)` feeds §8.4.
+6. `.send(addr:data:)`: `sendUnicast(addr, peer.index, dataPort, data)`. Its result is not evidence
+   for §8.4 (changed 2026-11-15): a peer that left fails with the same errnos. Only announces are.
 7. `.stop`: invalidate the epoch, cancel every timer and the stream, `driver.stop()`, clear peers, the
    ring and `accepting`. Peer deregistration happens in the container (§5.7), from its own map, the way
    `.tcpServer(.interface(.stop))` does it (`TransportEndpoint.swift:397-398`).
@@ -550,6 +550,24 @@ Host B config (`/tmp/rns-auto/config`):
    Do not tear down. The next foreground restart picks up a grant. The app shows an alert that points
    to Settings › Privacy › Local Network. It must not hang `connection = .connecting`: exclude a
    denied auto slot from `somethingWillDial`.
+
+   **Changed 2026-11-15 (false alarms on a device with the permission granted).** The first rule
+   latched a single denied-class send error for the whole session and measured the 6.5 s from the
+   session's start. A network coming up produces the same errnos for a few sends (Wi-Fi joining, a
+   NIC adopted anew after Wi-Fi dropped, an address still tentative), and so does a send to a peer
+   that left. Any of those, in a session with no echo on a currently adopted NIC, reported a denial
+   at once. The rule is now:
+   - Only announce (multicast) sends are evidence.
+   - `.localNetworkDenied` needs an unbroken run of denied announces lasting more than 6.5 s. An
+     announce that goes out ends the run. Two failures more than 3.2 s apart (two announce
+     intervals: none were sent in between) are two runs.
+   - An echo at any time in the session (`State.echoHeard`) disproves denial, including one heard
+     by a NIC that has since been adopted anew.
+
+   Still indistinguishable in the library: the system prompt waiting for an answer for more than
+   6.5 s, and a network that fails every announce for more than 6.5 s before it works. For both the
+   app takes its alert down when the first echo arrives (`presentedLocalNetworkAlert`). The errnos
+   themselves are still unchecked on a device.
 5. **Background**: there is no background mode for UDP, and the app has only BLE and remote-notification
    modes (`Info.plist:9-14`). Stop on `.backgrounded`: the remote side evicts us after 22–26 s anyway,
    and sockets can be reclaimed while suspended. On `.foregrounded`, start fresh: rebind, re-announce,

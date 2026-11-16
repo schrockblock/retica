@@ -402,24 +402,24 @@ import ComposableArchitecture
         await h.finish()
     }
 
-    @Test func aDownNICIsNoEvidenceOfLocalNetworkDenial() async {
+    /// A down NIC announces nothing, so the run of denied announces stops while it is down. The
+    /// announces that failed before the gap do not count toward the 6.5 s after it.
+    @Test func aRunOfDeniedAnnouncesInterruptedByADownNICStartsOver() async {
         let h = AutoHarness(nics: [autoEn0])
-        h.unicastResult.setValue(.failed(errno: EHOSTUNREACH))
+        h.multicastResult.setValue(.failed(errno: EHOSTUNREACH))
         await h.startAndAccept()
         await h.store.send(.socketEvent(.bound(nic: "en0")))
-        await h.discovery(autoEn0, from: "fe80::aa")
-        await h.advance(to: 2)
+        await h.advance(to: 5)                          // announces at 0, 1.6, 3.2, 4.8 failed
         await h.store.send(.socketEvent(.readFailed(nic: "en0", plane: .data, errno: EBADF)))
-        await h.store.send(.send(addr: "fe80::aa", data: blob("denied")))      // fails EHOSTUNREACH
         await h.advance(to: 12)
-        #expect(h.unicasts.count >= 1)
-        #expect(!h.delegates.value.contains(.localNetworkDenied), "only a down NIC is silent")
+        #expect(!h.delegates.value.contains(.localNetworkDenied), "a down NIC is silent, not denied")
         #expect(!h.delegates.value.contains(.carrierLost(nic: "en0")))
         await h.advance(to: 12.5)
         await h.store.send(.socketEvent(.bound(nic: "en0")))
-        await h.advance(to: 20)
-        #expect(h.delegates.value.filter { $0 == .localNetworkDenied }.count == 1,
-                "once the NIC is up and still hears no echo, the earlier denied send counts")
+        await h.advance(to: 19.5)                       // announces from 12.8 to 19.2: a 6.4 s run
+        #expect(!h.delegates.value.contains(.localNetworkDenied), "the 5 s before the gap were counted")
+        await h.advance(to: 21)                         // 20.8: the run has lasted 8 s
+        #expect(h.delegates.value.filter { $0 == .localNetworkDenied }.count == 1)
         await h.finish()
     }
 
@@ -507,6 +507,67 @@ import ComposableArchitecture
         await b.advance(to: 12)
         #expect(!b.delegates.value.contains(.localNetworkDenied))
         await b.finish()
+    }
+
+    /// The network coming up (Wi-Fi joining, an address still tentative) fails a few announces with
+    /// the same errno as a denial. Announces that then succeed end the run: denial fails every one.
+    @Test func aRunOfDeniedAnnouncesThatEndsIsNotDenial() async {
+        let h = AutoHarness()
+        h.multicastResult.setValue(.failed(errno: EHOSTUNREACH))
+        await h.store.send(.start)
+        await h.advance(to: 4)                          // announces at 0, 1.6, 3.2 failed
+        h.multicastResult.setValue(.sent)
+        await h.advance(to: 20)                         // they succeed from 4.8 on, with no echo
+        #expect(!h.delegates.value.contains(.localNetworkDenied), "\(h.delegates.value)")
+        await h.finish()
+    }
+
+    /// An echo proves the permission for the whole session. A NIC that leaves and comes back (Wi-Fi
+    /// dropping) is adopted anew with no echo of its own, and its first announces may fail.
+    @Test func deniedAnnouncesAfterAnEchoThisSessionAreNotDenial() async {
+        let h = AutoHarness(nics: [autoEn0])
+        await h.startAndAccept()
+        await h.store.send(.socketEvent(.bound(nic: "en0")))
+        await h.discovery(autoEn0, from: "fe80::1")     // our own echo
+        #expect(h.store.state.echoHeard)
+        h.nics.setValue([])
+        await h.advance(to: 4)
+        #expect(h.store.state.nics.isEmpty)
+        h.nics.setValue([autoEn0])
+        h.multicastResult.setValue(.failed(errno: EHOSTUNREACH))
+        await h.advance(to: 8)
+        #expect(h.store.state.nics["en0"] != nil)
+        #expect(h.store.state.nics["en0"]?.firstEcho == nil, "adopted anew")
+        await h.advance(to: 24)
+        #expect(!h.delegates.value.contains(.localNetworkDenied), "\(h.delegates.value)")
+        await h.finish()
+    }
+
+    /// A peer that left the network answers `EHOSTUNREACH` too. Only announces are evidence.
+    @Test func aFailedSendToAPeerIsNotEvidenceOfDenial() async {
+        let h = AutoHarness(nics: [autoEn0])
+        h.unicastResult.setValue(.failed(errno: EHOSTUNREACH))
+        await h.startAndAccept()
+        await h.store.send(.socketEvent(.bound(nic: "en0")))
+        await h.discovery(autoEn0, from: "fe80::aa")
+        await h.store.send(.send(addr: "fe80::aa", data: blob("gone")))
+        await h.advance(to: 12)                         // reverse announces to the peer fail as well
+        #expect(h.unicasts.count >= 2)
+        #expect(!h.delegates.value.contains(.localNetworkDenied), "\(h.delegates.value)")
+        await h.finish()
+    }
+
+    @Test func aNewSessionForgetsTheEcho() async {
+        let h = AutoHarness(nics: [autoEn0])
+        await h.startAndAccept()
+        await h.discovery(autoEn0, from: "fe80::1")
+        #expect(h.store.state.echoHeard)
+        await h.store.send(.stop)
+        for _ in 0..<200 where !h.store.state.isIdle { await h.settle() }
+        await h.store.send(.start)
+        await h.settle()
+        #expect(!h.store.state.echoHeard)
+        await h.finish()
     }
 
     // MARK: §7.2.9 / Review Focus 3 stop
