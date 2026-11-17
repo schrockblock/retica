@@ -180,6 +180,64 @@ private func makeAnnouncePacket(identity: Identity, appName: String, aspects: [S
     #expect(store.state.learned[destHash]?.interfaceID == tcp)
 }
 
+/// A hub's `PATH_RESPONSE` for a path we asked about. Transports answer a path request by resending
+/// the announce they cached (RNS Transport.py:928), so the answer carries the random blob of the very
+/// announce our route came from.
+private func hubPathResponse(replaying originalRaw: Data, hops: UInt8) -> Data {
+    let orig = Packet(raw: originalRaw)!
+    let p = Packet(headerType: .header2, packetType: .announce, transportType: .transport,
+                   destinationType: orig.destinationType, context: .pathResponse,
+                   contextFlag: orig.contextFlag, hops: hops, destinationHash: orig.destinationHash,
+                   transportId: Data(repeating: 0x77, count: 16), payload: orig.payload)
+    return try! p.packed()
+}
+
+/// The hub's answer to a path request is the announce we learned the route from, replayed as a
+/// path response. The route is live and unchanged, so nothing is adopted or relayed, but the answer
+/// is still reported as a learned path: it is the network vouching for the route again, and the
+/// router that asked (parked after a link failure) waits for exactly that report. Seen on two
+/// devices (2026-11-17): without it, every answer was a dropped replay and the propagation node
+/// stayed unreachable until its next announce, six hours later.
+@Test @MainActor func aPathResponseReplayingASeenAnnounceOverALiveRouteReportsThePathAgain() async {
+    let id = Identity()
+    let tcp = InterfaceID("tcp:hub")
+    let (announce, destHash) = makeAnnouncePacket(identity: id, appName: "app", aspects: [], hops: 1,
+                                                  emitted: 100, appData: Data("meta".utf8))
+    let store = TestStore(initialState: Transport.State()) { Transport() }
+    store.exhaustivity = .off
+    await store.send(.interfaceConnected(tcp))
+    await store.send(.received(tcp, announce))
+    await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 1)))
+    let before = store.state.learned[destHash]
+
+    await store.send(.received(tcp, hubPathResponse(replaying: announce, hops: 2)))
+    await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 2)))
+    await store.receive(.delegate(.announceReceived(destinationHash: destHash, hops: 2, isPathResponse: true,
+                                                     appData: Data("meta".utf8))))
+    store.exhaustivity = .on
+    #expect(store.state.learned[destHash] == before, "the live route is kept as it was")
+    #expect(store.state.announceTable[destHash] == nil)
+}
+
+/// The same replay WITHOUT the path-response context is a peer re-broadcast of an announce we hold,
+/// and stays a silent replay: no path report, no change.
+@Test @MainActor func aPlainReplayOfASeenAnnounceOverALiveRouteReportsNothing() async {
+    let id = Identity()
+    let tcp = InterfaceID("tcp:hub")
+    let (announce, destHash) = makeAnnouncePacket(identity: id, appName: "app", aspects: [], hops: 1, emitted: 100)
+    let store = TestStore(initialState: Transport.State()) { Transport() }
+    store.exhaustivity = .off
+    await store.send(.interfaceConnected(tcp))
+    await store.send(.received(tcp, announce))
+    await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 1)))
+    await store.receive { if case .delegate(.announceReceived) = $0 { return true }; return false }
+    let before = store.state.learned[destHash]
+
+    await store.send(.received(tcp, peerRebroadcast(of: announce, hops: 2)))
+    #expect(store.state.learned[destHash] == before)
+    store.exhaustivity = .on   // a path report for the replay would now fail at cleanup
+}
+
 @Test @MainActor func olderAnnounceDoesNotReplaceARouteWhoseInterfaceIsStillConnected() async {
     let id = Identity()
     let radio = InterfaceID("meshtastic:radio")

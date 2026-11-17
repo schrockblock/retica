@@ -1486,6 +1486,24 @@ public struct Transport {
                                                                   isPathResponse: packet.context == .pathResponse,
                                                                   appData: parsed.appData))))
                         }
+                        // A path response for a route we hold on a live interface: a transport answers
+                        // a path request by resending the announce it cached (RNS Transport.py:928),
+                        // so the answer to OUR request carries the blob our route came from. The route
+                        // is kept as it is, and nothing is relayed, but the answer is still reported:
+                        // whoever asked (the router, parked after a link failure with the route
+                        // dropped from its own table) waits for `.pathLearned` and nothing else, and
+                        // the answer is the network standing by the route. Reference needs none of
+                        // this because `has_path` never dropped the entry. Without it the park ran
+                        // out on every send for hours (two devices, 2026-11-17), until the
+                        // destination's next fresh announce.
+                        if packet.context == .pathResponse, state.reachableLearned(packet.destinationHash) != nil {
+                            return .concatenate(
+                                .send(.delegate(.pathLearned(destinationHash: packet.destinationHash,
+                                                             hops: packet.hops))),
+                                .send(.delegate(.announceReceived(destinationHash: packet.destinationHash,
+                                                                  hops: packet.hops, isPathResponse: true,
+                                                                  appData: parsed.appData))))
+                        }
                         // REPLAY. A peer/downstream re-broadcast of an announce we are holding is a
                         // same-blob replay. Collaborative suppression: cancel our pending RETRY once
                         // neighbours have propagated it (RNS Transport.py:1774-1791).

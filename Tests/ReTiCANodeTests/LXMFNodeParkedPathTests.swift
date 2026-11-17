@@ -33,6 +33,28 @@ private func route(to peer: Identity) -> [Data: LearnedDestination] {
                                      nextHop: dest, announceEmitted: 0, learnedAt: Date(timeIntervalSince1970: 0))]
 }
 
+/// The announce a peer's `lxmf.delivery` destination emits, heard directly (hops 0).
+private func deliveryAnnounce(of peer: Identity) -> Data {
+    let dest = Destination(kind: .single, direction: .in, appName: LXMessage.appName,
+                           aspects: LXMessage.deliveryAspects, identity: peer)!
+    let randomHash = Announce.randomHash(now: 1_700_000_000, randomPrefix: Data(repeating: 0x02, count: 5))
+    let payload = Announce.buildPayload(identity: peer, destinationHash: dest.hash, nameHash: dest.nameHash,
+                                        randomHash: randomHash,
+                                        appData: LXMFAnnounceData.pack(displayName: "Peer", stampCost: nil))
+    return try! Packet.announce(from: dest, payload: payload).packed()
+}
+
+/// A hub's answer to a path request: the announce it cached, resent as a path response one hop on
+/// (RNS Transport.py:928). Same payload, so the same random blob the route was learned from.
+private func hubPathResponse(replaying originalRaw: Data) -> Data {
+    let orig = Packet(raw: originalRaw)!
+    let p = Packet(headerType: .header2, packetType: .announce, transportType: .transport,
+                   destinationType: orig.destinationType, context: .pathResponse,
+                   contextFlag: orig.contextFlag, hops: 1, destinationHash: orig.destinationHash,
+                   transportId: Data(repeating: 0x77, count: 16), payload: orig.payload)
+    return try! p.packed()
+}
+
 /// Hand the router a direct message for `dest`, as `LXMFNode` does after stamping.
 @MainActor
 private func routerSend(_ store: TestStoreOf<LXMFNode>, from me: Identity, to dest: Data) async {
@@ -73,5 +95,29 @@ private func routerSend(_ store: TestStoreOf<LXMFNode>, from me: Identity, to de
         await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
         await store.skipReceivedActions(strict: false)
         #expect(store.state.router.directLinks[dest] == .awaitingPath, "still waiting for a different route")
+    }
+
+    /// The device trace (2026-11-17): a link to the propagation node timed out, the router parked
+    /// and asked for a path, and the hub answered within a second with the announce the route came
+    /// from. That answer is the network standing by the route, so the park ends and the link is
+    /// retried, within the establishment budget. Dropped as a replay instead, the park ran out five
+    /// times per send for hours, until the node's next announce.
+    @Test func aHubsAnswerToTheParksPathRequestReopensTheLink() async {
+        let me = Identity(), peer = Identity(), clock = TestClock()
+        let dest = LXMessage.deliveryHash(identityHash: peer.hash)
+        let announce = deliveryAnnounce(of: peer)
+        let store = makeNode(me, clock)
+        await store.send(.endpoint(.transport(.interfaceConnected(iface, .tcp))))
+        await store.send(.endpoint(.transport(.received(iface, announce))))
+        await store.skipReceivedActions(strict: false)
+        await routerSend(store, from: me, to: dest)
+        #expect(store.state.router.directLinks[dest] == .establishing)
+        await store.send(.endpoint(.delegate(.linkFailed(destinationHash: dest, reason: .establishmentTimedOut))))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.router.directLinks[dest] == .awaitingPath)
+
+        await store.send(.endpoint(.transport(.received(iface, hubPathResponse(replaying: announce)))))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.router.directLinks[dest] == .establishing, "the hub's answer ends the park")
     }
 }
