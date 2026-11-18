@@ -922,6 +922,20 @@ extension Messenger {
     }
 }
 
+extension Messenger {
+    /// Announce `count` times, `Transport.ratchetInterval` + 60 s apart, so the ring gains `count`
+    /// new ratchets. Nobody unplugged hears them.
+    func rotateRatchets(_ count: Int) async {
+        for _ in 0..<count {
+            await world.advance(seconds: Int(Transport.ratchetInterval) + 60, step: 600)
+            await announce()
+        }
+    }
+
+    /// How many ratchets this client keeps (what its last ratchets-changed notice carried).
+    var ratchetRingCount: Int { journal.ratchetRing.value.count }
+}
+
 extension MessagingWorld {
     /// Two clients on `topology`, online and introduced; the relay is online for `.throughRelay`.
     func pair(on topology: Topology, ratchets: Bool = false,
@@ -1029,5 +1043,4 @@ final class RelayHub {
         await world.settle()
         await store.send(.enableRelay(identity))
         await world.settle()
-    }
-}
+    }}
