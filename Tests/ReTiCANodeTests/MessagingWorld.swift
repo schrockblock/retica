@@ -625,10 +625,10 @@ final class MessagingWorld {
 
     /// Let up to `seconds` of virtual time pass, stopping as soon as `done` holds. At each second
     /// the nodes get a moment of real time to finish work they do off the main actor.
-    @discardableResult
     ///
     /// With `promptly`, `done` is also checked between passes of carrying frames, so it can be
     /// caught part-way through an exchange that finishes within one second of virtual time.
+    @discardableResult
     func advance(upTo seconds: Int, promptly: Bool = false, until done: () -> Bool) async -> Bool {
         if await run(until: done, timeout: .milliseconds(50), promptly: promptly) { return true }
         for _ in 0..<seconds {
@@ -757,6 +757,18 @@ final class Messenger {
     func nextHop(to other: Messenger) -> Data? {
         guard let hop = store.state.endpoint.learned[other.address]?.nextHop, hop != other.address else { return nil }
         return hop
+    }
+
+    /// Whether the router holds an established (active) link to `destination`.
+    func hasActiveLink(to destination: Data) -> Bool {
+        if case .active = store.state.router.directLinks[destination] { return true }
+        return false
+    }
+
+    /// Whether a Resource is being sent to `destination` over its active link.
+    func isTransferring(to destination: Data) -> Bool {
+        guard case let .active(linkID) = store.state.router.directLinks[destination] else { return false }
+        return store.state.router.linkResourceInFlight[linkID] != nil
     }
 
     /// Whether the router holds an active or establishing link to `destination`.

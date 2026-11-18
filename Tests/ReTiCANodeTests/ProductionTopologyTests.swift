@@ -57,15 +57,24 @@ import ComposableArchitecture
         world.unplug(bob.port)
         let text = alice.text(size, to: bob)
         let sent = await alice.send(text, to: bob, fallbackToPropagation: true)
-        await world.advance(upTo: 600, until: { !alice.outcomes(of: sent).isEmpty })
-        #expect(alice.outcomes(of: sent).contains(.acceptedByPropagationNode(sent)))
+        // Bob comes back the moment the node has the message, while the direct copy is still retrying.
+        await world.advance(upTo: 600, promptly: true, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.outcomes(of: sent) == [.acceptedByPropagationNode(sent)])
+        #expect(bob.inbox.isEmpty)
 
         world.plug(bob.port)
-        await world.advance(upTo: 300, until: { !bob.inbox.isEmpty })
+        let arrivedDirectly = await world.advance(upTo: 300, until: { !bob.inbox.isEmpty })
+        #expect(arrivedDirectly, "the direct copy still reached bob")
+        #expect(bob.inbox == [Received(content: text, from: alice.address, validated: true,
+                                       method: size.expectedMethod)], "the direct copy arrived first")
+
+        let downloadedBefore = bob.saved().downloadedTransientIds.count
         await bob.sync()
         await world.advance(seconds: 120)
 
-        #expect(bob.inbox.count == 1)
+        #expect(bob.saved().downloadedTransientIds.count == downloadedBefore + 1,
+                "the copy waiting at the node was downloaded")
+        #expect(bob.inbox.count == 1, "and not shown a second time")
         #expect(bob.inbox.first?.content == text)
         let outcomes = alice.outcomes(of: sent)
         #expect(outcomes.contains(.acceptedByPropagationNode(sent)))
@@ -94,6 +103,8 @@ import ComposableArchitecture
         if Self.sentAsOneLinkPacket(size) {
             withKnownIssue("a message sent as one link packet is delivered but never confirmed (LXMFNode.swift:1572)") {
                 #expect(outcomes == [.confirmed(sent)])
+            }
+            withKnownIssue("the unconfirmed one-link-packet copy falls back to the node, which stores it (LXMFNode.swift:1572)") {
                 #expect(stored == 0)
             }
         } else {
@@ -108,9 +119,9 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    /// The node drops off while the phone is uploading to it; the phone retries and the node ends
-    /// up holding the message once.
-    @Test func aLinkToTheNodeThatDiesMidUploadIsRetriedAndTheMessageIsStoredOnce() async {
+    /// The node drops off the moment the phone starts opening a link to it; the phone retries and the
+    /// node ends up holding the message once.
+    @Test func aLinkToTheNodeThatDiesWhileOpeningIsRetriedAndTheMessageIsStoredOnce() async {
         let world = MessagingWorld()
         let net = await world.production()
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -130,8 +141,44 @@ import ComposableArchitecture
 
         let outcomes = alice.outcomes(of: sent)
         let stored = node.storedCount
-        withKnownIssue("a propagation node out of reach for 15 s while the phone links to it exhausts the link attempts, so the message is reported failed and never stored (LXMFRouter.swift:845-849)") {
+        withKnownIssue("a propagated send fails for good when the node is away while its link is being opened (LXMFRouter giveUp; mechanism to be established)") {
             #expect(outcomes == [.acceptedByPropagationNode(sent)])
+            #expect(stored == 1)
+        }
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(alice.outcomes(of: sent) == outcomes, "nothing more was reported")
+        #expect(node.storedCount == stored)
+        await world.shutDown()
+    }
+
+    /// The node drops off after the phone's link to it is open and the upload has started; the phone
+    /// retries and the node ends up holding the message once.
+    @Test func aLinkToTheNodeThatDiesMidUploadIsRetriedAndTheMessageIsStoredOnce() async {
+        let world = MessagingWorld()
+        let net = await world.production()
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let text = alice.text(.resource, to: bob)
+        let sent = await alice.send(text, to: bob, fallbackToPropagation: true)
+        let uploading = await world.advance(upTo: 600, promptly: true, until: {
+            alice.isTransferring(to: node.address) || !alice.outcomes(of: sent).isEmpty
+        })
+        #expect(uploading)
+        #expect(alice.hasActiveLink(to: node.address), "the link was open when the node dropped")
+        #expect(alice.outcomes(of: sent).isEmpty, "the upload had not finished when the node dropped")
+        world.unplug(node.port)
+        await world.advance(seconds: 60)
+        world.plug(node.port)
+        await world.advance(upTo: 900, until: { !alice.outcomes(of: sent).isEmpty })
+
+        let outcomes = alice.outcomes(of: sent)
+        let stored = node.storedCount
+        withKnownIssue("a propagated upload that loses its node for longer than the retry budget (about 40 s) fails for good although the node comes back (LXMFRouter.swift:1416 retry ceiling; mechanism inferred from 20 s passing and 40 s failing)") {
+            #expect(outcomes == [.acceptedByPropagationNode(sent)])
+        }
+        withKnownIssue("a propagated upload that loses its node for longer than the retry budget is never stored (LXMFRouter.swift:1416)") {
             #expect(stored == 1)
         }
 
@@ -186,8 +233,8 @@ import ComposableArchitecture
         let firstOutcomes = alice.outcomes(of: first)
         let secondOutcomes = alice.outcomes(of: second)
         #expect(firstOutcomes == [.acceptedByPropagationNode(first)])
-        #expect(secondOutcomes.contains(.acceptedByPropagationNode(second)))
-        #expect(!secondOutcomes.contains(.failed(second)))
+        #expect(secondOutcomes == [.acceptedByPropagationNode(second)]
+                || secondOutcomes == [.acceptedByPropagationNode(second), .confirmed(second)])
 
         await world.advance(seconds: 90, step: 5)
         #expect(bob.inbox.count == 2)
