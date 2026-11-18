@@ -162,6 +162,9 @@ public struct Transport {
         /// `.requestPath` for it is coalesced into it. Cleared when the search ends,
         /// `.cancelPathRequestStamps` or `.cancelNetworkStamps`.
         public var stampingPathRequests: [Data: Data] = [:]
+        /// The one interface the request whose search is in flight goes out on, when it was made with
+        /// `.requestPathOn`. Bound: at most one entry per `stampingPathRequests` entry, cleared with it.
+        var stampingPathRequestInterfaces: [Data: InterfaceID] = [:]
         /// Path requests waiting for the network-stamp worker, oldest first (reference
         /// `enqueue_stamped_pr` into `stamp_queues` priority 0, Transport.py:1466-1473). One network
         /// stamp search runs at a time, path requests and path responses ahead of announces, as
@@ -180,6 +183,9 @@ public struct Transport {
             public var tag: Data
             /// The 48-byte request the stamp is appended to.
             public var request: Data
+            /// Where it goes once stamped: that one interface (`.requestPathOn`), or nil for every
+            /// interface (`.requestPath`).
+            public var interface: InterfaceID? = nil
             /// Arrival order among everything queued for a network stamp (`State.networkStampSequence`).
             var sequence: UInt64 = 0
         }
@@ -596,6 +602,11 @@ public struct Transport {
         /// and on nothing when it is not connected: never a silent fallback to every interface.
         case announce(destinationHash: Data, appData: Data?, interface: InterfaceID? = nil)
         case requestPath(destinationHash: Data)
+        /// `.requestPath`, on ONE interface only, and on nothing when that interface is not connected.
+        /// Each request carries a fresh tag, as every `.requestPath` does: a hub drops a repeated
+        /// destination+tag (RNS 1.6 Transport.py:2088-2097). `LXMFNode` asks its hub for a path to
+        /// its own delivery destination this way, to learn whether the hub heard its announce.
+        case requestPathOn(interface: InterfaceID, destinationHash: Data)
         /// A path-request stamp search for `destinationHash` ended: `request` is the stamped 64-byte
         /// payload to send, or nil when the search ran out `NetworkStamp.pathStampTimeout`.
         case pathRequestStampSearchEnded(destinationHash: Data, tag: Data, request: Data?)
@@ -737,6 +748,13 @@ public struct Transport {
             /// stamp-cost wait (`waitingForPeerCost`) when a route is held but no cost is known: that
             /// waits for a fresh announce or its own timer.
             case pathConfirmed(destinationHash: Data, hops: UInt8)
+            /// A path response carrying an announce of one of OUR local destinations, signed by its
+            /// identity, arrived on `interfaceID`: a transport node there holds a path to us and
+            /// answered a path request for it with the announce it cached (RNS 1.6
+            /// Transport.py:3809-3871, sent at :921-954 on the asking interface only). Nothing is
+            /// learned or relayed: we keep no path to ourselves. `LXMFNode` reads it as proof that its
+            /// hub heard its delivery announce. A host has nothing to do on it.
+            case ownAnnounceEchoed(destinationHash: Data, interfaceID: InterfaceID)
             case sendFailed(destinationHash: Data, reason: SendFailure)
             case linkPacket(linkID: Data, arrivalInterface: InterfaceID, data: Data)
             case linkRequest(destinationHash: Data, arrivalInterface: InterfaceID, data: Data)
@@ -941,6 +959,7 @@ public struct Transport {
                 let tag = job.tag
                 let request = job.request
                 state.stampingPathRequests[destinationHash] = tag
+                state.stampingPathRequestInterfaces[destinationHash] = job.interface
                 let material = destinationHash + tag                    // pr_stamp_material
                 let cost = state.pathRequestValue
                 return .run { send in
@@ -1110,6 +1129,57 @@ public struct Transport {
                 }
                 // Dropped: nothing was queued, so no search starts for it (Transport.py:1458-1461).
                 return .none
+            }
+
+            // A path request of ours for `destinationHash`, on `interface` only or (nil) on every
+            // interface. RNS 1.6.0 request_path (Transport.py:3685-3722): payload = destHash + sender
+            // ID + tag, always 48 bytes (Transport.py:3699), a fresh tag each time (:3700).
+            func requestPath(_ destinationHash: Data, on interface: InterfaceID?,
+                             _ state: inout State) -> Effect<Action> {
+                // Record this request so that an arriving path-response announce for this destination
+                // is exempt from ingress-control holding (RNS Transport.path_requests). This is the
+                // LOCAL gate entry (leaf+relay); discoveryPathRequests is relay-only. It is set BEFORE
+                // any stamp search, as reference sets it before enqueueing one (Transport.py:3714).
+                state.pathRequests[destinationHash] = date.now
+                // DIVERGENCE, stamped requests only: with no interface connected the request is
+                // dropped (the entry above stays) and no search starts, so nothing is sent when an
+                // interface connects. Reference enqueues the stamp job whatever is connected
+                // (Transport.py:3713-3716). An unstamped request goes nowhere in either, as a send
+                // with no interface reaches none. LXMFRouter re-requests on its `pathRequestTimer`.
+                let tag = randomBytes(16)                              // request tag (RNS get_random_hash)
+                let senderID: Data
+                if let identityHash = state.transportIdentity?.hash {
+                    senderID = identityHash
+                } else if let held = state.pathRequestSenderID {
+                    senderID = held
+                } else {
+                    senderID = randomBytes(16)
+                    state.pathRequestSenderID = senderID
+                }
+                let request = destinationHash + senderID + tag
+                // Stamping off (the default): sent at once, exactly as before.
+                guard state.stampPathRequests else {
+                    return transmitPathRequest(request, on: interface.map { [$0] } ?? Array(state.interfaces.keys))
+                }
+                // A search already running for this destination answers this request too.
+                // DIVERGENCE: reference would queue a second job behind the running one (its `put`
+                // only replaces a job still queued, Transport.py:111-115); one stamped request per
+                // destination in flight is enough to learn the path.
+                guard state.stampingPathRequests[destinationHash] == nil else { return .none }
+                // Nothing to send on: no search either (the pending entry above stays).
+                guard !state.interfaces.isEmpty else { return .none }
+                // Keyed by destination (enqueue_stamped_pr, Transport.py:1466-1468; a request goes
+                // on every interface or on the one it names, so no interface in the key): a newer
+                // request replaces the queued one and goes to the back with its own tag. Past the
+                // queue length the new request is dropped (Transport.py:117, 1469-1471).
+                state.queuedPathRequestStamps.removeAll { $0.destinationHash == destinationHash }
+                let occupied = state.queuedPathRequestStamps.count
+                    + state.queuedStampedAnnounces.filter(\.isPathResponse).count
+                guard occupied < Transport.stampedPathResponseQueueLimit else { return .none }
+                state.queuedPathRequestStamps.append(State.QueuedPathRequestStamp(
+                    destinationHash: destinationHash, tag: tag, request: request, interface: interface,
+                    sequence: nextNetworkStampSequence(&state)))
+                return startNextNetworkStampSearch(&state)
             }
 
             // A pushed packet takes the ordinary `.received` path; only the decrypt site reads the flag.
@@ -1407,8 +1477,23 @@ public struct Transport {
 
                 switch packet.packetType {
                 case .announce:
-                    // Don't learn a path to one of our own destinations.
-                    guard state.localDestinations[packet.destinationHash] == nil else { return .none }
+                    // Don't learn a path to one of our own destinations, nor relay it, nor remember it.
+                    // One case is reported: a path response carrying our own announce, signed by our
+                    // identity, is a transport node on `interfaceID` answering a path request for us
+                    // with the announce it cached (RNS 1.6 Transport.py:3809-3871, sent on the asking
+                    // interface only, :921-954). It proves that node holds a path to us. A plain
+                    // rebroadcast is not an answer to anything, and a response our identity did not
+                    // sign proves nothing.
+                    if let own = state.localDestinations[packet.destinationHash] {
+                        guard packet.context == .pathResponse, let identity = own.identity,
+                              let parsed = Announce.parse(payload: packet.payload,
+                                                          destinationHash: packet.destinationHash,
+                                                          contextFlagSet: packet.contextFlag),
+                              parsed.identity.hash == identity.hash
+                        else { return .none }
+                        return .send(.delegate(.ownAnnounceEchoed(destinationHash: packet.destinationHash,
+                                                                  interfaceID: interfaceID)))
+                    }
                     // Enforcing, an announce below the receiving interface's destination cost
                     // (`resolvedDestinationCost(on:)`) stops here: not learned, not
                     // remembered, not relayed, and not counted by ingress control below, as reference
@@ -2231,52 +2316,13 @@ public struct Transport {
                                     &state)
 
             case let .requestPath(destinationHash):
-                // RNS 1.6.0 request_path (Transport.py:3685-3722): payload = destHash + sender ID + tag,
-                // always 48 bytes (Transport.py:3699). Record this request so that an arriving
-                // path-response announce for this destination is exempt from ingress-control holding
-                // (RNS Transport.path_requests). This is the LOCAL gate entry (leaf+relay);
-                // discoveryPathRequests is relay-only. It is set BEFORE any stamp search, as reference
-                // sets it before enqueueing one (Transport.py:3714).
-                state.pathRequests[destinationHash] = date.now
-                // DIVERGENCE, stamped requests only: with no interface connected the request is
-                // dropped (the entry above stays) and no search starts, so nothing is sent when an
-                // interface connects. Reference enqueues the stamp job whatever is connected
-                // (Transport.py:3713-3716). An unstamped request goes nowhere in either, as a send
-                // with no interface reaches none. LXMFRouter re-requests on its `pathRequestTimer`.
-                let tag = randomBytes(16)                              // request tag (RNS get_random_hash)
-                let senderID: Data
-                if let identityHash = state.transportIdentity?.hash {
-                    senderID = identityHash
-                } else if let held = state.pathRequestSenderID {
-                    senderID = held
-                } else {
-                    senderID = randomBytes(16)
-                    state.pathRequestSenderID = senderID
-                }
-                let request = destinationHash + senderID + tag
-                // Stamping off (the default): sent at once, exactly as before.
-                guard state.stampPathRequests else {
-                    return transmitPathRequest(request, on: Array(state.interfaces.keys))
-                }
-                // A search already running for this destination answers this request too.
-                // DIVERGENCE: reference would queue a second job behind the running one (its `put`
-                // only replaces a job still queued, Transport.py:111-115); one stamped request per
-                // destination in flight is enough to learn the path.
-                guard state.stampingPathRequests[destinationHash] == nil else { return .none }
-                // Nothing to send on: no search either (the pending entry above stays).
-                guard !state.interfaces.isEmpty else { return .none }
-                // Keyed by destination (enqueue_stamped_pr, Transport.py:1466-1468; our requests go
-                // on every interface, so no interface in the key): a newer request replaces the
-                // queued one and goes to the back with its own tag. Past the queue length the new
-                // request is dropped (Transport.py:117, 1469-1471).
-                state.queuedPathRequestStamps.removeAll { $0.destinationHash == destinationHash }
-                let occupied = state.queuedPathRequestStamps.count
-                    + state.queuedStampedAnnounces.filter(\.isPathResponse).count
-                guard occupied < Transport.stampedPathResponseQueueLimit else { return .none }
-                state.queuedPathRequestStamps.append(State.QueuedPathRequestStamp(
-                    destinationHash: destinationHash, tag: tag, request: request,
-                    sequence: nextNetworkStampSequence(&state)))
-                return startNextNetworkStampSearch(&state)
+                return requestPath(destinationHash, on: nil, &state)
+
+            case let .requestPathOn(interface, destinationHash):
+                // On nothing when that interface is not connected: never a silent fallback to every
+                // interface (as `.announce(interface:)`).
+                guard state.interfaces[interface] != nil else { return .none }
+                return requestPath(destinationHash, on: interface, &state)
 
             case let .pathRequestStampSearchEnded(destinationHash, tag, request):
                 // Cancelled meanwhile (`.cancelPathRequestStamps`): the search no longer counts. A
@@ -2286,13 +2332,17 @@ public struct Transport {
                 state.stampingPathRequests[destinationHash] = nil
                 // A search reports once, as its effect's last act; cancelling here only stops a stray.
                 let stop = Effect<Action>.cancel(id: CancelID.pathRequestStamp(destinationHash))
+                // A request for one interface goes there only, if it is still connected.
+                let targets = state.stampingPathRequestInterfaces.removeValue(forKey: destinationHash)
+                    .map { state.interfaces[$0] != nil ? [$0] : [] } ?? Array(state.interfaces.keys)
                 // Ran out `pathStampTimeout`: reference logs and sends nothing (Transport.py:4038-4041).
-                let send = request.map { transmitPathRequest($0, on: Array(state.interfaces.keys)) } ?? .none
+                let send = request.map { transmitPathRequest($0, on: targets) } ?? .none
                 return .merge(stop, send, startNextNetworkStampSearch(&state))
 
             case .cancelPathRequestStamps:
                 let cancelled = state.stampingPathRequests.keys
                 state.stampingPathRequests = [:]
+                state.stampingPathRequestInterfaces = [:]
                 state.queuedPathRequestStamps = []
                 return .merge(cancelled.map { .cancel(id: CancelID.pathRequestStamp($0)) }
                               + [startNextNetworkStampSearch(&state)])
@@ -2301,6 +2351,7 @@ public struct Transport {
                 let cancels = state.stampingPathRequests.keys.map { Effect<Action>.cancel(id: CancelID.pathRequestStamp($0)) }
                     + state.stampingDestinations.map { Effect<Action>.cancel(id: CancelID.destinationStamp($0)) }
                 state.stampingPathRequests = [:]
+                state.stampingPathRequestInterfaces = [:]
                 state.stampingDestinations = []
                 state.queuedPathRequestStamps = []
                 state.pendingStampedAnnounces = []

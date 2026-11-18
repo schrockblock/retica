@@ -121,6 +121,12 @@ public struct LXMFNode {
         /// Used to scope packet proving to inbound direct-delivery links only.
         public var deliveryDestinationHash: Data?
 
+        /// Whether the hub on each outbound TCP client interface heard our delivery announce, by
+        /// interface: see `AnnounceProbe`. Bound: one entry per connected interface whose profile
+        /// `wantsTunnel`, removed when that interface disconnects, and all of them at `.endpoint(.stop)`
+        /// and when the delivery destination is deregistered.
+        public internal(set) var announceProbes: [InterfaceID: AnnounceProbe] = [:]
+
         /// The route Transport held for a destination when a link to it last failed PATH-shaped
         /// (`.noPath`, `.pathStale`, `.establishmentTimedOut`). While Transport still holds exactly
         /// this route, the router's path requests are not answered from Transport's table (see the
@@ -452,6 +458,12 @@ public struct LXMFNode {
         /// stamp without being cancelled (a cancelled search sends nothing: TCA drops sends from a
         /// cancelled effect). See `State.stampQueue`.
         case stampSearchEnded(serial: Int, outcome: StampSearchOutcome?)
+        /// Internal: `announceProbeDelay` has passed since our delivery announce on this interface;
+        /// ask the hub there for a path to ourselves. See `AnnounceProbe`.
+        case announceProbeDue(InterfaceID)
+        /// Internal: `announceEchoWindow` has passed since the probe on this interface went out. See
+        /// `AnnounceProbe`.
+        case announceEchoWindowElapsed(InterfaceID)
         case delegate(Delegate)
 
         /// **Terminal outcomes of an outbound message**: `deliveryConfirmed`, `propagationAccepted`,
@@ -719,7 +731,53 @@ public struct LXMFNode {
     enum CancelID: Hashable {
         case stampSearch(Int)
         case peerCostWait(Data)
+        /// The one timer of an interface's `AnnounceProbe`: the wait before the probe, or the window
+        /// after it.
+        case announceProbe(InterfaceID)
     }
+
+    /// Verify, then repair: whether the hub on one outbound TCP client interface heard our delivery
+    /// announce.
+    ///
+    /// Reference `rnsd` accepts a connection and then drops every packet until its transport identity
+    /// has loaded, up to about a minute. An announce that falls in that window is lost, and the hub,
+    /// not knowing us, neither routes to us nor passes on what we send to destinations it must route
+    /// back. Hubs rate-limit announces, so announcing again blindly is wrong. Instead,
+    /// `announceProbeDelay` after the delivery announce goes out on the interface (at registration,
+    /// at connect when already registered, or a host announce there), we ask the hub for a path to
+    /// our own delivery destination on that interface only. A hub that holds one answers with the
+    /// announce it cached (RNS 1.6 Transport.py:3809-3871), within about 2 s (`PATH_REQUEST_GRACE`
+    /// 0.4 s plus its 1 s announce-table pass, :179, :337, :908); Transport reports it as
+    /// `ownAnnounceEchoed`, and the probe is done for this connection. A hub that holds none sends
+    /// nothing (:3962-3963). No answer within `announceEchoWindow`: announce again on that interface
+    /// and probe once more `announceProbeDelay` later, at most `maxRepairAnnounces` times.
+    ///
+    /// Bound: per connection, without host action, one connect-time announce plus at most
+    /// `maxRepairAnnounces` (2) repair announces and as many path requests; then nothing until the
+    /// interface reconnects. A host announce on the interface restarts the wait (the probe checks the
+    /// latest announce) and never resets the count.
+    public struct AnnounceProbe: Equatable, Sendable {
+        public enum Phase: Equatable, Sendable {
+            /// Waiting `announceProbeDelay` before asking.
+            case waiting
+            /// Asked; waiting `announceEchoWindow` for the answer.
+            case awaitingEcho
+            /// The hub answered (or both repairs went unanswered): nothing more on this connection.
+            case done
+        }
+        public internal(set) var phase: Phase
+        /// Repair announces sent on this connection, at most `maxRepairAnnounces`.
+        public internal(set) var repairs: Int
+    }
+
+    /// How long after a delivery announce goes out on an interface the hub there is asked whether it
+    /// heard it: past rnsd's deaf first minute after a connect, with room.
+    static let announceProbeDelay: Duration = .seconds(75)
+    /// How long the hub has to answer. Reference's own path request timeout (`PATH_REQUEST_TIMEOUT`,
+    /// RNS 1.6 Transport.py:177); a hub answers in about 2 s (see `AnnounceProbe`).
+    static let announceEchoWindow: Duration = .seconds(15)
+    /// Repair announces per connection.
+    static let maxRepairAnnounces = 2
 
     /// A first send waiting for its recipient's stamp cost.
     public struct WaitingSend: Equatable {
@@ -961,12 +1019,15 @@ public struct LXMFNode {
                 // No-op when registerDelivery was never called (deliveryDestinationHash nil).
                 guard let hash = state.deliveryDestinationHash else { return .none }
                 let appData = deliveryAnnounceAppData(state)
-                return .send(.endpoint(.announce(destinationHash: hash, appData: appData)))
+                // The probe checks the latest announce: its wait restarts, its repair count does not.
+                return .merge(.send(.endpoint(.announce(destinationHash: hash, appData: appData))),
+                              armAnnounceProbes(&state, Array(state.endpoint.transport.interfaces.keys)))
 
             case let .announceDeliveryOnInterface(interfaceID):
                 guard let hash = state.deliveryDestinationHash else { return .none }
                 let appData = deliveryAnnounceAppData(state)
-                return .send(.endpoint(.announceOn(interface: interfaceID, destinationHash: hash, appData: appData)))
+                return .merge(.send(.endpoint(.announceOn(interface: interfaceID, destinationHash: hash, appData: appData))),
+                              armAnnounceProbes(&state, [interfaceID]))
 
             case let .send(destinationHash, title, content, method):
                 // The ticket field is part of the hashed, signed payload, so it is chosen before the
@@ -1856,6 +1917,69 @@ public struct LXMFNode {
                 sweepTicketCarryingMessages(&state)
                 return .none
 
+            // --- Did the hub hear our delivery announce? (`AnnounceProbe`) ---
+            // Armed at the delivery announce on an interface: registration (here, once Transport
+            // holds the destination, so the announce that follows can go out), a connect while
+            // registered, and a host announce. Ended at disconnect, stop and deregistration.
+            case let .endpoint(.transport(.registerLocalDestination(destination, _))):
+                guard destination.hash == state.deliveryDestinationHash else { return .none }
+                return armAnnounceProbes(&state, Array(state.endpoint.transport.interfaces.keys))
+
+            case let .endpoint(.transport(.interfaceConnected(id, _))):
+                return armAnnounceProbes(&state, [id])
+
+            case let .endpoint(.transport(.interfaceDisconnected(id))):
+                return endAnnounceProbes(&state, [id])
+
+            case .endpoint(.stop):
+                return endAnnounceProbes(&state, Array(state.announceProbes.keys))
+
+            case let .endpoint(.transport(.deregisterLocalDestination(hash))):
+                guard hash == state.deliveryDestinationHash else { return .none }
+                return endAnnounceProbes(&state, Array(state.announceProbes.keys))
+
+            case let .announceProbeDue(id):
+                guard var probe = state.announceProbes[id], probe.phase == .waiting,
+                      let delivery = state.deliveryDestinationHash,
+                      state.endpoint.transport.interfaces[id] != nil else { return .none }
+                probe.phase = .awaitingEcho
+                state.announceProbes[id] = probe
+                return .merge(
+                    .send(.endpoint(.requestPathOn(interface: id, destinationHash: delivery))),
+                    .run { [clock] send in
+                        try await clock.sleep(for: LXMFNode.announceEchoWindow)
+                        await send(.announceEchoWindowElapsed(id))
+                    }
+                    .cancellable(id: CancelID.announceProbe(id), cancelInFlight: true))
+
+            case let .endpoint(.transport(.delegate(.ownAnnounceEchoed(hash, id)))):
+                // The hub on `id` holds a path to us: nothing more on this connection.
+                guard hash == state.deliveryDestinationHash, var probe = state.announceProbes[id],
+                      probe.phase != .done else { return .none }
+                probe.phase = .done
+                state.announceProbes[id] = probe
+                return .cancel(id: CancelID.announceProbe(id))
+
+            case let .announceEchoWindowElapsed(id):
+                // No answer: the hub does not know us. Announce again there, and check that one too,
+                // up to `maxRepairAnnounces` times; after the last, nothing more on this connection.
+                guard var probe = state.announceProbes[id], probe.phase == .awaitingEcho,
+                      let delivery = state.deliveryDestinationHash else { return .none }
+                guard probe.repairs < LXMFNode.maxRepairAnnounces else {
+                    probe.phase = .done
+                    state.announceProbes[id] = probe
+                    return .none
+                }
+                probe.repairs += 1
+                state.announceProbes[id] = probe
+                let repair = Effect<Action>.send(.endpoint(.announceOn(interface: id, destinationHash: delivery,
+                                                                         appData: deliveryAnnounceAppData(state))))
+                guard probe.repairs < LXMFNode.maxRepairAnnounces else {
+                    state.announceProbes[id]?.phase = .done
+                    return repair
+                }
+                return .merge(repair, armAnnounceProbe(&state, id))
+
             case .endpoint, .router, .delegate:
                 return .none
             }
@@ -1889,6 +2013,38 @@ public struct LXMFNode {
         let ratchet = state.deliveryDestinationHash.map { state.endpoint.transport.ownRatchets[$0] != nil } ?? false
         return LXMFAnnounceData.pack(displayName: state.displayName, stampCost: state.deliveryStampCost,
                                      ratchet: ratchet)
+    }
+
+    /// Start, or restart, the wait before asking the hub on `id` whether it heard our delivery
+    /// announce (`AnnounceProbe`). Only for an outbound TCP client interface (`wantsTunnel`: the
+    /// uplink to a hub, as reference marks connecting TCP clients, TCPInterface.py:179, 299), while
+    /// Transport holds our delivery destination. A LAN, BLE, radio or accepted-server peer link has no
+    /// transport node to ask, and a request over a slow radio costs airtime. Keeps the repair count;
+    /// nothing once the probe is done for this connection.
+    private func armAnnounceProbe(_ state: inout State, _ id: InterfaceID) -> Effect<Action> {
+        guard let delivery = state.deliveryDestinationHash,
+              state.endpoint.transport.localDestinations[delivery] != nil,
+              state.endpoint.transport.interfaces[id]?.wantsTunnel == true
+        else { return .none }
+        var probe = state.announceProbes[id] ?? AnnounceProbe(phase: .waiting, repairs: 0)
+        guard probe.phase != .done else { return .none }
+        probe.phase = .waiting
+        state.announceProbes[id] = probe
+        return .run { [clock] send in
+            try await clock.sleep(for: LXMFNode.announceProbeDelay)
+            await send(.announceProbeDue(id))
+        }
+        .cancellable(id: CancelID.announceProbe(id), cancelInFlight: true)
+    }
+
+    private func armAnnounceProbes(_ state: inout State, _ ids: [InterfaceID]) -> Effect<Action> {
+        .merge(ids.map { armAnnounceProbe(&state, $0) })
+    }
+
+    /// Forget the probes on `ids` and stop their timers.
+    private func endAnnounceProbes(_ state: inout State, _ ids: [InterfaceID]) -> Effect<Action> {
+        let ended = ids.filter { state.announceProbes.removeValue(forKey: $0) != nil }
+        return .merge(ended.map { .cancel(id: CancelID.announceProbe($0)) })
     }
 
     /// The `FIELD_TICKET` entry for a message this node builds to `destinationHash`, or none when

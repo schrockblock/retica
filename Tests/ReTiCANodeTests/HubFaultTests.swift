@@ -38,13 +38,12 @@ import ComposableArchitecture
         let text = bob.text(.tiny, to: alice)
         let hash = await bob.send(text, to: alice)
         await world.advance(upTo: 180, until: { !bob.outcomes(of: hash).isEmpty })
-        let why: Comment = "a hub that missed a phone's launch announce never learns her and does not search for unknown destinations (Transport.swift:1713: recursivePathRequests is off and set nowhere, as for rnsd's full-mode interfaces); the library has no re-announce of its own, so the host is unreachable through that hub until its next announce, which in the app means the ten-hour tick, a reconnect or a relaunch"
-        withKnownIssue(why) { #expect(bob.outcomes(of: hash) == [.confirmed(hash)]) }
-        withKnownIssue(why) { #expect(alice.inbox.map(\.content) == [text]) }
+        #expect(bob.outcomes(of: hash) == [.confirmed(hash)])
+        #expect(alice.inbox.map(\.content) == [text])
 
         await world.advance(seconds: 90, step: 5)
-        withKnownIssue(why) { #expect(alice.inbox.count == 1) }
-        withKnownIssue(why) { #expect(bob.outcomes(of: hash) == [.confirmed(hash)]) }
+        #expect(alice.inbox.count == 1)
+        #expect(bob.outcomes(of: hash) == [.confirmed(hash)])
         await world.shutDown()
     }
 
@@ -100,11 +99,12 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    /// The same restart with hosts that announce nothing on reconnect: the library does not
-    /// re-announce for them, so the new hub never learns them and a send through it fails until
-    /// someone announces. A third phone that arrives after the restart asks for bob and gets no
-    /// answer: the new hub holds nothing.
-    @Test func afterTheHubRestartsAHostThatStaysSilentIsCutOffUntilSomeoneAnnounces() async {
+    /// The same restart with hosts that announce nothing on reconnect. The new hub holds nothing at
+    /// first: a third phone that arrives after the restart asks for bob and gets no answer. The
+    /// library does not leave it there: 75 s after each reconnect it asks the hub for a path to
+    /// itself, gets no answer within 15 s, and announces on that connection (`LXMFNode.AnnounceProbe`).
+    /// From then on bob is found and reached with nobody's host announcing.
+    @Test func afterTheHubRestartsASilentHostIsCutOffOnlyUntilTheLibraryRepairsItsAnnounce() async {
         let world = MessagingWorld()
         let alice = world.messenger("alice", on: [.uplink], reconnectingUplinks: true, announcesOnReconnect: false)
         let bob = world.messenger("bob", on: [.uplink], reconnectingUplinks: true, announcesOnReconnect: false)
@@ -123,7 +123,13 @@ import ComposableArchitecture
         await carol.comeOnline()
         await carol.lookUp(bob)
         await world.advance(seconds: 30, step: 5)
-        #expect(!carol.hasPath(to: bob))
+        #expect(!carol.hasPath(to: bob), "the new hub holds nothing yet")
+
+        // The redial was 5 s after the restart: the probe goes at 80 s, the repair at 95 s.
+        await world.advance(seconds: 45, step: 5)
+        await carol.lookUp(bob)
+        await world.advance(seconds: 10, step: 5)
+        #expect(carol.hasPath(to: bob), "bob's library announced again; his host did not")
 
         let big = alice.text(.resource, to: bob)
         let small = await alice.send("second", to: bob)
@@ -131,22 +137,14 @@ import ComposableArchitecture
         await world.advance(upTo: 300, until: {
             !alice.outcomes(of: small).isEmpty && !alice.outcomes(of: large).isEmpty
         })
-        #expect(alice.outcomes(of: small) == [.failed(small)])
-        #expect(alice.outcomes(of: large) == [.failed(large)])
-        #expect(bob.inbox.map(\.content) == ["first"])
-
-        await alice.announce()
-        await bob.announce()
-        await world.advance(seconds: 10)
-        let third = await alice.send("third", to: bob)
-        await world.advance(upTo: 120, until: { !alice.outcomes(of: third).isEmpty })
-        #expect(alice.outcomes(of: third) == [.confirmed(third)])
-        #expect(bob.inbox.map(\.content) == ["first", "third"])
+        #expect(alice.outcomes(of: small) == [.confirmed(small)])
+        #expect(alice.outcomes(of: large) == [.confirmed(large)])
+        #expect(bob.inbox.map(\.content) == ["first", "second", big])
 
         await world.advance(seconds: 90, step: 5)
-        #expect(bob.inbox.count == 2)
-        #expect(alice.outcomes(of: small) == [.failed(small)])
-        #expect(alice.outcomes(of: third) == [.confirmed(third)])
+        #expect(bob.inbox.count == 3)
+        #expect(alice.outcomes(of: small) == [.confirmed(small)])
+        #expect(alice.outcomes(of: large) == [.confirmed(large)])
         await world.shutDown()
     }
 
@@ -171,15 +169,14 @@ import ComposableArchitecture
         await world.advance(upTo: 300, until: {
             !alice.outcomes(of: small).isEmpty && !alice.outcomes(of: large).isEmpty
         })
-        let why: Comment = "an announce lost while the hub was deaf is never re-sent: the host is unreachable through that hub until its next announce (the app's ten-hour tick, a reconnect or a relaunch)"
-        withKnownIssue(why) { #expect(alice.outcomes(of: small) == [.confirmed(small)]) }
-        withKnownIssue(why) { #expect(alice.outcomes(of: large) == [.confirmed(large)]) }
-        withKnownIssue(why) { #expect(bob.inbox.map(\.content) == ["first", "hi", big]) }
+        #expect(alice.outcomes(of: small) == [.confirmed(small)])
+        #expect(alice.outcomes(of: large) == [.confirmed(large)])
+        #expect(bob.inbox.map(\.content) == ["first", "hi", big])
 
         await world.advance(seconds: 90, step: 5)
-        withKnownIssue(why) { #expect(bob.inbox.count == 3) }
-        withKnownIssue(why) { #expect(alice.outcomes(of: small) == [.confirmed(small)]) }
-        withKnownIssue(why) { #expect(alice.outcomes(of: large) == [.confirmed(large)]) }
+        #expect(bob.inbox.count == 3)
+        #expect(alice.outcomes(of: small) == [.confirmed(small)])
+        #expect(alice.outcomes(of: large) == [.confirmed(large)])
         await world.shutDown()
     }
 }

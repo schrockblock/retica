@@ -33,6 +33,8 @@ Control, one command per stdin line, each answered by one stdout line `ok <comma
               heard its new announce
   node-stored answered `ok node-stored <count>`: how many messages the propagation node's router
               holds in `propagation_entries`, as the node process last published them
+  hub-path <hex>  answered `ok hub-path <hex> hops=<n>` when the hub's path table holds that
+              destination, `ok hub-path <hex> none` when it does not
 
 End of stdin (the test process went away) stops everything. Each child also exits when its own stdin
 closes, so nothing outlives this process.
@@ -362,6 +364,14 @@ def supervise(port, workdir):
                     break
                 time.sleep(0.2)
             say("ok peer-on" if heard_since(started) else "error peer-on the hub did not hear the peer's announce")
+        elif command.startswith("hub-path "):
+            try:
+                wanted = bytes.fromhex(command[len("hub-path "):])
+            except ValueError:
+                say("error %s not a hex hash" % command)
+                continue
+            entry = RNS.Transport.path_table.get(wanted)
+            say("ok %s %s" % (command, "none" if entry is None else "hops=%d" % entry[2]))
         elif command == "node-stored":
             try:
                 with open(os.path.join(pn_dir, "stored")) as f:
