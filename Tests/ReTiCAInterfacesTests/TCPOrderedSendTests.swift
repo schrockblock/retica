@@ -82,9 +82,28 @@ private func serverStore(_ fake: GatedWire) -> TestStore<TCPServerInterface.Stat
     }
 }
 
+/// Frames are written only while the client is online (or the listener is listening): bring the
+/// store up first. The writer's generation is 1 afterwards.
+@MainActor
+private func online(_ store: TestStore<TCPClientInterface.State, TCPClientInterface.Action>) async {
+    await store.send(.connectionEvent(.connected)) {
+        $0.status = .online
+        $0.writerGeneration = 1
+    }
+}
+
+@MainActor
+private func listening(_ store: TestStore<TCPServerInterface.State, TCPServerInterface.Action>) async {
+    await store.send(.listenerEvent(.started)) {
+        $0.status = .listening
+        $0.writerGeneration = 1
+    }
+}
+
 @Test @MainActor func tcpClientWritesFramesInReducedOrder() async {
     let fake = GatedWire(gated: [frames[0]])
     let store = clientStore(fake)
+    await online(store)
 
     // Frame 0 starts the single writer; frames 1...5 are reduced while it is still writing, so
     // they must queue behind it rather than race it.
@@ -106,6 +125,7 @@ private func serverStore(_ fake: GatedWire) -> TestStore<TCPServerInterface.Stat
     let fake = GatedWire(gated: [frames[0]])
     let store = serverStore(fake)
     let conns = [TCPConnID(1), TCPConnID(2)]
+    await listening(store)
 
     await store.send(.send(conn: conns[0], raws[0])) { $0.isWriting = true }
     for i in 1..<raws.count {
@@ -133,21 +153,21 @@ private func serverStore(_ fake: GatedWire) -> TestStore<TCPServerInterface.Stat
 @Test @MainActor func tcpClientWriterSelfHealsOnReconnectAfterALostWriterFinished() async {
     let fake = GatedWire(gated: [frames[0]])
     let store = clientStore(fake)
+    await online(store)
 
     await store.send(.send(raws[0])) { $0.isWriting = true }            // hangs
     await store.send(.send(raws[1])) { $0.outbox = [frames[1]] }        // stuck behind it
 
     await store.send(.connectionEvent(.connected)) {
-        $0.status = .online
-        $0.writerGeneration = 1
+        $0.writerGeneration = 2
         $0.outbox = []                                                   // drained by the new writer
     }
-    await store.receive(.writerFinished(generation: 1)) { $0.isWriting = false }
+    await store.receive(.writerFinished(generation: 2)) { $0.isWriting = false }
 
     await store.send(.send(raws[2])) { $0.isWriting = true }
-    await store.receive(.writerFinished(generation: 1)) { $0.isWriting = false }
+    await store.receive(.writerFinished(generation: 2)) { $0.isWriting = false }
     await store.send(.send(raws[3])) { $0.isWriting = true }
-    await store.receive(.writerFinished(generation: 1)) { $0.isWriting = false }
+    await store.receive(.writerFinished(generation: 2)) { $0.isWriting = false }
     #expect(fake.wire.value == [frames[1], frames[2], frames[3]])
 
     fake.release(frames[0])
@@ -159,21 +179,21 @@ private func serverStore(_ fake: GatedWire) -> TestStore<TCPServerInterface.Stat
     let fake = GatedWire(gated: [frames[0]])
     let store = serverStore(fake)
     let conn = TCPConnID(1)
+    await listening(store)
 
     await store.send(.send(conn: conn, raws[0])) { $0.isWriting = true }
     await store.send(.send(conn: conn, raws[1])) { $0.outbox = [.init(conn: conn, framed: frames[1])] }
 
     await store.send(.listenerEvent(.started)) {
-        $0.status = .listening
-        $0.writerGeneration = 1
+        $0.writerGeneration = 2
         $0.outbox = []
     }
-    await store.receive(.writerFinished(generation: 1)) { $0.isWriting = false }
+    await store.receive(.writerFinished(generation: 2)) { $0.isWriting = false }
 
     await store.send(.send(conn: conn, raws[2])) { $0.isWriting = true }
-    await store.receive(.writerFinished(generation: 1)) { $0.isWriting = false }
+    await store.receive(.writerFinished(generation: 2)) { $0.isWriting = false }
     await store.send(.send(conn: conn, raws[3])) { $0.isWriting = true }
-    await store.receive(.writerFinished(generation: 1)) { $0.isWriting = false }
+    await store.receive(.writerFinished(generation: 2)) { $0.isWriting = false }
     #expect(fake.wire.value == [frames[1], frames[2], frames[3]])
 
     fake.release(frames[0])
@@ -193,19 +213,19 @@ private func serverStore(_ fake: GatedWire) -> TestStore<TCPServerInterface.Stat
 @Test @MainActor func tcpClientSupersededWriterStopsMidBatch() async {
     let fake = GatedWire(gated: [frames[0], frames[1]])
     let store = clientStore(fake)
+    await online(store)
 
     await store.send(.send(raws[0])) { $0.isWriting = true }            // batch [A0], held
     for i in 1...3 { await store.send(.send(raws[i])) { $0.outbox.append(frames[i]) } }
     fake.release(frames[0])
-    await store.receive(.writerFinished(generation: 0)) { $0.outbox = [] }   // batch [A1 A2 A3], held on A1
+    await store.receive(.writerFinished(generation: 1)) { $0.outbox = [] }   // batch [A1 A2 A3], held on A1
 
     await store.send(.connectionEvent(.connected)) {
-        $0.status = .online
-        $0.writerGeneration = 1
+        $0.writerGeneration = 2
         $0.isWriting = false
     }
-    await store.send(.send(raws[4])) { $0.isWriting = true }            // B1, generation 1
-    await store.receive(.writerFinished(generation: 1)) { $0.isWriting = false }
+    await store.send(.send(raws[4])) { $0.isWriting = true }            // B1, generation 2
+    await store.receive(.writerFinished(generation: 2)) { $0.isWriting = false }
     #expect(fake.wire.value == [frames[0], frames[4]])
 
     fake.release(frames[1])
@@ -217,21 +237,21 @@ private func serverStore(_ fake: GatedWire) -> TestStore<TCPServerInterface.Stat
     let fake = GatedWire(gated: [frames[0], frames[1]])
     let store = serverStore(fake)
     let conn = TCPConnID(1)
+    await listening(store)
 
     await store.send(.send(conn: conn, raws[0])) { $0.isWriting = true }
     for i in 1...3 {
         await store.send(.send(conn: conn, raws[i])) { $0.outbox.append(.init(conn: conn, framed: frames[i])) }
     }
     fake.release(frames[0])
-    await store.receive(.writerFinished(generation: 0)) { $0.outbox = [] }
+    await store.receive(.writerFinished(generation: 1)) { $0.outbox = [] }
 
     await store.send(.listenerEvent(.started)) {
-        $0.status = .listening
-        $0.writerGeneration = 1
+        $0.writerGeneration = 2
         $0.isWriting = false
     }
     await store.send(.send(conn: conn, raws[4])) { $0.isWriting = true }
-    await store.receive(.writerFinished(generation: 1)) { $0.isWriting = false }
+    await store.receive(.writerFinished(generation: 2)) { $0.isWriting = false }
     #expect(fake.wire.value == [frames[0], frames[4]])
 
     fake.release(frames[1])
