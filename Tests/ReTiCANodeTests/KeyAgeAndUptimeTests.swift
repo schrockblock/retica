@@ -99,35 +99,42 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    @Test func afterAWeekOfSilenceASendFindsTheContactAgain() async {
+    /// A documented limit of the library's OWN relay, not of a network whose hub is reference rnsd
+    /// and whose peers re-announce (the sibling test below is what the host app does, and passes).
+    /// After a week in which nobody announces, every route has expired at the clients AND at the
+    /// relay. Alice asks for a path to Bob; the relay, holding none, forwards a path request for an
+    /// unknown destination only with `recursivePathRequests` (off by default, Transport.swift:1851),
+    /// and even then keeps the search only to exempt the answer from ingress limiting
+    /// (Transport.swift:1563), not to send it back to the requester. Nobody answers Alice, so her
+    /// send fails and Bob reads nothing.
+    ///
+    /// "Total silence" includes the announce probe: both clients are connected the whole week, so
+    /// the probe runs once, 75 s after the introductions. The fine steps through it let the relay's
+    /// echo land, so neither client sends a repair announce; the first expectations check that
+    /// premise. (Repair announces there would be a week old by the send too, so the outcome does
+    /// not hinge on them; the premise is pinned so the scenario stays what its name says.)
+    @Test func afterAWeekOfTotalSilenceThroughOurOwnRelayASendFails() async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)
 
-        // Finely through the announce probe after the introductions, so the hub's answers land and
-        // nobody repair-announces (see `MessagingWorld.advance(seconds:step:)`); then a silent week.
         await world.advance(seconds: 240, step: 5)
+        for client in [alice, bob] {
+            #expect(client.store.state.announceProbes.values.allSatisfy { $0.phase == .done && $0.repairs == 0 })
+            #expect(!client.store.state.announceProbes.isEmpty)
+        }
         await world.advance(seconds: Int(Transport.pathExpiry) + 3600, step: 3600)
+        #expect(!alice.hasPath(to: bob))
 
         let sent = await alice.send(alice.text(.tiny, to: bob), to: bob)
         await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
-        // A limitation of the library's own relay, not of a network whose hub is reference rnsd and
-        // whose peers re-announce (see the sibling test): the relay forwards a path request for an
-        // unknown destination only with `recursivePathRequests` (off by default, Transport.swift:1713)
-        // and does not relay a path response back to the requester (Transport.swift:1608).
-        let why: Comment = """
-            a send to a contact silent for a week fails: the library's relay, its route expired too, \
-            neither searches for an unknown destination by default nor relays the path response back
-            """
-        withKnownIssue(why) { #expect(alice.outcomes(of: sent) == [.confirmed(sent)]) }
-        withKnownIssue(why) { #expect(bob.inbox.count == 1) }
-        // `hadToLookForRecipient` only covers never-heard contacts (LXMFNode.swift:2038), so nothing
-        // tells the host that the node had to look again after a path expired.
+        #expect(alice.outcomes(of: sent) == [.failed(sent)])
+        #expect(bob.inbox.isEmpty)
+        // `hadToLookForRecipient` only covers never-heard contacts, so nothing tells the host that
+        // the node had to look again after a path expired.
 
-        let outcomes = alice.outcomes(of: sent)
-        let received = bob.inbox.count
         await world.advance(seconds: 90, step: 5)
-        #expect(alice.outcomes(of: sent) == outcomes)
-        #expect(bob.inbox.count == received)
+        #expect(alice.outcomes(of: sent) == [.failed(sent)])
+        #expect(bob.inbox.isEmpty)
         await world.shutDown()
     }
 

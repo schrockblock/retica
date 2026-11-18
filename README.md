@@ -211,9 +211,17 @@ What the example relies on:
   registered, or when you announce on it), `LXMFNode` asks the hub there for a path to its own
   delivery destination. A hub that heard the announce answers with its copy and nothing more
   happens. No answer within 15 s: it announces again on that interface and asks once more 75 s
-  later, at most twice per connection. LAN, BLE, radio and accepted-server interfaces are not
-  probed. You need do nothing. A host that also announces on reconnect is fine: the check then
-  counts from that announce, and still repairs at most twice per connection.
+  later, at most twice per connection, then nothing more until the interface reconnects. LAN, BLE,
+  radio and accepted-server interfaces are not probed. You need do nothing. A host that also
+  announces on reconnect is fine: the check then counts from that announce, and still repairs at
+  most twice per connection. What an answer proves: the hub holds a path to you through an
+  interface it still considers attached, not necessarily this connection. Against reference that
+  is enough, because it drops paths through interfaces that are gone within seconds and kills an
+  accepted socket to a vanished client by keepalive in about 30 s, well before the 75 s check; a
+  hub without those keepalives, or behind a proxy that keeps its side open, could answer from a
+  stale path and no repair would happen. The answer reaches you as
+  `.endpoint(.transport(.delegate(.ownAnnounceEchoed(destinationHash:interfaceID:))))`;
+  `LXMFNode` handles it and a host has nothing to do.
 - **Sending.** `.send(destinationHash:title:content:method:)` builds, signs and sends a message.
   `.opportunistic` goes as a single packet when it fits and is promoted to a link (`.direct`)
   when it does not. If no path is known, the router requests one. To know the message hash
@@ -224,6 +232,16 @@ What the example relies on:
   `propagationAccepted`, `deliveryFailed`, `deliveryRejected`, `deliveryCancelled`. It can get
   two successes (a direct and a propagated copy both landing), so handle them idempotently.
   Progress arrives as `deliveryProgress` / `propagationProgress` on the reference 0...1 scale.
+  A direct message sent as one packet over a link (packed 400 to 431 bytes: too big for one
+  opportunistic packet, small enough for one link packet) asks for a receipt and is confirmed by
+  the recipient's proof, as reference does (LXMessage.py:489-497), so it ends `deliveryConfirmed`
+  like any other size.
+- **Route confirmations.** When a hub answers a path request by replaying an announce you already
+  hold, the route is confirmed (or moved off an interface that has gone) and reported as
+  `.endpoint(.delegate(.pathConfirmed(destinationHash:hops:)))`, not as `pathLearned` or
+  `announceReceived`: nobody announced, so nothing about the contact (last heard, name, stamp
+  cost) changes. `LXMFNode` uses it to resume sends waiting for the route; a host has nothing to
+  do, and must not treat it as the contact being heard.
 - **`signatureValidated`** is false when the sender's identity is not known yet (no announce
   heard), so the signature could not be checked. Messages with a bad signature from a known
   sender, or not addressed to you, are dropped and never reach the delegate.
@@ -244,8 +262,8 @@ a packet can arrive on one and leave on another:
 
 | Slot | State | Notes |
 |---|---|---|
-| TCP client | `tcpClients: IdentifiedArrayOf<TCPEndpoint.State>` | One socket per node dialled. Give each a distinct `interfaceID` (ReTiCAMsgr uses `"tcp:<host>:<port>"`). Reconnects on drop by default. Remove one with `.removeTCPClient(_:)`. |
-| TCP server | `tcpServer: TCPServerEndpoint.State?` | Listens on a port so peers can dial you. No connection cap. Not discoverable: peers must be told your address and port. |
+| TCP client | `tcpClients: IdentifiedArrayOf<TCPEndpoint.State>` | One socket per node dialled. Give each a distinct `interfaceID` (ReTiCAMsgr uses `"tcp:<host>:<port>"`). Reconnects on drop by default. Remove one with `.removeTCPClient(_:)`. Writes only while connected: a frame sent while the slot is connecting or down is dropped, not queued for the next connection, as reference writes only while online (TCPInterface.py:314-315); retries above it (LXMF, links) resend. |
+| TCP server | `tcpServer: TCPServerEndpoint.State?` | Listens on a port so peers can dial you. No connection cap. Not discoverable: peers must be told your address and port. Writes only while listening, dropping frames otherwise, as the client does. |
 | BLE | `ble: BLEEndpoint.State?` | ble-reticulum protocol v2.2 over GATT, with an L2CAP path (v3) when the peer publishes a PSM. `BLEEndpoint.State(localIdentity: identity.hash)`. |
 | Meshtastic | `meshtastic: MeshtasticEndpoint.State?` | Reticulum over a Meshtastic radio, compatible with landandair's RNS_Over_Meshtastic interface. Needs `ReTiCAMeshtasticLive` and `$0.meshtasticDriver = .live(session:)`; without it the slot reports the adapter as unavailable. |
 | AutoInterface | `auto: AutoEndpoint.State?` | Reference `AutoInterface` peering over IPv6 link-local multicast on the LAN, no address needed. Each discovered peer is its own interface, `auto:<nic>/<addr>`. `AutoEndpoint.State(config:ifacNetworkName:ifacPassphrase:)`; IFAC is always size 16, as in the reference. Remove it with `.removeAuto`, not by setting `auto = nil`. Status (`dataPortInUse`, `multicastUnavailable`, `localNetworkDenied`, ...) arrives at `.auto(.interface(.delegate(...)))`. It cannot peer with an `rnsd` or NomadNet on the same Mac: whichever starts second gets `dataPortInUse`. |
@@ -593,6 +611,14 @@ single-packet messages. Only opportunistic (single-packet) messages arrive this 
 senders (Sideband, NomadNet) produce a wake-up, and a propagation node has to carry their
 content. See that package's README and its `docs/server-contract.md`.
 
+The app hands pushed packets to Transport with `.endpoint(.transport(.receivedPushed(interfaceID, raw)))`.
+Only DATA packets are acted on. The hub also pushes link requests, which are minutes old by the time
+the inbox is drained (their sender has given up and gone to a propagation node); answering one
+would open a half-open link and send a proof nobody waits for. Any pushed packet that is not DATA
+is therefore ignored and reported, every time it is handed over, as
+`.endpoint(.transport(.delegate(.pushedPacketIgnored(packetHash:interfaceID:))))`. Drop that
+entry from the push inbox when you see it, or it is replayed on every drain.
+
 ---
 
 # Part 2: compatibility with reference Reticulum
@@ -656,8 +682,8 @@ or compares ReTiCA's output with them. [The evidence](#how-to-tell-the-evidence)
 | Message format: pack, unpack, hash, signature | Implemented, cross-validated | A received message keeps its original bytes, so passing it on does not re-encode it. `fields` round-trip byte-for-byte; the library does not interpret them (attachments, images and so on are up to the app). |
 | MessagePack | Implemented, cross-validated | Every type the reference emits except ext, which RNS/LXMF payloads do not use. |
 | Opportunistic delivery | Implemented | With single-packet delivery proofs in both directions. |
-| Direct delivery (over a link; Resource for large messages) | Implemented | Progress, cancel, no resend while a transfer runs. |
-| Propagated delivery (client sends to a node) | Implemented, cross-validated (container, stamps) | Retries follow reference's timing (LXMRouter.py:3242-3304): a closed link to the node is reopened `DELIVERY_RETRY_WAIT` (10 s) later, a copy is charged no attempt while that link is being reopened, and it is sent the moment a link comes up (3291), so a node away for about a minute is reached again. The counting differs: reference charges a message only when it starts a link (3281-3282); ReTiCA charges the copy at each link-up instead, gives it at most 5 sends, and gives the node up to 5 link attempts before each link-up (the budget resets at every link-up), where reference allows 4 link attempts per message in all; on a slow path reference also lowers its limit (to max(3, round(50/rtt)), 2025) where ReTiCA keeps 5 and stretches the wait. A node that never answers ends the message after 5 attempts: about 2 minutes on TCP (up to about 2.7 when each reopen also waits out a path request), about 9 minutes behind an 80 s stretched wait. See `LXMFRouter.State.propagationLinkRetryWaits`. |
+| Direct delivery (over a link; Resource for large messages) | Implemented | Progress, cancel, no resend while a transfer runs. A message that fits one link packet is sent with a receipt and confirmed by its proof, as reference (LXMessage.py:489-497). A receipt that times out counts nothing, since the router's retry timer already resends and counts each attempt on the live link; reference instead tears the link down and counts the attempt at its next outbound pass (LXMessage.py:638-643, LXMRouter.py:3190-3207). |
+| Propagated delivery (client sends to a node) | Implemented, cross-validated (container, stamps) | Retries follow reference's timing (LXMRouter.py:3242-3304): a closed link to the node is reopened `DELIVERY_RETRY_WAIT` (10 s) later, a copy is charged no attempt while that link is being reopened, and it is sent the moment a link comes up (3291), so a node away for about a minute is reached again. The counting differs: reference charges a message only when it starts a link (3281-3282); ReTiCA charges the copy at each link-up instead (every link-up sends each copy waiting for it, once), and gives the node up to 5 link attempts before each link-up (the budget resets at every link-up), where reference allows 4 link attempts per message in all; on a slow path reference also lowers its limit (to max(3, round(50/rtt)), 2025) where ReTiCA keeps 5 and stretches the wait. The bound per copy: a Resource-sized copy is uploaded at most 5 times, so at most 5 link-ups and 25 link requests; a packet-sized copy is sent at most 5 times and failed at the next link-up, so at most 6 link-ups and 30 link requests. A node that never answers ends the message after 5 link attempts: about 2 minutes on TCP (up to about 2.7 when each reopen also waits out a path request), about 9 minutes behind an 80 s stretched wait. A node whose link keeps coming up and failing every upload ends it after about 10.5 minutes plus the transfers' timeouts (worst case about 13 minutes for a Resource-sized copy, 16 for a packet-sized one). See `LXMFRouter.State.propagationLinkRetryWaits`. |
 | Sync from a propagation node (`/get`) | Implemented | Identifies on the link first, as the reference node requires. |
 | Running a propagation node (serving clients) | Implemented | `LXMFServiceNode`, `PNNode`. In memory; the host persists. |
 | Propagation node peering (node-to-node sync, peering keys) | **Partial** | Offer/wanted exchange and peering-key generation and validation exist, and the keys are cross-validated. An offer holds only the entries whose stamp value meets the peer's advertised cost minus flexibility (cross-validated against reference `LXMPeer.sync`), and no sync starts until the peer's announce is known. Offers honour the peer's per-transfer and per-sync limits in reference weight order (cross-validated against reference `LXMPeer.sync`), and `PNNode` never re-offers ids in its in-memory handled set for that peer. Stamp validation is not throttled (reference refuses with `ERROR_THROTTLED`), and peering has not been tested against a reference `lxmd` in this repo. |
