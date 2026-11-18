@@ -210,6 +210,9 @@ final class NetworkPort {
     fileprivate var online = false
     fileprivate var plugged = true
     fileprivate var framesToLose = 0
+    /// Until this much virtual time has passed since the world began, the hub ignores what this
+    /// node writes to it.
+    fileprivate var deafUntil: Duration?
 
     fileprivate init(name: String, media: Set<Medium>, isRelay: Bool, wiring: Wiring) {
         self.name = name
@@ -416,6 +419,10 @@ final class MessagingWorld {
     /// clients: it gets one connection per uplink client that exists now (a relaunched client keeps
     /// its connection).
     func relay(_ name: String = "relay") -> RelayHub {
+        makeRelay(name, identity: Identity())
+    }
+
+    fileprivate func makeRelay(_ name: String, identity: Identity) -> RelayHub {
         let clients = ports.filter { $0.media.contains(.uplink) }.map(\.name)
         let port = makePort(name, [], linkLocal: newLinkLocal(), relayClients: clients)
         let wiring = port.wiring
@@ -425,7 +432,7 @@ final class MessagingWorld {
             wiring.apply(&$0)
         }
         store.exhaustivity = .off
-        let relay = RelayHub(name: name, identity: Identity(), store: store, port: port, world: self)
+        let relay = RelayHub(name: name, identity: identity, store: store, port: port, world: self)
         relays.append(relay)
         return relay
     }
@@ -552,6 +559,7 @@ final class MessagingWorld {
                         continue
                     }
                     guard sender.reachable, !socket.down.value else { continue }
+                    if socket.role == .uplink, let deafUntil = sender.deafUntil, elapsed < deafUntil { continue }
                     for destination in destinations(of: socket, from: sender) {
                         destination.input.yield(.data(frame))
                     }
@@ -934,6 +942,30 @@ extension Messenger {
 
     /// How many ratchets this client keeps (what its last ratchets-changed notice carried).
     var ratchetRingCount: Int { journal.ratchetRing.value.count }
+}
+
+extension MessagingWorld {
+    /// For `seconds` of virtual time from now, everything `client` writes to the relay is lost while
+    /// its socket stays open and it believes it is connected (rnsd drops every packet until its
+    /// transport identity has loaded). What the relay writes to it still arrives.
+    func hubIsDeaf(to client: NetworkPort, forSeconds seconds: Int) {
+        client.deafUntil = elapsed + .seconds(seconds)
+    }
+
+    /// The relay's process ends and a new one starts with the same identity and an empty memory.
+    /// Every client's connection drops (they redial if built with `reconnectingUplinks`) and the
+    /// relay gets a connection for each of them again. Nobody is told to announce.
+    func restartRelay(_ relay: RelayHub) async -> RelayHub {
+        await relay.store.send(.stop)
+        await settle()
+        relay.port.online = false
+        ports.removeAll { $0 === relay.port }
+        relays.removeAll { $0 === relay }
+        for port in ports where !port.isRelay && port.media.contains(.uplink) { dropSocket(of: port) }
+        let fresh = makeRelay(relay.name, identity: relay.identity)
+        await fresh.comeOnline()
+        return fresh
+    }
 }
 
 extension MessagingWorld {
