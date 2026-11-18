@@ -769,12 +769,18 @@ final class MessagingWorld {
     /// Link keepalives (`PacketContext.keepalive`) the node behind `port` wrote to any of its TCP
     /// connections at or after `since` (virtual time since the world began), lost frames included.
     func keepalivesWritten(by port: NetworkPort, since: Duration) -> Int {
+        packetsWritten(by: port, context: .keepalive, since: since)
+    }
+
+    /// Packets with `context` the node behind `port` wrote to any of its TCP connections at or after
+    /// `since` (default: ever), lost frames included. Link requests are `.request`.
+    func packetsWritten(by port: NetworkPort, context: PacketContext, since: Duration = .zero) -> Int {
         var count = 0
         for socket in port.wiring.sockets.values {
             for (frame, at) in socket.out.value where at >= since {
                 var deframer = HDLCDeframer()
                 for raw in deframer.ingest(frame) {
-                    if let packet = Packet(raw: raw), packet.context == .keepalive { count += 1 }
+                    if let packet = Packet(raw: raw), packet.context == context { count += 1 }
                 }
             }
         }

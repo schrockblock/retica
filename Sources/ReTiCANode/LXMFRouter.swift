@@ -93,14 +93,20 @@ public struct LXMFRouter {
         var propagationQueue: [Data: [PropagationItem]] = [:]
         /// Set when a sync was requested but the PN link is not yet active; drained on `.linkEstablished`.
         var pendingDownloadFromPN: Bool = false
+        /// `.syncFinished` closed the node link and its close has not been reported yet. That close
+        /// leaves `complete` and its last result as they are (`closed`). Cleared by any close of the
+        /// node's link, a link-up to it, a new sync request and a node switch, so it can never apply
+        /// to a later link's close.
+        var syncClosedItsLink = false
         /// Where the propagation node sync stands, on reference's `PR_*` scale
         /// (`LXMRouter.propagation_transfer_state`). Failure states are sticky until the next
         /// `.syncFromPropagationNode`; see `PropagationTransferState`. Every change is reported as
         /// `.delegate(.propagationTransferStateChanged)`.
         public var propagationTransferState: PropagationTransferState = .idle
         /// The number of messages the last completed sync downloaded (0 for an empty offer), as
-        /// reference's `propagation_transfer_last_result`. Cleared to nil whenever the sync's link
-        /// closes, as `acknowledge_sync_completion` does (LXMRouter.py:1875).
+        /// reference's `propagation_transfer_last_result`. Cleared to nil when the sync's link
+        /// closes, as `acknowledge_sync_completion` does (LXMRouter.py:1875), except the close
+        /// `.syncFinished` makes itself, which keeps it (see `syncClosedItsLink`).
         public var propagationTransferLastResult: Int? = nil
         /// What `.propagationTransferStateChanged` last reported; the body reports when it differs.
         var reportedTransfer = TransferReport(state: .idle, lastResult: nil)
@@ -328,7 +334,9 @@ public struct LXMFRouter {
     /// Transitions follow reference (LXMRouter.py:579-621, 1096-1106, 1683-1692, 1780-1883):
     /// a sync request sets `pathRequested`, `linkEstablishing` or `requestSent`; an empty offer or a
     /// download sets `complete`; `ERROR_NO_IDENTITY` / `ERROR_NO_ACCESS` set `noIdentityReceived` /
-    /// `noAccess`. When the sync's link closes: `complete` → `idle`; below `linkEstablished` →
+    /// `noAccess`. When the sync's link closes: `complete` → `idle` (unless the router closed it
+    /// itself for `.syncFinished`: then `complete` stays until the next sync request or a later
+    /// close of a link to the node); below `linkEstablished` →
     /// `linkFailed`; from `linkEstablished` up to `complete` → `transferFailed`; anything above
     /// `complete` is kept (sticky until the next sync request).
     ///
@@ -1002,10 +1010,14 @@ public struct LXMFRouter {
                 // Otherwise the link the sync ran on is gone: reference `clean_links`.
                 let isPN = dest == state.outboundPropagationNode
                 let syncWasWaiting = isPN && state.pendingDownloadFromPN
+                // The close `.syncFinished` made itself keeps `complete` and its result: in reference
+                // they last until the node reaps the link, minutes later, and the app shows them.
+                let closedBySync = isPN && state.syncClosedItsLink
+                if isPN { state.syncClosedItsLink = false }
                 defer {
                     if isPN {
                         if state.pendingDownloadFromPN { syncAwaitingLink(&state, dest) }
-                        else if !syncWasWaiting { syncLinkClosed(&state) }
+                        else if !syncWasWaiting && !closedBySync { syncLinkClosed(&state) }
                     }
                 }
                 let orphaned = clearDirectLink(&state, dest)
@@ -1165,6 +1177,7 @@ public struct LXMFRouter {
             case let .setOutboundPropagationNode(pn):
                 let old = state.outboundPropagationNode
                 state.outboundPropagationNode = pn
+                if old != pn { state.syncClosedItsLink = false }
                 // A sync to the old node is abandoned, as reference's `cancel_propagation_node_requests`
                 // ends one (LXMRouter.py:623-628, `reset_state=True`): back to idle. Left in progress,
                 // nothing would end it (the old node's link events are no longer the sync's), and
@@ -1224,6 +1237,7 @@ public struct LXMFRouter {
                 // timeout, the give-up, or a node switch moves it to an outcome.
                 guard !state.propagationTransferState.isInProgress, !state.pendingDownloadFromPN
                 else { return .none }
+                state.syncClosedItsLink = false
                 // A new request overwrites any outcome, a sticky failure included
                 // (`request_messages_from_propagation_node`, LXMRouter.py:588-616).
                 if case let .active(linkID) = state.directLinks[pn] {
@@ -1275,8 +1289,12 @@ public struct LXMFRouter {
                       !state.hasLinkWork(for: pn), state.pendingPropagatedCopies.isEmpty
                 else { return .none }
                 // Nothing is in flight here (no pending copy), so the orphan effect is empty. The close
-                // that the host reports next moves `complete` to idle (`closed`, `syncLinkClosed`).
+                // that the host reports next leaves `complete` and its result (`syncClosedItsLink`).
+                // From there: a new sync request starts over; a later close of a link to the node (a
+                // link opened since, closed by either end) goes to idle, as `clean_links` does; an
+                // error answer on a later sync sets its own state; a node switch leaves it.
                 let orphaned = clearDirectLink(&state, pn)
+                state.syncClosedItsLink = true
                 return .merge(orphaned, .cancel(id: CancelID.idle(pn)),
                               .send(.delegate(.closeLink(destinationHash: pn))))
 
@@ -1322,6 +1340,7 @@ public struct LXMFRouter {
                 state.directLinks[dest] = .active(linkID: linkID)
                 state.establishAttempts[dest] = nil
                 state.propagationLinkRetryWaits.remove(dest)   // its timer then finds nothing to do
+                if dest == state.outboundPropagationNode { state.syncClosedItsLink = false }
                 // Defensive: if a link arrived while we were still parked in awaitingPath, cancel
                 // the park timer — the park is over.
                 let cancelPathTimer: Effect<Action> = .cancel(id: CancelID.pathRequest(dest))

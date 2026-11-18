@@ -60,19 +60,73 @@ enum NodeWork: CaseIterable, Sendable, CustomTestStringConvertible {
 
 @Suite @MainActor struct LXMFRouterSyncLinkTests {
     /// Item 1, router leg: a completed sync with nothing else for the node closes its link, and the
-    /// close the host reports then ends the sync at idle, as `clean_links` does after `complete`.
-    @Test func aCompletedSyncWithNothingElseForTheNodeClosesItsLink() async {
+    /// close the host reports keeps `complete` and its result, as reference shows them until lxmd
+    /// reaps the link.
+    @Test func aCompletedSyncWithNothingElseForTheNodeClosesItsLinkAndStaysComplete() async {
         var state = routerState(.complete)
-        state.propagationTransferLastResult = 0
+        state.propagationTransferLastResult = 2
         let store = routerStore(state)
         await store.send(.syncFinished(linkID: syncLink))
         await store.receive(.delegate(.closeLink(destinationHash: pn)))
         #expect(store.state.directLinks[pn] == nil)
 
         await store.send(.linkClosed(destinationHash: pn))
+        #expect(store.state.propagationTransferState == .complete)
+        #expect(store.state.propagationTransferLastResult == 2)
+        #expect(store.state.directLinks[pn] == nil, "nothing reopens it")
+    }
+
+    /// The transitions out of `complete` after the sync's own close: a node switch leaves it; a
+    /// later link to the node that closes (either end) goes to idle, as `clean_links` does; a new
+    /// sync request starts over.
+    @Test(arguments: ["switch", "laterLinkCloses", "newSync"])
+    func whatEndsACompleteSyncAfterItsOwnClose(_ next: String) async {
+        var state = routerState(.complete)
+        state.propagationTransferLastResult = 1
+        let store = routerStore(state)
+        await store.send(.syncFinished(linkID: syncLink))
+        await store.send(.linkClosed(destinationHash: pn))
+        #expect(store.state.propagationTransferState == .complete)
+        switch next {
+        case "switch":
+            await store.send(.setOutboundPropagationNode(Data(repeating: 0x6F, count: 16)))
+            #expect(store.state.propagationTransferState == .complete)
+            #expect(store.state.propagationTransferLastResult == 1)
+        case "laterLinkCloses":
+            let later = Data(repeating: 0xC4, count: 16)
+            await store.send(.linkEstablished(destinationHash: pn, linkID: later))
+            await store.send(.linkClosed(destinationHash: pn))
+            #expect(store.state.propagationTransferState == .idle)
+            #expect(store.state.propagationTransferLastResult == nil)
+        default:
+            await store.send(.syncFromPropagationNode)
+            #expect(store.state.propagationTransferState == .linkEstablishing)
+            #expect(store.state.propagationTransferLastResult == 1, "kept until the new sync's outcome")
+        }
+    }
+
+    /// A close the router did not make for `.syncFinished` (the peer's, or one after the sync kept
+    /// the link for other work) still ends `complete` at idle.
+    @Test func aCloseNotMadeBySyncFinishedEndsCompleteAtIdle() async {
+        var state = routerState(.complete)
+        state.propagationTransferLastResult = 0
+        let store = routerStore(state)
+        await store.send(.linkClosed(destinationHash: pn))
         #expect(store.state.propagationTransferState == .idle)
         #expect(store.state.propagationTransferLastResult == nil)
-        #expect(store.state.directLinks[pn] == nil, "nothing reopens it")
+    }
+
+    /// The sync's own close is never reported (the host had no session for it). A later link to the
+    /// node that closes is not mistaken for that close: it ends `complete` at idle.
+    @Test func anUnreportedOwnCloseIsNotMistakenForALaterLinksClose() async {
+        var state = routerState(.complete)
+        state.propagationTransferLastResult = 1
+        let store = routerStore(state)
+        await store.send(.syncFinished(linkID: syncLink))
+        let later = Data(repeating: 0xC4, count: 16)
+        await store.send(.linkEstablished(destinationHash: pn, linkID: later))
+        await store.send(.linkClosed(destinationHash: pn))
+        #expect(store.state.propagationTransferState == .idle)
     }
 
     /// Item 1: any copy bound for the node keeps the link after the sync. Exhaustive: a `closeLink`
@@ -238,6 +292,7 @@ private enum Seen: Equatable, Sendable {
     case request(Data)
     case activity(Data)
     case finished(Data)
+    case syncRequest
 }
 
 private struct Recorded: Reducer {
@@ -252,6 +307,7 @@ private struct Recorded: Reducer {
             case let .endpoint(.sendRequestOverLink(_, "/get", data)): seen = .request(data)
             case let .router(.linkActivity(linkID)): seen = .activity(linkID)
             case let .router(.syncFinished(linkID)): seen = .finished(linkID)
+            case .router(.syncFromPropagationNode): seen = .syncRequest
             default: seen = nil
             }
             if let seen { log.withValue { $0.append(seen) } }
@@ -265,9 +321,16 @@ private struct Recorded: Reducer {
 /// `phase` and the router in `transfer`.
 @MainActor
 private func nodeStore(log: LockIsolated<[Seen]>, clock: TestClock<Duration>, phase: LXMFNode.SyncPhase? = nil,
-                       transfer: LXMFRouter.PropagationTransferState = .idle) -> TestStoreOf<Recorded> {
+                       transfer: LXMFRouter.PropagationTransferState = .idle,
+                       stampingForNode: Bool = false) -> TestStoreOf<Recorded> {
     var state = LXMFNode.State(identity: Identity(),
                                endpoint: tcpDriverEndpoint(host: "h", port: 4242, reconnectOnDrop: false))
+    if stampingForNode {
+        // An explicit `.sendViaPropagation` waiting for its propagation stamp.
+        state.stampQueue = [LXMFNode.StampJob(serial: 1, message: makeMessage(),
+                                              work: .propagated(explicit: true, deliveryCost: nil,
+                                                                recipient: Identity(), timestamp: 1700000000))]
+    }
     state.router.outboundPropagationNode = pn
     state.router.knownPaths.insert(pn)
     state.syncPhase[syncLink] = phase
@@ -425,5 +488,68 @@ private func closed(_ log: LockIsolated<[Seen]>) -> Bool { log.value.contains(.c
         #expect(store.state.syncRequestIDs[syncLink] == getID)
         #expect(log.value.filter { if case .request = $0 { return true }; return false }.count == requests)
         #expect(store.state.router.propagationTransferState == .requestSent)
+    }
+
+    /// The router reads a sync as `complete` once the download is in, while the purge is still out.
+    /// A sync request then waits for the purge's answer and is made after it, on the same link: the
+    /// purge's answer can never be read as a new list's, and the link is not closed under it.
+    @Test func aSyncRequestDuringThePurgeIsMadeOnceThePurgeIsAnswered() async throws {
+        let log = LockIsolated<[Seen]>([])
+        let store = nodeStore(log: log, clock: TestClock(), phase: .awaitingMessages, transfer: .requestSent)
+        await linkUp(store)
+        let blob = try #require(SyncStateFixtures.hex(SyncStateFixtures.json["blob"]))
+        await requestSent(store, getID)
+        await respond(store, getID, MsgPack.encode(.array([.bin(blob)])))
+        await requestSent(store, purgeID)
+        #expect(store.state.syncPhase[syncLink] == .awaitingPurge)
+        #expect(store.state.router.propagationTransferState == .complete)
+
+        await store.send(.syncFromPropagationNode)
+        await settle(store)
+        #expect(!log.value.contains(.syncRequest), "nothing is asked while the purge is out")
+        #expect(store.state.syncPhase[syncLink] == .awaitingPurge)
+
+        await respond(store, purgeID, MsgPack.encode(.array([])))
+        #expect(log.value.contains(.syncRequest), "the waiting sync is made now")
+        #expect(!log.value.contains(.finished(syncLink)))
+        #expect(!closed(log))
+        #expect(store.state.syncPhase[syncLink] == .awaitingList, "a new list request on the same link")
+        #expect(log.value.last == .request(MsgPack.encode(.array([.null, .null]))))
+    }
+
+    /// A sync request made during the purge is made after the link closes, when the purge fails.
+    @Test func aSyncRequestDuringAFailedPurgeIsMadeAfterTheClose() async throws {
+        let log = LockIsolated<[Seen]>([])
+        let store = nodeStore(log: log, clock: TestClock(), phase: .awaitingMessages, transfer: .requestSent)
+        await linkUp(store)
+        let blob = try #require(SyncStateFixtures.hex(SyncStateFixtures.json["blob"]))
+        await respond(store, getID, MsgPack.encode(.array([.bin(blob)])))
+        await requestSent(store, purgeID)
+        await store.send(.syncFromPropagationNode)
+        await settle(store)
+        #expect(!log.value.contains(.syncRequest))
+
+        await store.send(.endpoint(.delegate(.requestFailed(linkID: syncLink, requestID: purgeID))))
+        await settle(store)
+        #expect(closed(log))
+        #expect(!log.value.contains(.syncRequest), "not before the link is gone")
+        await store.send(.endpoint(.delegate(.linkClosed(linkID: syncLink, reason: .destinationClosed))))
+        await settle(store)
+        #expect(log.value.contains(.syncRequest))
+        #expect(store.state.router.propagationTransferState.isInProgress, "a new sync, on a new link")
+    }
+
+    /// An explicit `.sendViaPropagation` still in its stamp search is work for the node (the
+    /// router does not see it yet): a completed sync leaves the link up for it.
+    @Test func aPropagatedCopyInItsStampSearchKeepsTheLinkAfterASync() async {
+        let log = LockIsolated<[Seen]>([])
+        let store = nodeStore(log: log, clock: TestClock(), phase: .awaitingList, transfer: .requestSent,
+                              stampingForNode: true)
+        await linkUp(store)
+        await respond(store, listID, MsgPack.encode(.array([])))
+        #expect(store.state.router.propagationTransferState == .complete)
+        #expect(!log.value.contains(.finished(syncLink)))
+        #expect(!closed(log))
+        #expect(store.state.router.directLinks[pn] == .active(linkID: syncLink))
     }
 }

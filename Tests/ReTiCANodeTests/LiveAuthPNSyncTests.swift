@@ -159,6 +159,11 @@ private final class DefaultLXMD {
         return files.contains { $0.hasPrefix(transientId.hexString) }
     }
 
+    /// How many messages lxmd's message store holds.
+    var storedCount: Int {
+        ((try? FileManager.default.contentsOfDirectory(atPath: "\(dir)/lxmd/storage/lxmf/messagestore")) ?? []).count
+    }
+
     func stop() {
         process?.terminate()
         process?.waitUntilExit()
@@ -173,17 +178,7 @@ private struct Harness {
     @ObservableState
     struct State: Equatable { var node: LXMFNode.State }
     enum Action { case node(LXMFNode.Action) }
-    /// Every sync state change the node reported, in order. A completed sync closes its link at
-    /// once (`LXMFRouter.Action.syncFinished`), so `complete` lasts only until that close: a poll
-    /// of the state can miss it.
-    var reports = LockIsolated<[LXMFRouter.TransferReport]>([])
     var body: some ReducerOf<Self> {
-        Reduce { _, action in
-            if case let .node(.delegate(.propagationTransferStateChanged(s, r))) = action {
-                reports.withValue { $0.append(.init(state: s, lastResult: r)) }
-            }
-            return .none
-        }
         Scope(state: \.node, action: \.node) { LXMFNode() }
     }
 }
@@ -209,11 +204,10 @@ private func poll<T>(seconds: Double, _ value: () -> T?) async -> T? {
         try lxmd.start()
 
         let identity = Identity()
-        let reports = LockIsolated<[LXMFRouter.TransferReport]>([])
         let store = Store(initialState: Harness.State(node: LXMFNode.State(
             identity: identity,
             endpoint: TCPEndpoint.State(host: "127.0.0.1", port: UInt16(lxmd.port), reconnectOnDrop: true)))) {
-            Harness(reports: reports)
+            Harness()
         } withDependencies: { $0.context = .live }
         defer { store.send(.node(.endpoint(.stop))) }
         try await Task.sleep(for: .seconds(2))           // lxmd binds its port
@@ -222,10 +216,9 @@ private func poll<T>(seconds: Double, _ value: () -> T?) async -> T? {
 
         func syncUntil(_ goal: LXMFRouter.PropagationTransferState, seconds: Double) async -> LXMFRouter.PropagationTransferState? {
             var lastSync = Date.distantPast
-            let from = reports.value.count
             return await poll(seconds: seconds) { () -> LXMFRouter.PropagationTransferState? in
                 let current = store.state.node.router.propagationTransferState
-                if current == goal || reports.value.dropFirst(from).contains(where: { $0.state == goal }) { return goal }
+                if current == goal { return current }
                 let busy: Set<LXMFRouter.PropagationTransferState> = [.pathRequested, .linkEstablishing, .requestSent]
                 if !busy.contains(current), Date().timeIntervalSince(lastSync) > 5 {
                     lastSync = Date()
@@ -249,14 +242,70 @@ private func poll<T>(seconds: Double, _ value: () -> T?) async -> T? {
         try lxmd.start()
         let served = await syncUntil(.complete, seconds: 180)
         #expect(served == .complete, "got \(store.state.node.router.propagationTransferState)")
-        #expect(reports.value.contains(.init(state: .complete, lastResult: 0)))
+        #expect(store.state.node.router.propagationTransferLastResult == 0)
         // The completed sync closes its link to lxmd at once, rather than leaving lxmd to reap it
-        // after 180 s without data (`P_LINK_MAX_INACTIVITY`).
+        // after 180 s without data (`P_LINK_MAX_INACTIVITY`), and the state stays `complete`.
         let closedAfterSync = await poll(seconds: 10) {
             store.state.node.directLinks[lxmd.propagationHash] == nil ? true : nil
         }
         #expect(closedAfterSync == true)
-        #expect(store.state.node.router.propagationTransferState == .idle)
+        #expect(store.state.node.router.propagationTransferState == .complete)
+        #expect(store.state.node.router.propagationTransferLastResult == 0)
+    }
+
+    /// A message for us waits at a default lxmd. One sync downloads it once, purges it there (lxmd's
+    /// store is empty afterwards), ends `complete` with result 1, and our end closes the link.
+    @Test func aSyncDownloadsAMessageWaitingAtLxmdOncePurgesItAndClosesTheLink() async throws {
+        let lxmd = try DefaultLXMD()
+        defer { lxmd.stop(); lxmd.remove() }
+        try lxmd.start()
+        try await Task.sleep(for: .seconds(2))           // lxmd binds its port; it announces at 10 s
+
+        let me = Identity()
+        let myAddress = LXMessage.deliveryHash(identityHash: me.hash)
+        func client(_ identity: Identity) -> StoreOf<Harness> {
+            Store(initialState: Harness.State(node: LXMFNode.State(
+                identity: identity,
+                endpoint: TCPEndpoint.State(host: "127.0.0.1", port: UInt16(lxmd.port), reconnectOnDrop: true)))) {
+                Harness()
+            } withDependencies: {
+                $0.context = .live
+                $0.tcpConnectionPool = TCPConnectionPool.liveValue   // one socket each (see below)
+            }
+        }
+        let sender = client(Identity())
+        let recipient = client(me)
+        defer { sender.send(.node(.endpoint(.stop))); recipient.send(.node(.endpoint(.stop))) }
+        sender.send(.node(.endpoint(.start)))
+        recipient.send(.node(.endpoint(.start)))
+        recipient.send(.node(.registerDelivery))
+        sender.send(.node(.endpoint(.transport(.rehydrateKnownDestinations([
+            myAddress: KnownDestination(identity: Identity(publicKey: me.publicKey)!, appData: nil, lastHeard: Date()),
+        ])))))
+        let heard = await poll(seconds: 40) {
+            sender.state.node.endpoint.learned[lxmd.propagationHash] != nil
+                && recipient.state.node.endpoint.learned[lxmd.propagationHash] != nil ? true : nil
+        }
+        #expect(heard == true)
+
+        sender.send(.node(.setPropagationNode(destinationHash: lxmd.propagationHash)))
+        sender.send(.node(.sendViaPropagation(destinationHash: myAddress, title: Data("t".utf8),
+                                              content: Data("waiting at lxmd".utf8))))
+        let stored = await poll(seconds: 150) { lxmd.storedCount == 1 ? true : nil }
+        #expect(stored == true, "lxmd log:\n\(lxmd.log)")
+
+        recipient.send(.node(.setPropagationNode(destinationHash: lxmd.propagationHash)))
+        recipient.send(.node(.syncFromPropagationNode))
+        let done = await poll(seconds: 60) {
+            recipient.state.node.router.propagationTransferState == .complete
+                && recipient.state.node.directLinks[lxmd.propagationHash] == nil ? true : nil
+        }
+        #expect(done == true, "state \(recipient.state.node.router.propagationTransferState)")
+        #expect(recipient.state.node.router.propagationTransferLastResult == 1)
+        #expect(recipient.state.node.router.downloadedTransientIds.count == 1, "downloaded once")
+        let purged = await poll(seconds: 20) { lxmd.storedCount == 0 ? true : nil }
+        #expect(purged == true, "the purge reached lxmd")
+        #expect(recipient.state.node.router.propagationTransferState == .complete)
     }
 
     /// A default lxmd and our service node, both propagation nodes, announce and peer with each other.

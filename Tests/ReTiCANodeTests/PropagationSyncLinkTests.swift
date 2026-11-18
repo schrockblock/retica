@@ -154,6 +154,48 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    /// Bob's download is in and its purge is out, but the node is slow to answer the purge. Alice
+    /// leaves him a second message meanwhile, and his app asks for mail again. Nothing is asked on
+    /// the link until the purge is answered; then the waiting sync runs on the same link and
+    /// collects the second message.
+    @Test func aSyncRequestDuringThePurgeWaitsForItAndCollectsWhatArrivedMeanwhile() async {
+        let world = MessagingWorld()
+        let net = await productionPastTheProbe(world)
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        await world.advance(seconds: 300, step: 10)
+        #expect(alice.hasActiveLink(to: node.address), "alice's link to the node is still up")
+
+        world.plug(bob.port)
+        await bob.store.send(.syncFromPropagationNode)
+        let purging = await world.run(until: { bob.store.state.syncPhase.values.contains(.awaitingPurge) },
+                                      promptly: true)
+        #expect(purging)
+        await world.advanceHoldingOutput(of: node.port, seconds: 6) {
+            await alice.store.send(.sendViaPropagation(destinationHash: bob.address, title: Data(),
+                                                       content: Data("second".utf8)))
+            await world.run(until: { node.storedCount == 2 })
+            // The purge has reached the node; its answer is held.
+            let requestsBefore = world.packetsWritten(by: bob.port, context: .request)
+            await bob.sync()
+            #expect(world.packetsWritten(by: bob.port, context: .request) == requestsBefore,
+                    "no new list request while the purge is out")
+        }
+        await world.advance(upTo: 30, until: { bob.inbox.count == 2 })
+
+        #expect(bob.inbox.map(\.content) == ["first", "second"])
+        #expect(node.servedCount == 2, "each message served once")
+        #expect(bob.syncReports.filter { $0.state == .complete }
+                == [.init(state: .complete, lastResult: 1), .init(state: .complete, lastResult: 1)])
+        let closed = await world.advance(upTo: 5, until: { bob.openLinks(to: node.address) == 0 })
+        #expect(closed)
+        await world.shutDown()
+    }
+
     /// Alice's link to the node was opened for a message she left there 594 s ago and has carried
     /// nothing since. She syncs over it and the node is slow to answer: its answer reaches her 8 s
     /// later, after her link's 600 s idle deadline as it stood. The sync's request re-armed that

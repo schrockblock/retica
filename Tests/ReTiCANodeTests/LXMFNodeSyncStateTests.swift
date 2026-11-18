@@ -153,8 +153,15 @@ private func respond(_ store: TestStoreOf<Recorded>, _ data: Data) async {
         #expect(syncRequests(log) == (c.followUp.map { [$0] } ?? []))
 
         await closeSyncLink(store)
-        #expect(store.state.router.propagationTransferState.rawValue == c.stateAfterClose)
-        #expect(store.state.router.propagationTransferLastResult == c.lastResultAfterClose)
+        if finishedHere {
+            // That close is our own, and keeps `complete` and its result, as reference does until
+            // lxmd reaps the link (reference's own close, `clean_links`, is the fixture's value).
+            #expect(store.state.router.propagationTransferState.rawValue == c.stateAfterResponse)
+            #expect(store.state.router.propagationTransferLastResult == c.lastResultAfterResponse)
+        } else {
+            #expect(store.state.router.propagationTransferState.rawValue == c.stateAfterClose)
+            #expect(store.state.router.propagationTransferLastResult == c.lastResultAfterClose)
+        }
     }
 
     /// Review Focus 1. Wire 0xF1 (`ERROR_NO_ACCESS`) is `noAccess` (0xF4), never `linkFailed` (0xF1 in
@@ -174,10 +181,10 @@ private func respond(_ store: TestStoreOf<Recorded>, _ data: Data) async {
     }
 
     /// The propagation node was switched mid-sync and both have active links. The switch abandons
-    /// the old node's sync (idle, as reference's `cancel_propagation_node_requests` leaves it; before,
-    /// it stayed `requestSent`, which a sync request is now ignored in). The OLD node's link
-    /// answering `ERROR_NO_ACCESS` tears down that link only, and the new node's sync state is
-    /// untouched, by the answer and by the old link's close.
+    /// the old node's sync (idle, as reference's `cancel_propagation_node_requests` leaves it), and
+    /// a sync is then started with the new node. The OLD node's link answering `ERROR_NO_ACCESS`
+    /// tears down that link only, and the new node's sync (`requestSent`) is untouched, by the
+    /// answer and by the old link's close.
     @Test func aSwitchedAwayNodesErrorClosesOnlyItsOwnLink() async {
         let log = LockIsolated<[Seen]>([])
         let store = syncStore(phase: .awaitingList, transfer: .requestSent, log: log)
@@ -189,14 +196,18 @@ private func respond(_ store: TestStoreOf<Recorded>, _ data: Data) async {
         await store.skipReceivedActions(strict: false)
         #expect(store.state.router.directLinks[newPN] == .active(linkID: newLink))
         #expect(store.state.router.propagationTransferState == .idle)
+        await store.send(.syncFromPropagationNode)
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.router.propagationTransferState == .requestSent)
+        #expect(store.state.syncPhase[newLink] == .awaitingList)
 
         await respond(store, MsgPack.encode(.uint(LXMFPropagation.errorNoAccess)))
         #expect(closedSyncLink(log))
         #expect(!log.value.contains(.closeLink(newLink)))
-        #expect(store.state.router.propagationTransferState == .idle)
+        #expect(store.state.router.propagationTransferState == .requestSent)
 
         await closeSyncLink(store)
-        #expect(store.state.router.propagationTransferState == .idle)
+        #expect(store.state.router.propagationTransferState == .requestSent)
         #expect(store.state.router.directLinks[newPN] == .active(linkID: newLink))
         #expect(!reported(log).contains { $0.state == .noAccess || $0.state == .transferFailed })
     }
@@ -323,8 +334,9 @@ private func respond(_ store: TestStoreOf<Recorded>, _ data: Data) async {
         await store.skipReceivedActions(strict: false)
         #expect(reported(log) == [.init(state: .complete, lastResult: 0)])
 
+        // The empty offer closed the link itself (`.syncFinished`); that close keeps `complete`.
         await closeSyncLink(store)
-        #expect(reported(log) == [.init(state: .complete, lastResult: 0), .init(state: .idle, lastResult: nil)])
+        #expect(reported(log) == [.init(state: .complete, lastResult: 0)])
     }
 
     /// Deliberate departure from `clean_links`: the PN link closing with no sync run (it carried only
