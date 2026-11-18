@@ -53,6 +53,8 @@ import ComposableArchitecture
         // A burst's worth is opened at once with the old key; the rest wait for a retry.
         let atOnce = sent.filter { alice.outcomes(of: $0) == [.confirmed($0)] }.count
         #expect(atOnce == Transport.ratchetDeepScanBurst)
+        // The eventual-arrival half below is deliberately not tied to the deep scan: the retries
+        // recover by learning Bob's fresh ratchet. The `atOnce` half is the mutation-sensitive one.
         await world.advance(upTo: 600, until: {
             sent.allSatisfy { alice.outcomes(of: $0) == [.confirmed($0)] }
         })
@@ -105,23 +107,51 @@ import ComposableArchitecture
 
         let sent = await alice.send(alice.text(.tiny, to: bob), to: bob)
         await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
-        withKnownIssue("""
-            a send to a contact silent for a week fails: the hub's route expired too, and the library's relay \
-            neither searches for an unknown destination by default (Transport.swift:1713) nor hands the \
-            answer back to the requester when it does (Transport.swift:1608)
-            """) {
-            #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
-            #expect(bob.inbox.count == 1)
-        }
-        withKnownIssue("the app is told to show \"looking for them\" only for a contact whose announce it never heard (LXMFNode.swift:2038); a contact silent for a week is still in the contact list") {
-            #expect(alice.hadToLookForRecipient(of: sent))
-        }
+        // A limitation of the library's own relay, not of a network whose hub is reference rnsd and
+        // whose peers re-announce (see the sibling test): the relay forwards a path request for an
+        // unknown destination only with `recursivePathRequests` (off by default, Transport.swift:1713)
+        // and does not relay a path response back to the requester (Transport.swift:1608).
+        let why: Comment = """
+            a send to a contact silent for a week fails: the library's relay, its route expired too, \
+            neither searches for an unknown destination by default nor relays the path response back
+            """
+        withKnownIssue(why) { #expect(alice.outcomes(of: sent) == [.confirmed(sent)]) }
+        withKnownIssue(why) { #expect(bob.inbox.count == 1) }
+        // `hadToLookForRecipient` only covers never-heard contacts (LXMFNode.swift:2038), so nothing
+        // tells the host that the node had to look again after a path expired.
 
         let outcomes = alice.outcomes(of: sent)
         let received = bob.inbox.count
         await world.advance(seconds: 90, step: 5)
         #expect(alice.outcomes(of: sent) == outcomes)
         #expect(bob.inbox.count == received)
+        await world.shutDown()
+    }
+
+    /// What the host app does: both phones announce every ten hours, so every route is refreshed
+    /// long before it can expire, and a send after the week finds the contact.
+    @Test func afterAWeekInWhichPeersReannounceEveryTenHoursASendStillArrives() async {
+        let world = MessagingWorld()
+        let (alice, bob, _) = await world.pair(on: .throughRelay)
+
+        let tenHours = 10 * 3600
+        var waited = 0
+        while waited < Int(Transport.pathExpiry) + 3600 {
+            await world.advance(seconds: tenHours, step: 3600)
+            waited += tenHours
+            await alice.announce()
+            await bob.announce()
+            await world.advance(seconds: 5)
+        }
+
+        let sent = await alice.send(alice.text(.tiny, to: bob), to: bob)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
+        #expect(bob.inbox.count == 1)
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
+        #expect(bob.inbox.count == 1)
         await world.shutDown()
     }
 

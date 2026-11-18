@@ -1075,4 +1075,5 @@ final class RelayHub {
         await world.settle()
         await store.send(.enableRelay(identity))
         await world.settle()
-    }}
+    }
+}
