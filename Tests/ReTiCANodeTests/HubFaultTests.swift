@@ -13,7 +13,8 @@ import ComposableArchitecture
 @Suite(.timeLimit(.minutes(10))) @MainActor struct HubFaultTests {
 
     /// Both phones online behind the hub; the hub ignored everything alice wrote for her first
-    /// minute, so it never heard her launch announce. Bob announced normally. Ninety seconds in.
+    /// minute, so it never heard her launch announce. Bob announced normally. Seventy seconds in:
+    /// the hub hears her again, and her library has not yet asked it whether it heard her (75 s).
     private func aHubThatMissedAlicesLaunchAnnounce(_ world: MessagingWorld) async -> (alice: Messenger, bob: Messenger) {
         let alice = world.messenger("alice", on: [.uplink])
         let bob = world.messenger("bob", on: [.uplink])
@@ -23,7 +24,7 @@ import ComposableArchitecture
         await alice.comeOnline()
         await bob.comeOnline()
         await bob.announce()
-        await world.advance(seconds: 90, step: 5)
+        await world.advance(seconds: 70, step: 5)
         return (alice, bob)
     }
 

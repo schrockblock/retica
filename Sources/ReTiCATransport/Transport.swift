@@ -606,6 +606,13 @@ public struct Transport {
         /// Each request carries a fresh tag, as every `.requestPath` does: a hub drops a repeated
         /// destination+tag (RNS 1.6 Transport.py:2088-2097). `LXMFNode` asks its hub for a path to
         /// its own delivery destination this way, to learn whether the hub heard its announce.
+        ///
+        /// With `stampPathRequests` on, stamped requests are queued and searched per DESTINATION, not
+        /// per interface: a second `requestPathOn` for the same destination on another interface
+        /// replaces the queued one, or is coalesced into the running search (which goes out on the
+        /// first request's interface). Two interfaces probing at once can so lose one probe; for
+        /// `LXMFNode` that costs one unneeded repair announce on that interface, still within its
+        /// bound of two per connection.
         case requestPathOn(interface: InterfaceID, destinationHash: Data)
         /// A path-request stamp search for `destinationHash` ended: `request` is the stamped 64-byte
         /// payload to send, or nil when the search ran out `NetworkStamp.pathStampTimeout`.

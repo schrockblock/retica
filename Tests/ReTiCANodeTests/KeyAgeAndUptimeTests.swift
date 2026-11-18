@@ -103,6 +103,9 @@ import ComposableArchitecture
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)
 
+        // Finely through the announce probe after the introductions, so the hub's answers land and
+        // nobody repair-announces (see `MessagingWorld.advance(seconds:step:)`); then a silent week.
+        await world.advance(seconds: 240, step: 5)
         await world.advance(seconds: Int(Transport.pathExpiry) + 3600, step: 3600)
 
         let sent = await alice.send(alice.text(.tiny, to: bob), to: bob)
@@ -137,7 +140,9 @@ import ComposableArchitecture
         let tenHours = 10 * 3600
         var waited = 0
         while waited < Int(Transport.pathExpiry) + 3600 {
-            await world.advance(seconds: tenHours, step: 3600)
+            // Finely through the announce probe after the last announces, then hours at a time.
+            await world.advance(seconds: 240, step: 5)
+            await world.advance(seconds: tenHours - 240, step: 3600)
             waited += tenHours
             await alice.announce()
             await bob.announce()

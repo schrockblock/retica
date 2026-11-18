@@ -752,6 +752,18 @@ public struct LXMFNode {
     /// nothing (:3962-3963). No answer within `announceEchoWindow`: announce again on that interface
     /// and probe once more `announceProbeDelay` later, at most `maxRepairAnnounces` times.
     ///
+    /// What an echo proves: the hub holds a path to us through an interface it still considers
+    /// attached, not that the path is through THIS connection. That is enough in practice because
+    /// reference drops a path whose interface is gone, at load (RNS 1.6 Transport.py:555-582) and
+    /// on its table cull every 5 s (:1141-1144, interval :345), and an accepted TCP socket to a
+    /// vanished client is killed by keepalive in about 30 s (TCPInterface.py:84-87, set at 144-147),
+    /// all well before the 75 s probe. A hub without those keepalives (Windows) or behind a TCP
+    /// proxy that keeps its side open could echo from a stale path, and the repair would not happen.
+    ///
+    /// An echo that arrives before the probe is due (an answer to someone else's request cannot
+    /// reach us; a hub answers on the asking interface only, so in practice this is a late answer to
+    /// an earlier probe) ends the probe the same way: it is the same evidence.
+    ///
     /// Bound: per connection, without host action, one connect-time announce plus at most
     /// `maxRepairAnnounces` (2) repair announces and as many path requests; then nothing until the
     /// interface reconnects. A host announce on the interface restarts the wait (the probe checks the

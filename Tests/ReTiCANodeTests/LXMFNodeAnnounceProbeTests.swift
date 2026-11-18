@@ -178,6 +178,41 @@ private final class Node {
         #expect(node.probes(on: hub).count == 2)
     }
 
+    /// A reconnect on the same interface id is a new connection: a fresh budget of two repairs, its
+    /// wait counted from the reconnect, and the old connection's pending probe (due at 165 s) does
+    /// nothing.
+    @Test func aReconnectGetsAFreshBudgetAndTheOldTimerIsDead() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()
+        await node.advance(90)                                   // probe 1 unanswered, repair 1
+        #expect(node.announces(on: hub).count == 2)
+        await node.advance(10)
+        await node.store.send(.endpoint(.transport(.interfaceDisconnected(hub))))
+        await node.connect(hub)                                  // at 100 s
+        await node.advance(74)                                   // 174 s: past the old 165 s probe
+        #expect(node.probes(on: hub).count == 1, "the old connection's probe never went")
+        await node.advance(1)                                    // 175 s: the new connection's probe
+        #expect(node.probes(on: hub).count == 2)
+        await node.advance(3600)
+        #expect(node.announces(on: hub).count == 4, "one repair before, two on the new connection")
+        #expect(node.probes(on: hub).count == 3)
+        #expect(node.store.state.announceProbes[hub]?.repairs == 2)
+    }
+
+    /// An echo before the probe is due ends it as an answer would: no probe, no repair.
+    @Test func anEchoBeforeTheProbeIsDueEndsIt() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()
+        await node.advance(30)
+        await node.hubEchoes(on: hub)
+        #expect(node.store.state.announceProbes[hub]?.phase == .done)
+        await node.advance(3600)
+        #expect(node.probes(on: hub).isEmpty)
+        #expect(node.announces(on: hub).count == 1)
+    }
+
     /// Everything stops with the interface, before the probe or inside its window.
     @Test(arguments: [70, 80])
     func aDisconnectCancelsTheProbe(after seconds: Int) async {
