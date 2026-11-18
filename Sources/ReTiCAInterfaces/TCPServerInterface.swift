@@ -156,7 +156,9 @@ public struct TCPServerInterface {
                 return .send(.delegate(.connectionClosed(conn)))
 
             case let .send(conn, raw):
-                guard state.status == .listening else { return .none }   // every connection went with the listener
+                // Every connection went with the listener. Deliberately no counter or log in this
+                // module: reference drops these silently too.
+                guard state.status == .listening else { return .none }
                 state.outbox.append(OutboundFrame(conn: conn, framed: HDLC.frame(raw)))
                 return startWriter(&state)
 

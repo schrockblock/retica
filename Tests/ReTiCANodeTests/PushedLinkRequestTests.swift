@@ -18,15 +18,17 @@ enum PushReplayOrder: CaseIterable, Sendable, CustomTestStringConvertible {
     case beforeSocket
     /// A new process, socket up first, then the packets.
     case afterSocket
-    /// ReTiCAMsgr's foreground: the same process redials its closed hub socket and drains the
-    /// inbox in the same turn, so the packets arrive while the redial is in progress.
-    case duringRedial
+    /// ReTiCAMsgr's foreground sequence: the same process redials its closed hub socket and then
+    /// drains the inbox onto the hub slot without waiting. In this world the redial's `.connected`
+    /// is reduced before the first packet, so the packets land just after the socket is back up,
+    /// not while it is connecting (that window is covered by `TCPWriterWedgeTests`).
+    case rightAfterARedialInTheSameProcess
 
     var testDescription: String {
         switch self {
         case .beforeSocket: "beforeSocket"
         case .afterSocket: "afterSocket"
-        case .duringRedial: "duringRedial"
+        case .rightAfterARedialInTheSameProcess: "rightAfterARedialInTheSameProcess"
         }
     }
 }
@@ -61,7 +63,7 @@ enum PushReplayOrder: CaseIterable, Sendable, CustomTestStringConvertible {
             bob = await world.wake(bob, restoring: bob.saved())
             await world.connect(bob)
             await bob.drainPushInbox(pushed, on: bob.relaySlotID)
-        case .duringRedial:
+        case .rightAfterARedialInTheSameProcess:
             await bob.foreground(injecting: pushed)
         }
 

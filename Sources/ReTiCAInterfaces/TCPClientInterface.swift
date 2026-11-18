@@ -235,7 +235,8 @@ public struct TCPClientInterface {
                 // it is known. Any FIFO further down (an AsyncStream writer, a serial queue in the
                 // actor) is fed through the same racing Tasks and cannot recover it.
                 //
-                // Not online: dropped (see ONLY WHILE ONLINE above).
+                // Not online: dropped (see ONLY WHILE ONLINE above). Deliberately no counter or log
+                // in this module: reference drops these silently too.
                 guard state.status == .online else { return .none }
                 state.outbox.append(HDLC.frame(raw))
                 return startWriter(&state)
