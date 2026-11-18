@@ -191,8 +191,9 @@ public struct TransportEndpoint {
         case announce(destinationHash: Data, appData: Data?)
         /// Announce on ONE interface only (nothing when it is not connected) — see
         /// `Transport.Action.announce(interface:)`. A separate case so existing
-        /// `.announce(_, appData)` pattern matches keep compiling.
-        case announceOn(interface: InterfaceID, destinationHash: Data, appData: Data?)
+        /// `.announce(_, appData)` pattern matches keep compiling. `quiet: true` sends a quiet
+        /// announce (context PATH_RESPONSE, no ratchet rotation): see `Transport.Action.announce(quiet:)`.
+        case announceOn(interface: InterfaceID, destinationHash: Data, appData: Data?, quiet: Bool = false)
         case send(destinationHash: Data, plaintext: Data, receiptToken: Data? = nil)
         case enableRelay(Identity)
         /// Hand Transport the identity that signs tunnel-synthesis packets on each TCP client
@@ -360,8 +361,8 @@ public struct TransportEndpoint {
                 return .merge([.send(.transport(.deregisterLocalDestination(destinationHash: hash)))]
                               + open.map { .send(.closeLink(linkID: $0.linkID)) })
             case let .announce(h, a):               return .send(.transport(.announce(destinationHash: h, appData: a)))
-            case let .announceOn(i, h, a):          return .send(.transport(.announce(destinationHash: h, appData: a,
-                                                                                      interface: i)))
+            case let .announceOn(i, h, a, q):       return .send(.transport(.announce(destinationHash: h, appData: a,
+                                                                                      interface: i, quiet: q)))
             case let .send(h, p, token):            return .send(.transport(.send(destinationHash: h, plaintext: p,
                                                                                   receiptToken: token)))
             case let .enableRelay(identity):        return .send(.transport(.setTransportIdentity(identity)))

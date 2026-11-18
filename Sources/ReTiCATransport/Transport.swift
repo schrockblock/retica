@@ -292,8 +292,8 @@ public struct Transport {
         /// An announce or path response held until its destination's stamp exists.
         public struct PendingStampedAnnounce: Equatable, Sendable {
             public enum Kind: Equatable, Sendable {
-                /// `.announce(destinationHash:appData:interface:)` as it was sent.
-                case announce(appData: Data?, interface: InterfaceID?)
+                /// `.announce(destinationHash:appData:interface:quiet:)` as it was sent.
+                case announce(appData: Data?, interface: InterfaceID?, quiet: Bool = false)
                 /// A path response owed on the interface its request arrived on.
                 case pathResponse(interface: InterfaceID)
             }
@@ -602,7 +602,16 @@ public struct Transport {
         /// original behaviour). A non-nil `interface` sends on THAT interface only — used to
         /// re-announce on an interface that just came up (2026-10-16 Meshtastic spec, Contract 4) —
         /// and on nothing when it is not connected: never a silent fallback to every interface.
-        case announce(destinationHash: Data, appData: Data?, interface: InterfaceID? = nil)
+        ///
+        /// `quiet: true` sends a QUIET announce: the same signed announce, with context
+        /// `PATH_RESPONSE`. A hub takes it into its path table (and answers path requests from it)
+        /// but does not rebroadcast it nor charge it to the announce rate limit (reference RNS 1.6
+        /// gates both on `context != PATH_RESPONSE`); it re-points one hub's path to us without
+        /// flooding the network. It never rotates the ratchet ring: it carries the newest ratchet,
+        /// the one the last full announce or path response carried. It is meant for one hub, so it
+        /// needs a non-nil `interface`: `quiet: true` with `interface: nil` sends nothing and
+        /// changes nothing.
+        case announce(destinationHash: Data, appData: Data?, interface: InterfaceID? = nil, quiet: Bool = false)
         case requestPath(destinationHash: Data)
         /// `.requestPath`, on ONE interface only, and on nothing when that interface is not connected.
         /// Each request carries a fresh tag, as every `.requestPath` does: a hub drops a repeated
@@ -908,13 +917,18 @@ public struct Transport {
             // Emit an announce of `dest` (see `.announce` for the sticky app data rule, including why
             // the capture follows a successful pack). It rotates the ratchets first when due, and the
             // rotation is reported even if the announce then cannot be packed: the ring changed.
+            //
+            // A quiet announce (`quiet`) goes out with context PATH_RESPONSE and never rotates: it
+            // re-points one hub at us and carries the ratchet the last full announce carried. A
+            // rotation there would put on the network a ratchet that only that hub's path table
+            // knows, while every other peer holds the previous one.
             func emitAnnounce(_ dest: Destination, _ identity: Identity, appData: Data?, interface: InterfaceID?,
-                              stamp: Data?, _ state: inout State) -> Effect<Action> {
-                let rotated = rotateRatchetsIfDue(dest.hash, &state)
+                              quiet: Bool = false, stamp: Data?, _ state: inout State) -> Effect<Action> {
+                let rotated = quiet ? Effect<Action>.none : rotateRatchetsIfDue(dest.hash, &state)
                 let announcedAppData = appData ?? state.localAppData[dest.hash]
                 guard let raw = announceBytes(dest, identity, appData: announcedAppData, stamp: stamp,
                                               ratchet: announcedRatchet(dest.hash, state),
-                                              pathResponse: false, state) else { return rotated }
+                                              pathResponse: quiet, state) else { return rotated }
                 if let appData { state.localAppData[dest.hash] = appData }
                 let targets: [InterfaceID] = interface.map { state.interfaces[$0] != nil ? [$0] : [] }
                     ?? Array(state.interfaces.keys)
@@ -1014,9 +1028,9 @@ public struct Transport {
                     case let .pathResponse(interfaceID):
                         guard state.interfaces[interfaceID] != nil else { continue }
                         effects.append(emitPathResponse(dest, identity, on: interfaceID, stamp: stamp, &state))
-                    case let .announce(appData, interface):
+                    case let .announce(appData, interface, quiet):
                         effects.append(emitAnnounce(dest, identity, appData: appData, interface: interface,
-                                                    stamp: stamp, &state))
+                                                    quiet: quiet, stamp: stamp, &state))
                     }
                 }
                 return .merge(effects)
@@ -1097,21 +1111,24 @@ public struct Transport {
             func waitForStamp(_ item: State.PendingStampedAnnounce, _ state: inout State) -> Effect<Action> {
                 var item = item
                 var runningIndex: Int?
-                if case let .announce(_, interface) = item.kind {
+                if case let .announce(_, interface, quiet) = item.kind {
                     if let interface, state.interfaces[interface] == nil { return .none }
                     // The running item stays excluded through a preemption of its search, until it
-                    // leaves `pendingStampedAnnounces` (see `stampingItemSequence`).
+                    // leaves `pendingStampedAnnounces` (see `stampingItemSequence`). A quiet and a
+                    // full announce for the same interface are different keys: neither replaces the
+                    // other, since a quiet one taking a full one's place would leave every hub but
+                    // one without the announce.
                     let running = state.stampingItemSequence
                     state.pendingStampedAnnounces.removeAll {
                         guard $0.destinationHash == item.destinationHash,
-                              case let .announce(_, queuedInterface) = $0.kind,
-                              queuedInterface == interface else { return false }
+                              case let .announce(_, queuedInterface, queuedQuiet) = $0.kind,
+                              queuedInterface == interface, queuedQuiet == quiet else { return false }
                         return $0.sequence != running
                     }
                     runningIndex = state.pendingStampedAnnounces.firstIndex {
                         guard $0.sequence == running, $0.destinationHash == item.destinationHash,
-                              case let .announce(_, runningInterface) = $0.kind else { return false }
-                        return runningInterface == interface
+                              case let .announce(_, runningInterface, runningQuiet) = $0.kind else { return false }
+                        return runningInterface == interface && runningQuiet == quiet
                     }
                 }
                 // DIVERGENCE: reference keeps the item it is working on apart from the queue, so a
@@ -2314,7 +2331,10 @@ public struct Transport {
                 }
                 return .send(.delegate(.transmit(entry.interfaceID, raw)))
 
-            case let .announce(destinationHash, appData, interface):
+            case let .announce(destinationHash, appData, interface, quiet):
+                // A quiet announce is for one hub: without an interface it is ignored, app data
+                // included, rather than sent everywhere as a path response nobody asked for.
+                if quiet, interface == nil { return .none }
                 guard let dest = state.localDestinations[destinationHash],
                       let identity = dest.identity, identity.privateKey != nil
                 else { return .none }
@@ -2354,10 +2374,12 @@ public struct Transport {
                 //
                 // Stamping off (the default): sent at once, byte for byte as before.
                 guard state.stampDestinations else {
-                    return emitAnnounce(dest, identity, appData: appData, interface: interface, stamp: nil, &state)
+                    return emitAnnounce(dest, identity, appData: appData, interface: interface, quiet: quiet,
+                                        stamp: nil, &state)
                 }
                 if let stamp = usableStamp(dest, identity, &state) {
-                    return emitAnnounce(dest, identity, appData: appData, interface: interface, stamp: stamp, &state)
+                    return emitAnnounce(dest, identity, appData: appData, interface: interface, quiet: quiet,
+                                        stamp: stamp, &state)
                 }
                 // No stamp yet: the announce waits for one (reference `enqueue_stamped_announce`,
                 // Destination.py:297-301). Its sticky app data is captured NOW, so a path response
@@ -2371,7 +2393,8 @@ public struct Transport {
                 else { return .none }
                 if let appData { state.localAppData[destinationHash] = appData }
                 return waitForStamp(State.PendingStampedAnnounce(destinationHash: destinationHash,
-                                                                 kind: .announce(appData: appData, interface: interface)),
+                                                                 kind: .announce(appData: appData, interface: interface,
+                                                                                 quiet: quiet)),
                                     &state)
 
             case let .requestPath(destinationHash):

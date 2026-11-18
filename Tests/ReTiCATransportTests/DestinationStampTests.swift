@@ -461,7 +461,7 @@ private struct Fixtures: Decodable {
         #expect(queued.count == Transport.stampedQueuePerDestinationLimit)
         #expect(Transport.stampedQueuePerDestinationLimit == 8)
         let kept = queued.compactMap { item -> InterfaceID? in
-            if case let .announce(_, interface) = item.kind { return interface }
+            if case let .announce(_, interface, _) = item.kind { return interface }
             return nil
         }
         #expect(kept == Array(ids[1...8]), "the oldest eight waiting stay, the newer ones are dropped")
@@ -472,7 +472,7 @@ private struct Fixtures: Decodable {
         // A replacement of a queued announce needs no new slot, so it still lands at the quota.
         await store.send(.announce(destinationHash: busy.hash, appData: Data([0xEE]), interface: ids[3]))
         let replaced = store.state.pendingStampedAnnounces.first {
-            if case let .announce(_, interface) = $0.kind { return $0.destinationHash == busy.hash && interface == ids[3] }
+            if case let .announce(_, interface, _) = $0.kind { return $0.destinationHash == busy.hash && interface == ids[3] }
             return false
         }
         #expect(replaced?.kind == .announce(appData: Data([0xEE]), interface: ids[3]))

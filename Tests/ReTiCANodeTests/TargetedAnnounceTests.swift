@@ -75,8 +75,8 @@ private func routerWithTwoInterfaces() async -> (TestStoreOf<Transport>, Destina
         await store.skipReceivedActions(strict: false)
         store.exhaustivity = .on
         await store.send(.announceDeliveryOnInterface(i1))
-        await store.receive { if case let .endpoint(.announceOn(id, _, _)) = $0 { return id == i1 }; return false }
-        await store.receive { if case let .endpoint(.transport(.announce(_, _, id))) = $0 { return id == i1 }; return false }
+        await store.receive { if case let .endpoint(.announceOn(id, _, _, _)) = $0 { return id == i1 }; return false }
+        await store.receive { if case let .endpoint(.transport(.announce(_, _, id, _))) = $0 { return id == i1 }; return false }
         await store.receive { if case let .endpoint(.transport(.delegate(.transmit(id, _)))) = $0 { return id == i1 }; return false }
     }
 }
