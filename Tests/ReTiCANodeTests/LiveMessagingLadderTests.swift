@@ -148,6 +148,15 @@ private final class ReferenceNetwork {
         records("control.log").last.flatMap { $0.split(separator: "=").last.flatMap { Int($0) } }
     }
 
+    /// How many inbound links to its delivery destination the peer has seen open, ever.
+    func peerLinksSeen() -> Int { records("links.log").count }
+
+    /// How many messages the reference propagation node's router holds, by its own record.
+    func nodeStored() async -> Int? {
+        guard let answer = await command("node-stored"), answer.hasPrefix("ok node-stored ") else { return nil }
+        return Int(answer.dropFirst("ok node-stored ".count))
+    }
+
     func stop() {
         try? input.fileHandleForWriting.close()
         let end = Date().addingTimeInterval(15)
@@ -310,8 +319,9 @@ private func goesAsOneLinkPacket(_ size: MessageSize) -> Bool {
     /// peer. The peer's router is also told its echo was delivered, which means we proved it.
     @Test(arguments: MessageSize.allCases)
     func aMessageOfThisSizeReachesAReferencePeerAndItsEchoComesBack(size: MessageSize) async throws {
-        let (network, node) = try await Ladder.shared()
+        // Counted however this case ends, a failed start included, so the last case always stops them.
         defer { Task { @MainActor in await Ladder.done() } }
+        let (network, node) = try await Ladder.shared()
         try #require(network.isRunning, "the reference network has stopped. \(network.diagnosis)")
         let ready = await node.lookUp(network.peer, person: true)
         try #require(ready, "no route to the reference peer. \(network.diagnosis)")
@@ -355,6 +365,7 @@ private func goesAsOneLinkPacket(_ size: MessageSize) -> Bool {
         let first = node.text(.resource, to: network.peer, tag: "first-")
         let sentFirst = node.send(first, to: network.peer)
         #expect(await node.firstOutcome(of: sentFirst, within: 90) == [.confirmed(sentFirst)], "\(network.diagnosis)")
+        #expect(network.peerLinksSeen() == 1, "the first message came over one link")
 
         #expect(await network.command("drop-links") == "ok drop-links")
         #expect((network.linksDropped() ?? 0) >= 1, "the peer must have had our link to drop")
@@ -365,13 +376,16 @@ private func goesAsOneLinkPacket(_ size: MessageSize) -> Bool {
         let outcomes = await node.firstOutcome(of: sentSecond, within: 120)
         #expect(outcomes == [.confirmed(sentSecond)], "\(network.diagnosis)")
         #expect(network.peerReceived(sentSecond) != nil, "the reference peer never received it. \(network.diagnosis)")
+        #expect(network.peerLinksSeen() == 2, "the second message came over a new link")
 
         try await Task.sleep(for: .seconds(10))
         #expect(node.outcomes(of: sentSecond) == outcomes, "nothing more was reported")
     }
 
-    /// The peer's phone is off. Our message, with fallback on, is accepted by the reference
-    /// propagation node; when the peer comes back it collects it there, and its echo reaches us.
+    /// The peer's phone is off. Our message, with fallback on, is stored by the reference propagation
+    /// node (by the node's own record, not only what we are told). The app then withdraws its direct
+    /// copy, so only the node can deliver it: when the peer comes back it collects the message from
+    /// the node (method PROPAGATED, signature valid, once), and its echo reaches us.
     @Test func aMessageToAReferencePeerThatIsOffIsAcceptedByTheReferenceNodeAndDeliveredWhenItReturns() async throws {
         let network = try await ReferenceNetwork.start()
         defer { network.stop() }
@@ -382,24 +396,38 @@ private func goesAsOneLinkPacket(_ size: MessageSize) -> Bool {
         let nodeKnown = await node.lookUp(network.node, person: false)
         try #require(nodeKnown, "no route to the reference propagation node. \(network.diagnosis)")
         node.usePropagationNode(network.node)
+        #expect(await network.nodeStored() == 0, "the reference node holds nothing yet")
 
         #expect(await network.command("peer-off") == "ok peer-off")
         let text = node.text(.oneOverAnyHeader, to: network.peer, tag: "offline-")
         let sent = node.send(text, to: network.peer, fallbackToPropagation: true)
         let outcomes = await node.firstOutcome(of: sent, within: 240)
         #expect(outcomes == [.acceptedByPropagationNode(sent)], "\(network.diagnosis)")
+        var stored = await network.nodeStored()
+        for _ in 0..<20 where stored != 1 {
+            try await Task.sleep(for: .milliseconds(500))
+            stored = await network.nodeStored()
+        }
+        #expect(stored == 1, "the reference node's own router must hold the message. \(network.diagnosis)")
+
+        // The app gives up on reaching the peer directly. The node already has it, so nothing more
+        // is reported (`.cancelOutbound` after a copy succeeded is silent, LXMFNode.swift:1145-1149).
+        node.store.send(.node(.cancelOutbound(messageHash: sent)))
+        try await Task.sleep(for: .seconds(2))
+        #expect(node.outcomes(of: sent) == [.acceptedByPropagationNode(sent)], "cancelling after acceptance reports nothing")
 
         #expect(await network.command("peer-on") == "ok peer-on")
-        let echo = await poll(seconds: 180) { node.inbox.first { $0.content == text } }
-        #expect(echo?.validated == true, "the echo must arrive within 3 minutes. \(network.diagnosis)")
+        let collected = await poll(seconds: 180) { network.peerReceived(sent) }
+        print("LIVE offline: ours=\(node.outcomes(of: sent)) peer=\(collected ?? "nothing")")
+        #expect(collected?.contains("method=3") == true,
+                "the peer must collect it from the node within 3 minutes; 3 is LXMessage.PROPAGATED. \(network.diagnosis)")
+        #expect(collected?.contains("signature=True") == true, "the peer must verify our signature")
+        let echo = await poll(seconds: 60) { node.inbox.first { $0.content == text } }
+        #expect(echo?.validated == true, "the echo must reach us. \(network.diagnosis)")
 
-        // Long enough for the peer's next sync (every 10 s) to find the node's copy too.
         try await Task.sleep(for: .seconds(15))
-        // Our direct copy keeps retrying while the node holds the other, so the peer may take either
-        // first (method 2 direct, 3 propagated); its router delivers the message once either way.
-        print("LIVE offline: ours=\(outcomes) peer=\(network.peerReceivedAll(sent))")
         #expect(network.peerReceivedAll(sent).count == 1, "the peer's router delivered it once. \(network.diagnosis)")
         #expect(node.inbox.filter { $0.content == text }.count == 1, "the echo arrives once")
-        #expect(node.outcomes(of: sent) == outcomes, "nothing more was reported")
+        #expect(node.outcomes(of: sent) == [.acceptedByPropagationNode(sent)], "nothing more was reported")
     }
 }

@@ -36,32 +36,33 @@ run with `Topology.sharedSegment`, `.throughRelay` and `.lan`. `Off` and `On` ar
 |---|---|---|---|---|---|---|
 | tiny ("hi") | Ladder | Ladder | Ladder | Off, On | `PushedDeliveryTests.aPushedMessageIsShownBeforeTheSocketIsUp`, `.aPushedMessageToAnOldKeyIsShown`, `.aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry` | Live |
 | 399 fitsAnyHeader | Ladder | Ladder | Ladder | Off, On | none | Live |
-| 400 oneOverAnyHeader | Ladder | Ladder | Ladder | Off, On | none | Live; `LiveMessagingLadderTests.aMessageToAReferencePeerThatIsOffIsAcceptedByTheReferenceNodeAndDeliveredWhenItReturns` |
+| 400 oneOverAnyHeader | Ladder | Ladder | Ladder | Off, On | none | Live; `LiveMessagingLadderTests.aMessageToAReferencePeerThatIsOffIsAcceptedByTheReferenceNodeAndDeliveredWhenItReturns` (the reference node's own store holds it, our direct copy is then cancelled, and the returning reference peer collects it from the node: method PROPAGATED, signature valid, once) |
 | 407 referenceOnePacket | Ladder | Ladder | Ladder | Off, On | none | Live |
 | 408 oneOverReference | Ladder | Ladder | Ladder | Off, On | none | Live |
 | 431 fillsALinkPacket | Ladder | Ladder | Ladder | Off, On | none | Live |
 | 432 oneOverALinkPacket | Ladder | Ladder | Ladder | Off, On | none | Live |
-| 2000 resource | Ladder; `MessageSizeLadderTests.twoLongMessagesSentTogetherBothArrive`, `.longMessagesCrossingInBothDirectionsBothArrive` | Ladder; same two | Ladder; same two | Off, On; `ProductionTopologyTests.aLinkToTheNodeThatDiesMidUploadIsRetriedAndTheMessageIsStoredOnce` | `PushedDeliveryTests.aLongMessageToASleepingPhoneGoesToTheNodeNotThePush` (goes to the node, not the push) | Live; `LiveMessagingLadderTests.afterTheReferencePeerDropsItsLinksTheNextLongMessageStillArrives` |
+| 2000 resource | Ladder; `MessageSizeLadderTests.twoLongMessagesSentTogetherBothArrive`, `.longMessagesCrossingInBothDirectionsBothArrive` | Ladder; same two | Ladder; same two | Off, On; `ProductionTopologyTests.aLinkToTheNodeThatDiesMidUploadIsRetriedAndTheMessageIsStoredOnce` | `PushedDeliveryTests.aLongMessageToASleepingPhoneGoesToTheNodeNotThePush` (nothing pushed opens to it; the woken phone collects it from the node while the sender is unplugged) | Live; `LiveMessagingLadderTests.afterTheReferencePeerDropsItsLinksTheNextLongMessageStillArrives` (the second message arrives over a new link) |
 
 Single packets are the only thing a push carries, so "none" in the pushed column for 399 to 432 is a
 gap in the scenarios, not a claim that those sizes cannot be pushed: 399 is one packet and could be.
 
 ## History: the fix each scenario reproduces
 
-Each of these fails with its fix undone (the task reports under `.superpowers/sdd/2026-11-17-messaging-scenario-matrix/`
-record the mutation and the run).
+Each of these fails with its fix undone. "Added in" names the commits that added and revised the
+scenario. The mutation that undoes each fix is spelled out in the plan,
+`docs/superpowers/plans/2026-11-17-messaging-scenario-matrix.md` (each task's "Mutation" step).
 
-| Fix | What went wrong | Scenario |
-|---|---|---|
-| `3d74fe8` opportunistic only up to RNS `ENCRYPTED_MDU` | a 384 to 391 byte payload never sent behind a relay: the relay's header made the packet too large | `MessageSizeLadderTests.aMessageOfThisSizeArrivesOnceAndIsConfirmed`, sizes 400 and 407 on `.throughRelay`; live: `LiveMessagingLadderTests.aMessageOfThisSizeReachesAReferencePeerAndItsEchoComesBack`, sizes 400 and 407 through the reference hub |
-| `0ea2a3f` a relay returns single-packet proofs | a message through a relay arrived but its sender was never told | `ProductionTopologyTests.aMessageToAPhoneThatIsOnGoesStraightThere`, sizes tiny and 399 |
-| `7a00261` a hub's path answer for a held route is reported | after a link to the node died, the next stored message never left | `SendAfterFailureTests.afterTheLinkToTheNodeDiesTheNextStoredMessageStillReachesIt` (fails with this fix alone undone) |
-| `4d1d775` parked destinations connect once Transport holds a route; `1b7cbd3` the router knows restored paths | after a relaunch, a node named before the saved paths loaded, or a contact, was never reached | `SendAfterFailureTests.aNodeNamedBeforeTheSavedPathsLoadIsStillReached` (fails with `7a00261`, `4d1d775` and `1b7cbd3` all undone), `SendAfterFailureTests.afterARelaunchASendGoesOutWithoutLooking` (fails with `4d1d775` and `1b7cbd3` undone). Each of the two covers the other's case, so neither alone is observable here |
-| `d4fb807` bound the inbound own-ratchet decrypt cost (the deep scan) | a sender holding an old key of ours could not get through | `KeyAgeAndUptimeTests.aSenderHoldingAnOldKeyOfOursStillGetsThrough`, `.moreOldKeyMessagesThanTheBurstAllArriveEventually`, `.aRelaunchAfterManyRotationsStillOpensAMessageToAnOldKey` |
-| `822a3ef` one decrypt per download with the whole ring | a message waiting on the node did not open after many key rotations | `KeyAgeAndUptimeTests.aMessageWaitingOnTheNodeOpensAfterManyKeyRotations` |
-| `1d2ec1b` pushed packets decrypt with the whole ratchet ring | a pushed message to an old key was not shown | `PushedDeliveryTests.aPushedMessageToAnOldKeyIsShown` |
-| app `63833f1` ten-hour re-announce | a hub that missed a phone's launch announce never learned it | `HubFaultTests.aPhoneWhoseLaunchAnnounceTheHubMissedCanStillBeMessaged` and `.afterTheHubRestartsAndIsDeafForItsFirstMinuteMessagesFlowAgain` record that the library alone still loses it (see below) |
-| `fb96b76` revert: cached path responses do not report `.pathLearned` | a vanished contact showed as just heard | `SendAfterFailureTests.aContactWhoIsGoneFailsEvenThoughTheHubStillRemembersThem` records that `7a00261` brought it back (see below) |
+| Fix | What went wrong | Scenario | Added in |
+|---|---|---|---|
+| `3d74fe8` opportunistic only up to RNS `ENCRYPTED_MDU` | a 384 to 391 byte payload never sent behind a relay: the relay's header made the packet too large | `MessageSizeLadderTests.aMessageOfThisSizeArrivesOnceAndIsConfirmed`, sizes 400 and 407 on `.throughRelay`; live: `LiveMessagingLadderTests.aMessageOfThisSizeReachesAReferencePeerAndItsEchoComesBack`, sizes 400 and 407 through the reference hub | `eea70c1`; live `4407bf5` |
+| `0ea2a3f` a relay returns single-packet proofs | a message through a relay arrived but its sender was never told | `ProductionTopologyTests.aMessageToAPhoneThatIsOnGoesStraightThere`, sizes tiny and 399 | `9fda83c` |
+| `7a00261` a hub's path answer for a held route is reported | after a link to the node died, the next stored message never left | `SendAfterFailureTests.afterTheLinkToTheNodeDiesTheNextStoredMessageStillReachesIt` (fails with this fix alone undone) | `7a458de` |
+| `4d1d775` parked destinations connect once Transport holds a route; `1b7cbd3` the router knows restored paths | after a relaunch, a node named before the saved paths loaded, or a contact, was never reached | `SendAfterFailureTests.aNodeNamedBeforeTheSavedPathsLoadIsStillReached` (fails with `7a00261`, `4d1d775` and `1b7cbd3` all undone), `SendAfterFailureTests.afterARelaunchASendGoesOutWithoutLooking` (fails with `4d1d775` and `1b7cbd3` undone). Each of the two covers the other's case, so neither alone is observable here | `7a458de`, `2e1ae70` |
+| `d4fb807` bound the inbound own-ratchet decrypt cost (the deep scan) | a sender holding an old key of ours could not get through | `KeyAgeAndUptimeTests.aSenderHoldingAnOldKeyOfOursStillGetsThrough`, `.moreOldKeyMessagesThanTheBurstAllArriveEventually`, `.aRelaunchAfterManyRotationsStillOpensAMessageToAnOldKey` | `218ea12`, `5db4804` |
+| `822a3ef` one decrypt per download with the whole ring | a message waiting on the node did not open after many key rotations | `KeyAgeAndUptimeTests.aMessageWaitingOnTheNodeOpensAfterManyKeyRotations` | `218ea12`, `5db4804` |
+| `1d2ec1b` pushed packets decrypt with the whole ratchet ring | a pushed message to an old key was not shown | `PushedDeliveryTests.aPushedMessageToAnOldKeyIsShown` | `d1611e3`, `21d8969` |
+| app `63833f1` ten-hour re-announce | a hub that missed a phone's launch announce never learned it | `HubFaultTests.aPhoneWhoseLaunchAnnounceTheHubMissedCanStillBeMessaged` and `.afterTheHubRestartsAndIsDeafForItsFirstMinuteMessagesFlowAgain` record that the library alone still loses it (see below) | `2362a5f`, `adb1bd9` |
+| `fb96b76` revert: cached path responses do not report `.pathLearned` | a vanished contact showed as just heard | `SendAfterFailureTests.aContactWhoIsGoneFailsEvenThoughTheHubStillRemembersThem` records that `7a00261` brought it back (see below) | `7a458de` |
 
 ## Known issues these scenarios record
 

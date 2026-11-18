@@ -12,7 +12,9 @@ Three reference processes, each its own Reticulum instance with its own config d
   peer  an LXMF 1.3 client that echoes every message it receives back to its sender, same title and
         content, desired method OPPORTUNISTIC (the reference switches to DIRECT itself when the content
         does not fit one packet, LXMessage.py:404-408). Stamp cost none, so nothing is enforced. It
-        syncs from `pn` every 10 s. TCPClientInterface to the hub.
+        asks `pn` for its messages as soon as it starts (`request_messages_from_propagation_node`,
+        requesting the node's path first if it has none) and again every 10 s. TCPClientInterface to
+        the hub.
 
 Ready: once the hub holds a path to the peer's delivery destination and to the node's propagation
 destination, that is, both have announced THROUGH the hub, this prints ONE line on stdout:
@@ -29,6 +31,8 @@ Control, one command per stdin line, each answered by one stdout line `ok <comma
   peer-off    the peer process stops (SIGTERM, so it saves its state as a quitting client does)
   peer-on     the peer process starts again, same identity and storage; answered once the hub has
               heard its new announce
+  node-stored answered `ok node-stored <count>`: how many messages the propagation node's router
+              holds in `propagation_entries`, as the node process last published them
 
 End of stdin (the test process went away) stops everything. Each child also exits when its own stdin
 closes, so nothing outlives this process.
@@ -37,6 +41,8 @@ Logs (all at RNS loglevel 5): the hub's on this process's stderr; `<workdir>/pn.
 `<workdir>/peer.log` (appended across restarts); and the peer's own records:
   <workdir>/peer/received.log  one line per message the peer's router delivered to it
   <workdir>/peer/echo.log      one line per echo queued, delivered or failed
+  <workdir>/peer/links.log     one line per inbound link to its delivery destination, as it appears
+and the node's: <workdir>/pn/stored, one line "<transient id> <destination>" per stored message.
 """
 import json
 import os
@@ -109,8 +115,14 @@ def run_pn(directory, port):
     router.enable_propagation()     # announces after NODE_ANNOUNCE_DELAY (20 s, LXMRouter.py:403-405)
     publish(directory, "address", RNS.hexrep(router.propagation_destination.hash, delimit=False))
     exit_when_stdin_closes()
+    # What the node's own router holds: one line per stored message, "<transient id> <destination>",
+    # straight from `propagation_entries`, which only `lxmf_propagation` fills (LXMRouter.py:2881).
     while True:
-        time.sleep(1)
+        entries = list(router.propagation_entries.items())
+        publish(directory, "stored", "".join("%s %s\n" % (RNS.hexrep(tid, delimit=False),
+                                                         RNS.hexrep(entry[0], delimit=False))
+                                             for tid, entry in entries))
+        time.sleep(0.2)
 
 
 def run_peer(directory, port, pn_hex):
@@ -178,9 +190,15 @@ def run_peer(directory, port, pn_hex):
     last_announce = 0
     last_sync = 0
     resync = (LXMF.LXMRouter.PR_IDLE, LXMF.LXMRouter.PR_COMPLETE)
+    seen_links = set()
     while True:
         time.sleep(0.2)
         now = time.time()
+        # Every inbound link to our delivery destination, once, as it appears (Destination.py:533).
+        for link in list(source.links):
+            if link.link_id not in seen_links:
+                seen_links.add(link.link_id)
+                record(directory, "links.log", "link=%s" % RNS.hexrep(link.link_id, delimit=False))
         with lock:
             waiting = list(pending)
         for entry in waiting:
@@ -344,6 +362,12 @@ def supervise(port, workdir):
                     break
                 time.sleep(0.2)
             say("ok peer-on" if heard_since(started) else "error peer-on the hub did not hear the peer's announce")
+        elif command == "node-stored":
+            try:
+                with open(os.path.join(pn_dir, "stored")) as f:
+                    say("ok node-stored %d" % len(f.read().splitlines()))
+            except OSError as e:
+                say("error node-stored %s" % e)
         else:
             say("error %s unknown command" % command)
 
