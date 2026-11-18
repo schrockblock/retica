@@ -620,9 +620,9 @@ final class MessagingWorld {
                 announced = true
             }
         }
-        return announced
         for host in propagationHosts { await host.store.skipReceivedActions(strict: false) }
         for relay in relays { await relay.store.skipReceivedActions(strict: false) }
+        return announced
     }
 
     /// Run the network until nothing has moved for a while. Virtual time does not pass. Work a node
