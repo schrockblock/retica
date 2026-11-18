@@ -501,12 +501,16 @@ final class MessagingWorld {
     /// Run the network until nothing has moved for a while. Virtual time does not pass. Work a node
     /// does off the main actor (a stamp search) may still be going: wait for its result with
     /// `run(until:)`.
-    func settle() async {
+    ///
+    /// With `stopWhen`, stops as soon as it holds after a pass of carrying, instead of running to
+    /// quiet: the way to act in the middle of an exchange that would otherwise finish in one go.
+    func settle(stopWhen: (() -> Bool)? = nil) async {
         var idle = 0
         while idle < 4 {
             await Task.megaYield()
             let moved = await carry()
             await drain()
+            if let stopWhen, stopWhen() { return }
             if moved {
                 idle = 0
             } else {
@@ -519,10 +523,14 @@ final class MessagingWorld {
     /// Run the network, without virtual time passing, until `done` holds. False when it never did
     /// within `timeout` of real time.
     @discardableResult
-    func run(until done: () -> Bool, timeout: Duration = .seconds(20)) async -> Bool {
+    func run(until done: () -> Bool, timeout: Duration = .seconds(20), promptly: Bool = false) async -> Bool {
         let deadline = ContinuousClock.now + timeout
         while true {
-            await settle()
+            if promptly {
+                await withoutActuallyEscaping(done) { await settle(stopWhen: $0) }
+            } else {
+                await settle()
+            }
             if done() { return true }
             if ContinuousClock.now >= deadline { return false }
             try? await Task.sleep(for: .milliseconds(2))
@@ -547,11 +555,14 @@ final class MessagingWorld {
     /// Let up to `seconds` of virtual time pass, stopping as soon as `done` holds. At each second
     /// the nodes get a moment of real time to finish work they do off the main actor.
     @discardableResult
-    func advance(upTo seconds: Int, until done: () -> Bool) async -> Bool {
-        if await run(until: done, timeout: .milliseconds(50)) { return true }
+    ///
+    /// With `promptly`, `done` is also checked between passes of carrying frames, so it can be
+    /// caught part-way through an exchange that finishes within one second of virtual time.
+    func advance(upTo seconds: Int, promptly: Bool = false, until done: () -> Bool) async -> Bool {
+        if await run(until: done, timeout: .milliseconds(50), promptly: promptly) { return true }
         for _ in 0..<seconds {
             await clock.advance(by: .seconds(1))
-            if await run(until: done, timeout: .milliseconds(50)) { return true }
+            if await run(until: done, timeout: .milliseconds(50), promptly: promptly) { return true }
         }
         return false
     }
@@ -675,6 +686,14 @@ final class Messenger {
         return hop
     }
 
+    /// Whether the router holds an active or establishing link to `destination`.
+    func isLinked(to destination: Data) -> Bool {
+        switch store.state.router.directLinks[destination] {
+        case .establishing, .active: true
+        case .awaitingPath, nil: false
+        }
+    }
+
     /// What the host has on disk right now.
     func saved() -> SavedSession {
         SavedSession(paths: store.state.endpoint.learned,
@@ -787,6 +806,26 @@ extension MessagingWorld {
         }
         await bringOnline(alice, bob)
         return (alice, bob, hub)
+    }
+}
+
+/// What ships: two phones and a propagation node that reach each other only through one hub.
+struct ProductionNetwork { let alice: Messenger, bob: Messenger, node: PropagationHost, relay: RelayHub }
+
+extension MessagingWorld {
+    /// All four online, clients introduced, both clients using `node`. `ratchets` applies to both clients.
+    func production(ratchets: Bool = true) async -> ProductionNetwork {
+        let alice = messenger("alice", on: [.uplink], ratchets: ratchets)
+        let bob = messenger("bob", on: [.uplink], ratchets: ratchets)
+        let node = propagationHost("node", on: [.uplink])
+        let relay = self.relay()
+        await relay.comeOnline()
+        await bringOnline(alice, bob)
+        await node.comeOnline()
+        await advance(seconds: 5)
+        await alice.usePropagationNode(node)
+        await bob.usePropagationNode(node)
+        return ProductionNetwork(alice: alice, bob: bob, node: node, relay: relay)
     }
 }
 
