@@ -1937,8 +1937,11 @@ public struct LXMFNode {
                 // down here instead and lets the next outbound pass count the attempt
                 // (`__link_packet_timed_out`, LXMessage.py:638-643; LXMRouter.py:3190-3207).
                 if LXMFNode.isDirectReceiptToken(token) { return .none }
-                // A lost propagated packet is treated as a retry-due so the copy isn't silently dropped.
-                return .send(.router(.retryDue(messageHash: token, leg: .propagated)))
+                // A propagated packet's lost proof is not charged either (it was, as a `retryDue`,
+                // so a short message failed within half a minute of silence): the router closes the
+                // node link, as reference does, and the copy goes again, charged once, when the link
+                // is reopened (`LXMFRouter.Action.propagatedPacketTimedOut`).
+                return .send(.router(.propagatedPacketTimedOut(messageHash: token)))
 
             case let .endpoint(.delegate(.singlePacketDelivered(token))):
                 return .send(.router(.opportunisticDelivered(messageHash: token)))

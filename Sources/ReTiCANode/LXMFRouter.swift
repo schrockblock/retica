@@ -190,6 +190,10 @@ public struct LXMFRouter {
         ///    times and failed, without a send, at the next link-up: at most 6 link-ups (counting the
         ///    one that drained it from the queue) and 30 link requests.
         ///    `aNodeLinkThatKeepsComingUpAndDroppingStillFailsAPacketCopyAtItsBudget` pins the sends.
+        ///    A lost proof is a dropped link too: its receipt timeout closes the node link and charges
+        ///    nothing (`.propagatedPacketTimedOut`), so a link that stays up but loses every proof
+        ///    costs one or two charges per link-up (the link-up's send, and the retry timer's if it
+        ///    fires before the receipt times out) and stays within the same bound.
         /// A step usually costs the retry wait plus the establishment timeout (25 s on TCP with a 15 s
         /// timeout), so about 125 s for a node that never answers and about 10.5 minutes, plus the
         /// transfers' own timeouts, for a node whose link keeps coming up and failing every upload. A
@@ -433,6 +437,14 @@ public struct LXMFRouter {
         /// The Resource in flight on `linkID` failed. `rejected`: the peer refused it (terminal).
         /// Otherwise the link is closed and the copy retried once, after the destination's retry wait (`nextHopRetryWaits`, default `retryWaitSeconds`).
         case resourceFailedOnLink(linkID: Data, rejected: Bool)
+        /// The receipt of a link packet carrying this message's propagated copy timed out (no proof
+        /// from the node). Reference `LXMessage.__link_packet_timed_out` (LXMessage.py:638-643): the
+        /// link is torn down and the message returns to OUTBOUND, where an attempt is charged only
+        /// when a link is opened again (LXMRouter.py:3269-3284). So nothing is charged here: the node
+        /// link is closed, the copy waits uncharged while it is reopened (`.retryDue`), and the
+        /// link-up sends it as its next counted attempt, exactly as after a failed Resource
+        /// (`.resourceFailedOnLink`). Ignored unless the copy is still retrying with its node link up.
+        case propagatedPacketTimedOut(messageHash: Data)
         /// The app cancelled this message: drop every copy, cancel a Resource in flight, report
         /// `deliveryCancelled` once — or nothing, when a copy already succeeded (that success was the
         /// message's terminal outcome). Reference `LXMRouter.cancel_outbound` (LXMRouter.py:1719-1744).
@@ -1413,6 +1425,27 @@ public struct LXMFRouter {
                 pending.phase = .retrying
                 state.pendingDeliveries[key] = pending
                 return .merge(close, deliveryRetryTimer(state, key))
+
+            case let .propagatedPacketTimedOut(hash):
+                // Charging a `.retryDue` here, as this did, spent two attempts per lost proof (the
+                // copy's retry timer already charges each resend), so a minute of silence on an open
+                // link failed a short message that a long one survives. Close the node link instead,
+                // as `.resourceFailedOnLink` does: `.linkClosed` then reopens it a retry wait later
+                // (`propagationLinkRetryWaits`), the copy is charged nothing meanwhile, and the
+                // link-up sends it once as its next counted attempt (`.linkEstablished`'s `waiting`).
+                // The retry timer stays armed: it re-arms uncharged while the link is reopened.
+                //
+                // Only a copy still waiting for its proof on the node's ACTIVE link: one settled,
+                // failed, or cancelled is gone, and a link already closed or being reopened has
+                // nothing to tear down. A timeout cannot come from an earlier link than the active
+                // one: a closed session is removed with its pending receipts, and their timers are
+                // cancelled with it.
+                let key = DeliveryKey.propagated(hash)
+                guard let pending = state.pendingDeliveries[key], pending.phase == .retrying,
+                      case .active = state.directLinks[pending.resend.destinationHash]
+                else { return .none }
+                let dest = pending.resend.destinationHash
+                return .merge(clearDirectLink(&state, dest), .send(.delegate(.closeLink(destinationHash: dest))))
 
             case let .cancelOutbound(hash):
                 let hadWork = state.hasOutboundState(for: hash)

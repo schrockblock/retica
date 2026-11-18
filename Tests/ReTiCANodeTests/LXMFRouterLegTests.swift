@@ -140,5 +140,52 @@ private func makeStore(_ state: LXMFRouter.State,
     await store.send(.endpoint(.delegate(.packetDelivered(token: hash))))
     await store.receive(.router(.delivered(messageHash: hash, leg: .propagated)))
     await store.send(.endpoint(.delegate(.packetDeliveryFailed(token: hash))))
-    await store.receive(.router(.retryDue(messageHash: hash, leg: .propagated)))
+    await store.receive(.router(.propagatedPacketTimedOut(messageHash: hash)))
+}
+
+/// A propagated link packet's receipt timeout charges nothing and closes the node link; the copy
+/// waits, uncharged, through the node's retry wait and the reopening, and the link-up sends it once
+/// as its next counted attempt. Before, the timeout was a second `retryDue` on top of the retry
+/// timer's: two attempts per lost proof.
+@Test @MainActor func routerLegAPropagatedPacketsReceiptTimeoutClosesTheNodeLinkAndChargesNothing() async {
+    let msg = makeMessage()
+    let clock = TestClock()
+    var state = LXMFRouter.State()
+    state.outboundPropagationNode = pn
+    state.directLinks[pn] = .active(linkID: pnLink)
+    state.knownPaths.insert(pn)
+    let store = makeStore(state, clock: clock)
+    let key = LXMFRouter.DeliveryKey.propagated(msg.hash)
+    await store.send(.sendViaPropagation(message: msg, propagationPacked: small))
+    await store.receive(.delegate(.sendPropagatedPacket(linkID: pnLink, propagationPacked: small, messageHash: msg.hash)))
+    #expect(store.state.pendingDeliveries[key]?.attempts == 1)
+
+    await store.send(.propagatedPacketTimedOut(messageHash: msg.hash))
+    await store.receive(.delegate(.closeLink(destinationHash: pn)))
+    #expect(store.state.pendingDeliveries[key]?.attempts == 1, "the lost proof charged nothing")
+    #expect(store.state.pendingDeliveries[key]?.phase == .retrying)
+    #expect(store.state.directLinks[pn] == nil)
+
+    // The host reports the close; the node is reopened a retry wait later, and the copy's own retry
+    // timer, due meanwhile, charges nothing and sends nothing.
+    await store.send(.linkClosed(destinationHash: pn))
+    #expect(store.state.propagationLinkRetryWaits.contains(pn))
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    await store.receive(.retryDue(messageHash: msg.hash, leg: .propagated))   // the copy's own timer
+    await store.skipReceivedActions()
+    #expect(store.state.directLinks[pn] == .establishing, "the node is reopened after its retry wait")
+    #expect(store.state.pendingDeliveries[key]?.attempts == 1, "and the copy was charged nothing for it")
+
+    // The link-up sends the copy once, as its second attempt.
+    let newLink = Data(repeating: 0xC1, count: 16)
+    await store.send(.linkEstablished(destinationHash: pn, linkID: newLink))
+    await store.receive(.retryDue(messageHash: msg.hash, leg: .propagated))
+    await store.receive(.delegate(.sendPropagatedPacket(linkID: newLink, propagationPacked: small, messageHash: msg.hash)))
+    #expect(store.state.pendingDeliveries[key]?.attempts == 2)
+
+    // A timeout for a copy that is no longer pending, or with no active node link, closes nothing.
+    await store.send(.delivered(messageHash: msg.hash, leg: .propagated))
+    await store.receive(.delegate(.propagationAccepted(messageHash: msg.hash)))
+    await store.send(.propagatedPacketTimedOut(messageHash: msg.hash))
+    #expect(store.state.directLinks[pn] == .active(linkID: newLink), "a settled copy's late timeout closes nothing")
 }

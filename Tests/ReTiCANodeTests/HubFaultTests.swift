@@ -180,4 +180,64 @@ import ComposableArchitecture
         #expect(alice.outcomes(of: large) == [.confirmed(large)])
         await world.shutDown()
     }
+
+    /// The hub swallows everything alice writes for over a minute while her socket and her link to
+    /// the node stay up. A short message (one link packet to the node) loses every proof in that
+    /// time. Each lost proof is charged once: the link packet's receipt timeout closes the node link
+    /// (reference `__link_packet_timed_out`, LXMessage.py:638-643), and the copy is sent again when
+    /// the link is reopened. Before, the receipt timeout charged a second attempt on top of the
+    /// retry timer's, so the copy ran out of its five attempts in about 30 s and the message
+    /// failed, where a long message survived the same outage.
+    @Test func aShortStoredMessageSurvivesAMinuteInWhichTheHubSwallowsEverything() async {
+        let world = MessagingWorld()
+        let net = await world.production()
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        #expect(node.storedCount == 1)
+        // Past the announce probe, and the first message's direct copy has given up. The link to
+        // the node is still open (it idles out after 600 s).
+        await world.advance(seconds: 120, step: 5)
+        #expect(alice.hasActiveLink(to: node.address))
+
+        let outageStart = world.elapsed
+        world.hubIsDeaf(to: alice.port, forSeconds: 85)
+        let second = await alice.send("second", to: bob, fallbackToPropagation: true)
+        let key = LXMFRouter.DeliveryKey.propagated(second)
+        // The direct copy stalls (three attempts) and the copy for the node goes out on the open link.
+        let handedOff = await world.advance(upTo: 30, until: { alice.store.state.router.pendingDeliveries[key] != nil })
+        #expect(handedOff)
+        #expect(alice.hasActiveLink(to: node.address), "the copy went out as a link packet on the open link")
+        let handedOffAfter = (world.elapsed - outageStart).components.seconds
+        #expect(handedOffAfter <= 25, "at least a minute of the outage is left")
+
+        // Until the hub hears alice again: everything she sends the node is lost.
+        let left = Int(85 - (world.elapsed - outageStart).components.seconds) - 1
+        await world.advance(seconds: left, step: 5)
+        #expect(alice.outcomes(of: second).isEmpty, "the message has not failed")
+        // Two sends, two charges: the hand-over and the retry 10 s later, still on the open link.
+        // The first packet's receipt timeout then closed the link, and a copy is charged nothing
+        // while its node link is being reopened.
+        #expect(alice.store.state.router.pendingDeliveries[key]?.attempts == 2)
+
+        await world.advance(upTo: 300, until: { !alice.outcomes(of: second).isEmpty })
+        #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
+        #expect(node.storedCount == 2)
+
+        world.plug(bob.port)
+        await bob.sync()
+        await world.advance(upTo: 120, until: { bob.inbox.count >= 2 })
+        #expect(bob.inbox.map(\.content).sorted() == ["first", "second"])
+        #expect(bob.inbox.allSatisfy { $0.method == .propagated && $0.validated && $0.from == alice.address })
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(bob.inbox.count == 2)
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
+        #expect(node.storedCount == 2)
+        await world.shutDown()
+    }
 }
