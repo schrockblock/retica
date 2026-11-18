@@ -68,6 +68,20 @@ for the fixes the scenarios themselves found (`6db84d7` onwards), in each fix co
 | `fb96b76` revert: cached path responses do not report `.pathLearned`; then `00cd77e`, `c004603` a hub's replayed answer confirms or re-homes a route as `.pathConfirmed` | a vanished contact showed as just heard | `SendAfterFailureTests.aContactWhoIsGoneFailsEvenThoughTheHubStillRemembersThem`; `7a00261` brought it back, and the hub's answer is now reported as `.pathConfirmed`, which ends the park without touching the contact. The same holds when the copy moves a route off an interface that has gone: `SendAfterFailureTests.aContactWhoseOnlyRouteDroppedIsNotShownAsFreshlyHeardWhenTheHubRemembersThem` (a LAN contact switches off, the hub's copy re-homes the route) | `7a458de`, `c004603` |
 | `1d38170` the TCP writer can no longer be wedged, and a TCP interface writes only while online (reference TCPInterface.py:314-315); `dbf878c` a pushed packet that is not DATA is reported as `.pushedPacketIgnored` and not acted on | a phone that replayed pushed link requests while redialing its hub opened half-open links, sent proofs nobody waited for, and could wedge its hub socket so that nothing more was sent until it was rebuilt | `PushedLinkRequestTests.afterReplayingAPushedLinkRequestTheNodeCanStillSendAndCollectItsMail`, all three replay orders (the writer race itself is pinned by `TCPWriterWedgeTests`, below the harness) | `dbf878c`, `0854c43` |
 
+## Quiet announces (live premise)
+
+A quiet announce is our signed announce sent with context PATH_RESPONSE, so that a hub learns which
+socket we are on without flooding it (announce rate limiting plan, Task 0). The live hub is
+`Scripts/msgprobe/quiet_announce.py serve`: RNS 1.6 with rns-push's PushTCPServerInterface
+(unmodified, APNs recorded) and a reference observer on a second hub interface. The script's `run`
+mode drives the same claims with reference clients, registered for push and not, plus the tunnel
+cases; its output of 2026-11-18 is `Scripts/msgprobe/quiet_announce-2026-11-18.jsonl`.
+
+| Scenario | Test |
+|---|---|
+| After a reconnect, one quiet announce points the hub's path at the new connection, the observer (which heard our full announce) never hears it, and the observer's packet then reaches us over the live socket. We are not registered for push | `QuietAnnounceLiveTests.aQuietAnnounceRepointsTheHubAndIsNotFlooded` |
+| A client registered with rns-push: the quiet announce re-points the path, but rns-push's 10 s `repin_paths` tick moves it back to the dormant bound interface, so later packets are pushed while the socket is live (`quiet_announce.py run`, scenario `registered`) | none in Swift; `quiet_announce-2026-11-18.jsonl` |
+
 ## Known issues and documented limits
 
 The scenario suites carry no `withKnownIssue`: every defect they found is fixed (above). What is
@@ -120,6 +134,11 @@ propagation node and a reference echo peer, three processes. When a live case fa
 reference side first: the failure message names the workdir under `/tmp/ReTiCA`, where
 `peer/received.log` is what the peer's router delivered and `peer/echo.log` says whether each echo
 was delivered.
+
+`QuietAnnounceLiveTests` (`RETICA_LIVE_QUIET_PYTHON`) runs `Scripts/msgprobe/quiet_announce.py serve`,
+which imports rns-push from `RNS_PUSH_PATH` (default `/Users/ell/development/python/rns-push`) and the
+h2 wheels in its `dist/`, so nothing is installed into the env. Its workdir and stderr are under
+`/tmp/ReTiCA/live-quiet-*`.
 
 ## The rule
 
