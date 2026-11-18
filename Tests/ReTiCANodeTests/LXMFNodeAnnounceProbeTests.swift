@@ -200,6 +200,69 @@ private final class Node {
         #expect(node.store.state.announceProbes[hub]?.repairs == 2)
     }
 
+    /// A `.connect` on a slot that is already online redials without an `interfaceDisconnected`
+    /// (`TransportEndpoint` reports a disconnect only for `.disconnect` and a dropped socket), so a
+    /// second `interfaceConnected` arrives for the same id. It is a new connection to the hub: it is
+    /// probed, even though the old connection's probe had finished.
+    @Test func aSecondConnectWithoutADisconnectStillProbesTheNewConnection() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()
+        await node.advance(75)
+        #expect(node.probes(on: hub).count == 1)
+        await node.advance(2)
+        await node.hubEchoes(on: hub)                            // 77 s: the old connection is done
+        #expect(node.store.state.announceProbes[hub]?.phase == .done)
+        await node.connect(hub)                                  // 77 s: no disconnect before it
+        await node.advance(74)
+        #expect(node.probes(on: hub).count == 1)
+        await node.advance(1)                                    // 152 s
+        #expect(node.probes(on: hub).count == 2, "the new connection is checked")
+        await node.advance(36_000)
+        #expect(node.announces(on: hub).count == 3, "two repairs on the new connection, then silence")
+        #expect(node.probes(on: hub).count == 3)
+        #expect(node.store.state.announceProbes[hub] == LXMFNode.AnnounceProbe(phase: .done, repairs: 2))
+    }
+
+    /// The same redial after the old connection had spent a repair (or lost a probe and a repair to
+    /// the offline writer while dialing): the new connection gets the whole budget, and the old
+    /// connection's pending probe (due at 165 s) does nothing.
+    @Test func aSecondConnectAfterARepairGetsAFreshBudgetAndTheOldTimerIsDead() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()
+        await node.advance(90)                                   // probe 1 unanswered, repair 1
+        #expect(node.announces(on: hub).count == 2)
+        await node.advance(10)
+        await node.connect(hub)                                  // at 100 s, no disconnect before it
+        await node.advance(74)                                   // 174 s: past the old 165 s probe
+        #expect(node.probes(on: hub).count == 1, "the old connection's probe never went")
+        await node.advance(1)                                    // 175 s: the new connection's probe
+        #expect(node.probes(on: hub).count == 2)
+        await node.advance(3600)
+        #expect(node.announces(on: hub).count == 4, "one repair before, two on the new connection")
+        #expect(node.probes(on: hub).count == 3)
+        #expect(node.store.state.announceProbes[hub] == LXMFNode.AnnounceProbe(phase: .done, repairs: 2))
+    }
+
+    /// The bound on that: an `interfaceConnected` only restarts the 75 s wait. A burst of them sends
+    /// no announce and no path request by itself, and one connection's budget follows the last.
+    @Test func repeatedConnectsWithoutTimePassingSendNothingByThemselves() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()
+        for _ in 0..<10 { await node.connect(hub) }
+        #expect(node.announces(on: hub).count == 1, "only the registration announce")
+        #expect(node.probes(on: hub).isEmpty)
+        await node.advance(74)
+        #expect(node.probes(on: hub).isEmpty)
+        await node.advance(1)
+        #expect(node.probes(on: hub).count == 1, "one probe, not one per connect")
+        await node.advance(36_000)
+        #expect(node.announces(on: hub).count == 3)
+        #expect(node.probes(on: hub).count == 2)
+    }
+
     /// An echo before the probe is due ends it as an answer would: no probe, no repair.
     @Test func anEchoBeforeTheProbeIsDueEndsIt() async {
         let node = Node()

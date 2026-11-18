@@ -211,7 +211,9 @@ What the example relies on:
   registered, or when you announce on it), `LXMFNode` asks the hub there for a path to its own
   delivery destination. A hub that heard the announce answers with its copy and nothing more
   happens. No answer within 15 s: it announces again on that interface and asks once more 75 s
-  later, at most twice per connection, then nothing more until the interface reconnects. LAN, BLE,
+  later, at most twice per connection, then nothing more until the interface next reports itself
+  connected: every `interfaceConnected` starts a fresh probe, including a redial that no disconnect
+  preceded (a `.connect` on a slot that is already online), and only restarts the wait. LAN, BLE,
   radio and accepted-server interfaces are not probed. You need do nothing. A host that also
   announces on reconnect is fine: the check then counts from that announce, and still repairs at
   most twice per connection. What an answer proves: the hub holds a path to you through an

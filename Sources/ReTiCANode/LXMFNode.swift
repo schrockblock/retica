@@ -766,8 +766,10 @@ public struct LXMFNode {
     ///
     /// Bound: per connection, without host action, one connect-time announce plus at most
     /// `maxRepairAnnounces` (2) repair announces and as many path requests; then nothing until the
-    /// interface reconnects. A host announce on the interface restarts the wait (the probe checks the
-    /// latest announce) and never resets the count.
+    /// next `interfaceConnected` for the interface, which starts a fresh probe whether or not an
+    /// `interfaceDisconnected` came before it (a `.connect` on an online TCP slot redials without
+    /// one). A connect sends nothing itself: it only restarts the wait. A host announce on the
+    /// interface restarts the wait (the probe checks the latest announce) and never resets the count.
     public struct AnnounceProbe: Equatable, Sendable {
         public enum Phase: Equatable, Sendable {
             /// Waiting `announceProbeDelay` before asking.
@@ -1938,7 +1940,13 @@ public struct LXMFNode {
                 return armAnnounceProbes(&state, Array(state.endpoint.transport.interfaces.keys))
 
             case let .endpoint(.transport(.interfaceConnected(id, _))):
-                return armAnnounceProbes(&state, [id])
+                // Every connect is a new connection to the hub, with its own probe and budget, even
+                // without an `interfaceDisconnected` before it: a `.connect` on a TCP slot that is
+                // already online redials, and `TransportEndpoint` reports no disconnect for that.
+                // Bound: only `wantsTunnel` (TCP client) interfaces are probed, and they report one
+                // `interfaceConnected` per `.connected` event, i.e. per new socket; a connect sends
+                // nothing itself, it only (re)starts the 75 s wait.
+                return .concatenate(endAnnounceProbes(&state, [id]), armAnnounceProbe(&state, id))
 
             case let .endpoint(.transport(.interfaceDisconnected(id))):
                 return endAnnounceProbes(&state, [id])
@@ -2032,7 +2040,8 @@ public struct LXMFNode {
     /// uplink to a hub, as reference marks connecting TCP clients, TCPInterface.py:179, 299), while
     /// Transport holds our delivery destination. A LAN, BLE, radio or accepted-server peer link has no
     /// transport node to ask, and a request over a slow radio costs airtime. Keeps the repair count;
-    /// nothing once the probe is done for this connection.
+    /// nothing once the probe is done for this connection (a new connection's `interfaceConnected`
+    /// discards the entry first, so it starts from none).
     private func armAnnounceProbe(_ state: inout State, _ id: InterfaceID) -> Effect<Action> {
         guard let delivery = state.deliveryDestinationHash,
               state.endpoint.transport.localDestinations[delivery] != nil,
