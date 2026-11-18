@@ -364,6 +364,87 @@ private func keepsComingUpAndDropping(switchAway: Bool) async {
     #expect(s.router.pendingDeliveries[.propagated(stamping.hash)] == nil)
 }
 
+// --- Packet-sized containers (≤ Link.mdu go as one link packet, with a retry timer) ---
+
+private let small = Data(repeating: 0xAB, count: 100)
+
+extension RecordedRouter.State {
+    func packetSends(_ hash: Data, on link: Data) -> Int {
+        count(.sendPropagatedPacket(linkID: link, propagationPacked: small, messageHash: hash))
+    }
+    var allPacketSends: Int {
+        log.filter { if case .sendPropagatedPacket = $0 { return true } else { return false } }.count
+    }
+}
+
+/// A packet-sized copy queued behind the node's link goes out once when the link comes up, as its
+/// first attempt, with one retry timer: the next send is a retry wait later, not at once.
+@Test @MainActor func aQueuedPacketCopyIsSentOnceWhenTheNodeLinkComesUp() async {
+    let m = message()
+    let key = LXMFRouter.DeliveryKey.propagated(m.hash)
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: small)))
+    await store.send(.router(.linkEstablished(destinationHash: pn, linkID: freshLink)))
+    var s = await settled(store)
+    #expect(s.packetSends(m.hash, on: freshLink) == 1, "sent once at link-up")
+    #expect(s.router.pendingDeliveries[key]?.attempts == 1)
+    for _ in 0..<(LXMFDelivery.retryWaitSeconds - 1) {
+        await clock.advance(by: .seconds(1))
+        await store.skipReceivedActions(strict: false)
+    }
+    s = await settled(store)
+    #expect(s.packetSends(m.hash, on: freshLink) == 1, "nothing more before the retry wait")
+    await clock.advance(by: .seconds(1))
+    s = await settled(store)
+    #expect(s.packetSends(m.hash, on: freshLink) == 2, "one retry timer: one resend at the wait")
+    #expect(s.router.pendingDeliveries[key]?.attempts == 2)
+}
+
+/// A packet-sized copy retrying from an earlier link and one queued behind the new link: at link-up
+/// each is sent exactly once, the first as its next attempt, the second as its first.
+@Test @MainActor func aRetryingAndAQueuedPacketCopyAreEachSentOnceAtLinkUp() async {
+    let a = message("a"), b = message("b")
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(linkActive: true), clock)
+    await store.send(.router(.sendViaPropagation(message: a, propagationPacked: small)))
+    await store.send(.router(.linkClosed(destinationHash: pn)))
+    await store.send(.router(.sendViaPropagation(message: b, propagationPacked: small)))
+    var s = await settled(store)
+    #expect(s.router.pendingDeliveries[.propagated(a.hash)]?.attempts == 1)
+    #expect(s.router.propagationQueue[pn]?.count == 1)
+    await store.send(.router(.linkEstablished(destinationHash: pn, linkID: freshLink)))
+    s = await settled(store)
+    #expect(s.packetSends(a.hash, on: freshLink) == 1)
+    #expect(s.packetSends(b.hash, on: freshLink) == 1)
+    #expect(s.router.pendingDeliveries[.propagated(a.hash)]?.attempts == 2)
+    #expect(s.router.pendingDeliveries[.propagated(b.hash)]?.attempts == 1)
+}
+
+/// The loop test for a packet-sized copy. A link drop fails nothing (no transfer to orphan), so the
+/// copy is sent at link-ups 1-4 (attempts 2-5) and failed, without a send, at the fifth link-up.
+@Test @MainActor func aNodeLinkThatKeepsComingUpAndDroppingStillFailsAPacketCopyAtItsBudget() async {
+    let m = message()
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(linkActive: true), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: small)))
+    await store.send(.router(.linkClosed(destinationHash: pn)))
+    for round in 0..<50 {
+        for _ in 0..<LXMFDelivery.retryWaitSeconds {
+            await clock.advance(by: .seconds(1))
+            await store.skipReceivedActions(strict: false)
+        }
+        await store.send(.router(.linkEstablished(destinationHash: pn, linkID: Data(repeating: UInt8(round), count: 16))))
+        await store.send(.router(.linkClosed(destinationHash: pn)))
+    }
+    let s = await settled(store)
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 1)
+    #expect(s.count(.propagationAccepted(messageHash: m.hash)) == 0)
+    #expect(s.router.pendingDeliveries[.propagated(m.hash)] == nil)
+    #expect(s.allPacketSends == LXMFDelivery.maxAttempts, "the first send plus one per link-up 1-4")
+    #expect(s.linkRequests == LXMFDelivery.maxAttempts, "five link-ups, the fifth failing the copy")
+}
+
 /// A hold that starts during the retry wait: the wait ends without establishing anything, and the
 /// release re-establishes.
 @Test @MainActor func aHoldThatStartsDuringTheRetryWaitDefersTheReopenToTheRelease() async {
