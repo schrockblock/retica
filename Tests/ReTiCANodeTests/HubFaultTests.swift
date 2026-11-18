@@ -188,6 +188,11 @@ import ComposableArchitecture
     /// the link is reopened. Before, the receipt timeout charged a second attempt on top of the
     /// retry timer's, so the copy ran out of its five attempts in about 30 s and the message
     /// failed, where a long message survived the same outage.
+    ///
+    /// The margin is small, by design of the constants and not of this test: the 85 s outage is
+    /// about 5 s short of the node's establishment budget. With 90 s the short message fails (the
+    /// reopened link's requests are lost, and the budget gives up), as the test below pins. A timing
+    /// change that flips this one should be read against that limit before it is called a regression.
     @Test func aShortStoredMessageSurvivesAMinuteInWhichTheHubSwallowsEverything() async {
         let world = MessagingWorld()
         let net = await world.production()
@@ -238,6 +243,46 @@ import ComposableArchitecture
         #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
         #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
         #expect(node.storedCount == 2)
+        await world.shutDown()
+    }
+
+    /// The limit of the scenario above, pinned as it behaves. Five seconds more of silence than a
+    /// message survives, it fails, and it fails by the node's establishment budget (the reopened
+    /// link's requests and path requests are lost too, and the sixth step gives up), not by running
+    /// out of attempts. Measured 2026-11-18, outage counted from the send: a short message survives
+    /// 85 s and fails at 90 s; a long one (2000 bytes packed, a Resource) survives 90 s and fails at
+    /// 95 s. Pinned at the short message's 90 s and the long message's 100 s.
+    @Test(arguments: [(MessageSize.tiny, 90), (MessageSize.resource, 100)])
+    func aStoredMessageFailsByTheNodesEstablishmentBudgetWhenTheHubSwallowsEverythingForLonger(
+        size: MessageSize, outage: Int
+    ) async {
+        let world = MessagingWorld()
+        let net = await world.production()
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        await world.advance(seconds: 120, step: 5)
+        #expect(alice.hasActiveLink(to: node.address))
+
+        world.hubIsDeaf(to: alice.port, forSeconds: outage)
+        let second = await alice.send(alice.text(size, to: bob), to: bob, fallbackToPropagation: true)
+        let key = LXMFRouter.DeliveryKey.propagated(second)
+        var mostAttempts = 0
+        await world.advance(upTo: 600, until: {
+            mostAttempts = max(mostAttempts, alice.store.state.router.pendingDeliveries[key]?.attempts ?? 0)
+            return !alice.outcomes(of: second).isEmpty
+        })
+        #expect(alice.outcomes(of: second) == [.failed(second)])
+        #expect(mostAttempts > 0, "the copy for the node was handed over")
+        #expect(mostAttempts < LXMFDelivery.maxAttempts, "it failed with attempts left: by the node's establishment budget")
+        #expect(node.storedCount == 1)
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(alice.outcomes(of: second) == [.failed(second)], "nothing more was reported")
+        #expect(node.storedCount == 1)
         await world.shutDown()
     }
 }

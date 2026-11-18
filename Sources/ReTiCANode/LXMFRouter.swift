@@ -191,9 +191,17 @@ public struct LXMFRouter {
         ///    one that drained it from the queue) and 30 link requests.
         ///    `aNodeLinkThatKeepsComingUpAndDroppingStillFailsAPacketCopyAtItsBudget` pins the sends.
         ///    A lost proof is a dropped link too: its receipt timeout closes the node link and charges
-        ///    nothing (`.propagatedPacketTimedOut`), so a link that stays up but loses every proof
-        ///    costs one or two charges per link-up (the link-up's send, and the retry timer's if it
-        ///    fires before the receipt times out) and stays within the same bound.
+        ///    nothing (`.propagatedPacketTimedOut`). At the default wait every link-up that loses its
+        ///    proof costs TWO charges: its send, and the retry timer's resend at 10 s, which always
+        ///    fires before the receipt deadline (`LinkSession`: 11.25 s + 6 · rtt). Worked worst case
+        ///    for a node that accepts links but never proves, hand-over at 0 on an open link: sends at
+        ///    0 and 10, close at 11.25 + 6r; reopened at 21.25 + 6r, up at about 21.25 + 7r, sends
+        ///    there and 10 s later, close at 32.5 + 13r; reopened at 42.5 + 13r, up at about
+        ///    42.5 + 14r, send; the retry at 52.5 + 14r is the sixth attempt and fails the copy. So 3
+        ///    link-ups (2 new link requests), 5 packets, terminal about 52 s + 14 · rtt after the
+        ///    hand-over. Reference charges per link opened and sends once per link (LXMRouter.py:
+        ///    3264-3286), so the same node fails a message there after about 100 s or more (read, not
+        ///    run): four links of about 21 s + 7 · rtt each, after the first send's timeout.
         /// A step usually costs the retry wait plus the establishment timeout (25 s on TCP with a 15 s
         /// timeout), so about 125 s for a node that never answers and about 10.5 minutes, plus the
         /// transfers' own timeouts, for a node whose link keeps coming up and failing every upload. A

@@ -143,6 +143,40 @@ private func makeStore(_ state: LXMFRouter.State,
     await store.receive(.router(.propagatedPacketTimedOut(messageHash: hash)))
 }
 
+/// A receipt timeout closes the node link only when it is ACTIVE and the copy is a packet still
+/// waiting for its proof. While the link is being established or parked awaiting a path there is
+/// nothing to close; a copy whose Resource is transferring is decided by its transfer. Each case:
+/// nothing emitted, nothing charged, the link state unchanged.
+enum IgnoredTimeoutCase: CaseIterable, Sendable { case linkEstablishing, linkAwaitingPath, copyTransferring }
+
+@Test(arguments: IgnoredTimeoutCase.allCases)
+@MainActor func routerLegAPropagatedPacketsReceiptTimeoutIsIgnoredWithoutAnOpenLinkOrWhileTransferring(
+    _ ignored: IgnoredTimeoutCase
+) async {
+    let (link, phase): (LXMFRouter.LinkStatus, LXMFRouter.Phase) = switch ignored {
+    case .linkEstablishing: (.establishing, .retrying)
+    case .linkAwaitingPath: (.awaitingPath, .retrying)
+    case .copyTransferring: (.active(linkID: pnLink), .transferring)
+    }
+    let msg = makeMessage()
+    let key = LXMFRouter.DeliveryKey.propagated(msg.hash)
+    var state = LXMFRouter.State()
+    state.outboundPropagationNode = pn
+    state.knownPaths.insert(pn)
+    state.directLinks[pn] = link
+    let data = phase == .transferring ? large : small
+    state.pendingDeliveries[key] = LXMFRouter.PendingDelivery(resend: .propagated(destinationHash: pn, data: data),
+                                                             attempts: 1, phase: phase)
+    if phase == .transferring { state.linkResourceInFlight[pnLink] = key }
+    let store = makeStore(state)
+    store.exhaustivity = .on
+    // Exhaustive: a `closeLink` (or any other action) emitted here fails the test at teardown.
+    await store.send(.propagatedPacketTimedOut(messageHash: msg.hash))
+    #expect(store.state.directLinks[pn] == link)
+    #expect(store.state.pendingDeliveries[key]?.attempts == 1)
+    #expect(store.state.pendingDeliveries[key]?.phase == phase)
+}
+
 /// A propagated link packet's receipt timeout charges nothing and closes the node link; the copy
 /// waits, uncharged, through the node's retry wait and the reopening, and the link-up sends it once
 /// as its next counted attempt. Before, the timeout was a second `retryDue` on top of the retry
