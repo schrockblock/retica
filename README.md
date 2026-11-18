@@ -204,6 +204,16 @@ What the example relies on:
   more, or NaN, is ignored and the previous cost stays. To re-announce later, send
   `.announceDelivery` (every interface) or `.announceDeliveryOnInterface(_:)` (one). Do not bind
   a text field straight to an announce: nothing throttles locally originated announces.
+- **A hub that missed your announce.** A reference hub (`rnsd`) accepts a connection and then drops
+  everything for up to a minute while it loads; an announce sent then is lost, and nobody can reach
+  you through that hub. On each outbound TCP client interface (the profile's `wantsTunnel`), 75 s
+  after the delivery announce goes out on it (at `.registerDelivery`, when it connects while
+  registered, or when you announce on it), `LXMFNode` asks the hub there for a path to its own
+  delivery destination. A hub that heard the announce answers with its copy and nothing more
+  happens. No answer within 15 s: it announces again on that interface and asks once more 75 s
+  later, at most twice per connection. LAN, BLE, radio and accepted-server interfaces are not
+  probed. You need do nothing. A host that also announces on reconnect is fine: the check then
+  counts from that announce, and still repairs at most twice per connection.
 - **Sending.** `.send(destinationHash:title:content:method:)` builds, signs and sends a message.
   `.opportunistic` goes as a single packet when it fits and is promoted to a link (`.direct`)
   when it does not. If no path is known, the router requests one. To know the message hash

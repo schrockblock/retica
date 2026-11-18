@@ -677,6 +677,14 @@ final class MessagingWorld {
     /// end. Use a larger step for a long wait in which nothing has to arrive promptly (waiting out
     /// the retries to an unreachable peer): each step costs real time, and under a loaded test run
     /// hundreds of them add up.
+    ///
+    /// Hazard: `LXMFNode.AnnounceProbe`. 75 s after a delivery announce goes out on a hub uplink (a
+    /// registration, a connect, any `announce()`), each client asks the relay for a path to itself
+    /// and waits `LXMFNode.announceEchoWindow` (15 s) for the answer. The relay answers at once, but
+    /// the answer is carried only at the END of the step. A step longer than the window taken across
+    /// a probe therefore lets the window run out first, and every client spends its repair announces
+    /// (two per connection), refreshing routes the scenario meant to leave alone. Step at most 10 s
+    /// through the first ~240 s after an announce or a connect; jump coarsely only after that.
     func advance(seconds: Int, step: Int = 1) async {
         var left = seconds
         while left > 0 {
@@ -999,9 +1007,12 @@ extension Messenger {
 extension Messenger {
     /// Announce `count` times, `Transport.ratchetInterval` + 60 s apart, so the ring gains `count`
     /// new ratchets. Nobody unplugged hears them.
+    /// The first 240 s after each announce go in 5 s steps, so the announce probe that follows it is
+    /// answered (see the hazard on `MessagingWorld.advance(seconds:step:)`).
     func rotateRatchets(_ count: Int) async {
         for _ in 0..<count {
-            await world.advance(seconds: Int(Transport.ratchetInterval) + 60, step: 600)
+            await world.advance(seconds: 240, step: 5)
+            await world.advance(seconds: Int(Transport.ratchetInterval) + 60 - 240, step: 600)
             await announce()
         }
     }

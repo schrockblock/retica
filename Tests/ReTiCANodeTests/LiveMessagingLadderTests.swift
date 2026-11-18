@@ -157,6 +157,13 @@ private final class ReferenceNetwork {
         return Int(answer.dropFirst("ok node-stored ".count))
     }
 
+    /// Whether the hub's own path table holds `destination`, by the hub's own record.
+    func hubHasPath(to destination: Data) async -> Bool? {
+        let command = "hub-path \(destination.hexString)"
+        guard let answer = await self.command(command), answer.hasPrefix("ok \(command) ") else { return nil }
+        return answer.hasSuffix(" none") ? false : true
+    }
+
     func stop() {
         try? input.fileHandleForWriting.close()
         let end = Date().addingTimeInterval(15)
@@ -188,11 +195,16 @@ private struct Harness {
     struct State: Equatable { var node: LXMFNode.State }
     enum Action { case node(LXMFNode.Action) }
     let events: LockIsolated<[MessagingEvent]>
+    /// Interfaces a path response carrying our own announce came back on.
+    let echoes: LockIsolated<[InterfaceID]>
 
     var body: some ReducerOf<Self> {
         Scope(state: \.node, action: \.node) { LXMFNode() }
         Reduce { state, action in
             guard case let .node(a) = action else { return .none }
+            if case let .endpoint(.transport(.delegate(.ownAnnounceEchoed(_, id)))) = a {
+                echoes.withValue { $0.append(id) }
+            }
             if case .endpoint(.transport(.interfaceConnected)) = a, state.node.deliveryDestinationHash == nil {
                 return .concatenate(.send(.node(.setDisplayName("ReTiCA", stampCost: nil))),
                                     .send(.node(.registerDelivery)))
@@ -210,13 +222,15 @@ private struct Harness {
 private final class LiveMessenger {
     let identity = Identity()
     let events = LockIsolated<[MessagingEvent]>([])
+    let echoes = LockIsolated<[InterfaceID]>([])
     let store: StoreOf<Harness>
 
     init(port: Int) async throws {
         let events = self.events
+        let echoes = self.echoes
         store = Store(initialState: Harness.State(node: LXMFNode.State(
             identity: identity, endpoint: TCPEndpoint.State(host: "127.0.0.1", port: UInt16(port), reconnectOnDrop: true)))) {
-            Harness(events: events)
+            Harness(events: events, echoes: echoes)
         } withDependencies: { $0.context = .live }
         store.send(.node(.endpoint(.start)))
         let registered = await poll(seconds: 30) { self.store.state.node.deliveryDestinationHash }
@@ -417,5 +431,31 @@ private enum Ladder {
         #expect(network.peerReceivedAll(sent).count == 1, "the peer's router delivered it once. \(network.diagnosis)")
         #expect(node.inbox.filter { $0.content == text }.count == 1, "the echo arrives once")
         #expect(node.outcomes(of: sent) == [.acceptedByPropagationNode(sent)], "nothing more was reported")
+    }
+
+    /// The premise of `LXMFNode.AnnounceProbe`: a reference hub that holds a path to us answers our
+    /// path request for our own delivery destination, on our connection, with its cached copy of our
+    /// announce (RNS 1.6 Transport.py:3809-3871), and Transport reports it as an echo on that interface.
+    @Test func aHubThatHeardOurAnnounceEchoesItWhenAsked() async throws {
+        let network = try await ReferenceNetwork.start()
+        defer { network.stop() }
+        let node = try await LiveMessenger(port: network.port)
+        defer { node.stop() }
+        // The hub must hold our path, by its own record: the registration announce, or one more.
+        var known = await network.hubHasPath(to: node.address)
+        for attempt in 0..<10 where known != true {
+            if attempt == 5 { node.store.send(.node(.announceDelivery)) }
+            try await Task.sleep(for: .seconds(1))
+            known = await network.hubHasPath(to: node.address)
+        }
+        try #require(known == true, "the hub never learned our announce. \(network.diagnosis)")
+        #expect(node.echoes.value.isEmpty, "nothing has asked yet")
+
+        let uplink = InterfaceID("tcp")       // TCPEndpoint.State's default interface id
+        let asked = Date()
+        node.store.send(.node(.endpoint(.requestPathOn(interface: uplink, destinationHash: node.address))))
+        let echoed = await poll(seconds: 15) { node.echoes.value.isEmpty ? nil : node.echoes.value }
+        print("LIVE echo: \(echoed.map { "\($0) after \(String(format: "%.2f", Date().timeIntervalSince(asked))) s" } ?? "none")")
+        #expect(echoed == [uplink], "the reference hub must answer within reference's 15 s path request timeout. \(network.diagnosis)")
     }
 }

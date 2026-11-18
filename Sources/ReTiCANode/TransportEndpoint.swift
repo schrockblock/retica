@@ -200,6 +200,10 @@ public struct TransportEndpoint {
         /// unchanged. Send it before `.start`.
         case setTunnelIdentity(Identity?)
         case requestPath(destinationHash: Data)
+        /// A path request on ONE interface only (nothing when it is not connected) — see
+        /// `Transport.Action.requestPathOn`. A separate case, as `.announceOn` is, so existing
+        /// `.requestPath(dest)` pattern matches keep compiling.
+        case requestPathOn(interface: InterfaceID, destinationHash: Data)
         case openLink(destinationHash: Data)
         /// `.openLink` on behalf of `owner`: its establishment and every failure before it come back
         /// only as `ownedLinkEstablished` / `ownedLinkFailed` (see `LinkPlane.openOwnedLink`), so a
@@ -363,6 +367,7 @@ public struct TransportEndpoint {
             case let .enableRelay(identity):        return .send(.transport(.setTransportIdentity(identity)))
             case let .setTunnelIdentity(identity):  return .send(.transport(.setTunnelIdentity(identity)))
             case let .requestPath(h):               return .send(.transport(.requestPath(destinationHash: h)))
+            case let .requestPathOn(i, h):          return .send(.transport(.requestPathOn(interface: i, destinationHash: h)))
             case let .proveSinglePacket(h, id, identity):
                 return .send(.transport(.proveSingle(packetHash: h, interfaceID: id, identity: identity)))
 
