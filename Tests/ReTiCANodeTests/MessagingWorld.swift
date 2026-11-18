@@ -1152,7 +1152,8 @@ extension MessagingWorld {
     /// Raw packets the relay wrote for `client` while it was unreachable (unplugged, not yet
     /// launched, or its connection dropped), oldest first, limited to DATA packets addressed to its
     /// delivery destination: what the hub's push service would send. Frames are deframed with the
-    /// decoder `TCPClientInterface` uses.
+    /// decoder `TCPClientInterface` uses. A retried packet appears once per copy the relay wrote;
+    /// Transport drops repeats by packet hash.
     func pushedPackets(for client: Messenger) -> [Data] {
         packetsMissed(by: client.name).filter {
             guard let packet = Packet(raw: $0) else { return false }
@@ -1162,6 +1163,11 @@ extension MessagingWorld {
 
     /// End `old`'s process and start a new one that restores `saved` but whose socket is NOT
     /// connected yet (a push wake). Call `connect(_:)` on it later.
+    ///
+    /// This is the LIBRARY path: delivery is registered with no interface up, and packets are handed
+    /// over on an interface id that has no slot. The app's own sequence differs: it registers
+    /// delivery at the first interface-connected event and defers the inbox drain until then
+    /// (ReTiCAMsgr AppFeature.swift:1343, 1616-1624).
     func wake(_ old: Messenger, restoring saved: SavedSession?) async -> Messenger {
         let fresh = await replace(old)
         await startWithoutSocket(fresh, restoring: saved)

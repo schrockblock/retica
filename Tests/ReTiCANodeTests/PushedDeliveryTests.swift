@@ -9,6 +9,11 @@ import ComposableArchitecture
 // A phone whose socket to the hub is closed is sent single packets by the hub's push service; when
 // the app wakes it hands them to the node, possibly before its own socket to the hub is up. Only
 // single packets are pushed: a long message needs a link, so it goes to the propagation node.
+//
+// "Before the socket is up" is a statement about the library: delivery is registered with no
+// interface up and the packets are handed over on an interface id that has no slot. The shipped
+// app's own sequence differs: it registers delivery at the first interface-connected event and
+// defers the inbox drain until then (ReTiCAMsgr AppFeature.swift:1343, 1616-1624).
 
 @Suite(.timeLimit(.minutes(20))) @MainActor struct PushedDeliveryTests {
 
@@ -28,9 +33,14 @@ import ComposableArchitecture
         await woken.drainPushInbox(pushed)
         #expect(woken.inbox.map(\.content) == [text])
 
+        await world.connect(woken)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
+        #expect(woken.inbox.count == 1)
+
         await world.advance(seconds: 90, step: 5)
         #expect(woken.inbox.map(\.content) == [text])
-        #expect(alice.outcomes(of: sent).count <= 1)
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
         await world.shutDown()
     }
 
@@ -57,9 +67,15 @@ import ComposableArchitecture
         await woken.drainPushInbox(pushed)
         #expect(woken.inbox.map(\.content) == [text])
 
+        // Her retry then arrives over the socket and is not shown a second time.
+        await world.connect(woken)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
+        #expect(woken.inbox.count == 1)
+
         await world.advance(seconds: 90, step: 5)
         #expect(woken.inbox.map(\.content) == [text])
-        #expect(alice.outcomes(of: sent).count <= 1)
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
         await world.shutDown()
     }
 
@@ -104,19 +120,18 @@ import ComposableArchitecture
         await woken.drainPushInbox(world.pushedPackets(for: bob))
         #expect(!woken.inbox.map(\.content).contains(text))
 
+        // Alice is gone by the time the phone is back, so only the node can hand it over.
+        // A new process names its propagation node again, as the host does at every launch.
+        await woken.usePropagationNode(net.node)
+        world.unplug(alice.port)
         await world.connect(woken)
         await woken.sync()
         await world.advance(upTo: 300, until: { woken.inbox.count >= 1 })
-        #expect(woken.inbox.map(\.content) == [text])
+        #expect(woken.inbox == [Received(content: text, from: alice.address, validated: true, method: .propagated)])
 
-        // Alice's own attempts at the phone go on while the node holds the copy, so it may also
-        // reach him directly once he is back; either way he is shown it once.
-        let outcomes = alice.outcomes(of: sent)
         await world.advance(seconds: 90, step: 5)
         #expect(woken.inbox.count == 1)
-        #expect(alice.outcomes(of: sent) == outcomes)
-        #expect(outcomes.first == .acceptedByPropagationNode(sent))
-        #expect(!outcomes.contains(.failed(sent)))
+        #expect(alice.outcomes(of: sent) == [.acceptedByPropagationNode(sent)])
         await world.shutDown()
     }
 }
