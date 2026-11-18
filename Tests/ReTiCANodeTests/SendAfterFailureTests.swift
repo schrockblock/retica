@@ -1,0 +1,263 @@
+import Testing
+import Foundation
+import ComposableArchitecture
+@testable import ReTiCANode
+@testable import ReTiCA
+@testable import ReTiCAInterfaces
+@testable import ReTiCATransport
+
+// A send after something went wrong: a link that died, an app that was relaunched, a contact who
+// vanished and came back, a connection that dropped. Each of these reached users as a message that
+// sat on "Looking for them" or was marked failed with the route in hand.
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct SendAfterFailureTests {
+
+    /// A message that fits one link packet but not one packet to the recipient's address goes over
+    /// the link as a single packet, which carries no receipt.
+    private static func sentAsOneLinkPacket(_ size: MessageSize) -> Bool {
+        size.rawValue > MessageSize.fitsAnyHeader.rawValue && size.rawValue <= MessageSize.fillsALinkPacket.rawValue
+    }
+
+    /// The phone's link to the propagation node died; the next message for an absent contact must
+    /// still be stored with the node (2026-11-17: the hub's answer to the path request was dropped
+    /// as a replay, so the phone never looked at the route it held).
+    @Test func afterTheLinkToTheNodeDiesTheNextStoredMessageStillReachesIt() async {
+        let world = MessagingWorld()
+        let net = await world.production()
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        #expect(node.storedCount == 1)
+
+        await world.quiet()
+        await world.killLinks(through: node.port) { alice.isLinked(to: node.address) }
+
+        // The phone's connection is dead without its knowing (a resumed socket): the first link
+        // request to the node goes nowhere, and the connection is back a moment later.
+        world.unplug(alice.port)
+        let second = await alice.send("second", to: bob, fallbackToPropagation: true)
+        let tried = await world.advance(upTo: 600, until: { alice.isLinked(to: node.address) })
+        #expect(tried)
+        world.plug(alice.port)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: second).isEmpty })
+        #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
+        #expect(node.storedCount == 2)
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
+        #expect(node.storedCount == 2)
+        await world.shutDown()
+    }
+
+    @Test(arguments: [Topology.sharedSegment, .throughRelay])
+    func afterTheLinkToAContactDiesTheNextLongMessageStillArrives(topology: Topology) async {
+        let world = MessagingWorld()
+        let (alice, bob, _) = await world.pair(on: topology)
+
+        let first = await alice.send(alice.text(.resource, to: bob), to: bob)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.confirmed(first)])
+
+        await world.quiet()
+        await world.killLinks(through: bob.port) { alice.isLinked(to: bob.address) }
+
+        let second = await alice.send(alice.text(.resource, to: bob), to: bob)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: second).isEmpty })
+        #expect(alice.outcomes(of: second) == [.confirmed(second)])
+        #expect(bob.inbox.count == 2)
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(bob.inbox.count == 2)
+        #expect(alice.outcomes(of: first) == [.confirmed(first)])
+        #expect(alice.outcomes(of: second) == [.confirmed(second)])
+        await world.shutDown()
+    }
+
+    /// The app named its propagation node before it handed back the paths it had saved
+    /// (ReTiCAMsgr, 2026-11-11): the node was parked at launch, then the route to it appeared.
+    @Test func aNodeNamedBeforeTheSavedPathsLoadIsStillReached() async {
+        let world = MessagingWorld()
+        let net = await world.production()
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        let saved = alice.saved()
+        await world.quiet()
+        let fresh = await world.relaunch(alice, restoring: saved, namingNodeFirst: node)
+
+        world.unplug(bob.port)
+        let sent = await fresh.send("hi", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 120, until: { !fresh.outcomes(of: sent).isEmpty })
+        #expect(fresh.outcomes(of: sent) == [.acceptedByPropagationNode(sent)])
+        #expect(node.storedCount == 1)
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(fresh.outcomes(of: sent) == [.acceptedByPropagationNode(sent)])
+        #expect(node.storedCount == 1)
+        await world.shutDown()
+    }
+
+    /// After a relaunch the saved paths are enough: the first send goes out at once and the app
+    /// never shows "Looking for them".
+    @Test(arguments: [MessageSize.tiny, .oneOverAnyHeader, .resource])
+    func afterARelaunchASendGoesOutWithoutLooking(size: MessageSize) async {
+        let world = MessagingWorld()
+        let (alice, bob, _) = await world.pair(on: .throughRelay)
+
+        let saved = alice.saved()
+        await world.quiet()
+        let fresh = await world.relaunch(alice, restoring: saved)
+
+        let text = fresh.text(size, to: bob)
+        let sentAt = world.elapsed
+        let sent = await fresh.send(text, to: bob)
+        await world.advance(upTo: 60, until: { !bob.inbox.isEmpty })
+        let arrivedAfter = world.elapsed - sentAt
+        #expect(arrivedAfter < .seconds(3), "the message went out at once, over the route the app had saved")
+        await world.advance(upTo: 60, until: { !fresh.outcomes(of: sent).isEmpty })
+
+        #expect(!fresh.hadToLookForRecipient(of: sent))
+        #expect(bob.inbox == [Received(content: text, from: fresh.address, validated: true,
+                                       method: size.expectedMethod)])
+        let outcomes = fresh.outcomes(of: sent)
+        if Self.sentAsOneLinkPacket(size) {
+            withKnownIssue("a message sent as one link packet is delivered but never confirmed (LXMFNode.swift:1572)") {
+                #expect(outcomes == [.confirmed(sent)])
+            }
+        } else {
+            #expect(outcomes == [.confirmed(sent)])
+        }
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(bob.inbox.count == 1)
+        #expect(fresh.outcomes(of: sent) == outcomes, "nothing more was reported")
+        await world.shutDown()
+    }
+
+    /// The contact switched off. The hub still remembers them, but the send must fail, and the
+    /// contact list must not claim they were heard from just now.
+    @Test func aContactWhoIsGoneFailsEvenThoughTheHubStillRemembersThem() async {
+        let world = MessagingWorld()
+        let (alice, bob, _) = await world.pair(on: .throughRelay)
+
+        let heard = alice.lastHeard(bob)
+        #expect(heard != nil)
+        await world.quiet()
+        await world.quit(bob)
+
+        let sent = await alice.send(alice.text(.resource, to: bob), to: bob)
+        await world.advance(upTo: 1800, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.outcomes(of: sent) == [.failed(sent)])
+        let heardAfterFailure = alice.lastHeard(bob)
+        withKnownIssue("the hub's answer to the path requests of a send to a vanished contact is reported as an announce, so the contact list shows them as just heard (Transport.swift:1525 re-reports the replayed announce; LXMFNode.swift:1355 stamps learnedAt)") {
+            #expect(heardAfterFailure == heard, "a failed send did not refresh when bob was last heard")
+        }
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(alice.outcomes(of: sent) == [.failed(sent)])
+        #expect(alice.lastHeard(bob) == heardAfterFailure, "nothing more refreshed it")
+        await world.shutDown()
+    }
+
+    @Test func aContactWhoComesBackAfterAFailedSendIsReachableAgain() async {
+        let world = MessagingWorld()
+        let (alice, bob, _) = await world.pair(on: .throughRelay)
+
+        let bobSaved = bob.saved()
+        await world.quiet()
+        await world.quit(bob)
+        let first = await alice.send(alice.text(.resource, to: bob), to: bob)
+        await world.advance(upTo: 1800, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.failed(first)])
+
+        let back = await world.relaunch(bob, restoring: bobSaved)
+        let text = alice.text(.resource, to: back)
+        let second = await alice.send(text, to: back)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: second).isEmpty })
+        #expect(alice.outcomes(of: second) == [.confirmed(second)])
+        #expect(back.inbox == [Received(content: text, from: alice.address, validated: true, method: .direct)])
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(back.inbox.count == 1)
+        #expect(alice.outcomes(of: first) == [.failed(first)])
+        #expect(alice.outcomes(of: second) == [.confirmed(second)])
+        await world.shutDown()
+    }
+
+    /// The phone's connection to the hub drops while it sends; the message waits and goes out when
+    /// the connection is back, with nobody announcing in between.
+    @Test func aSendParkedWhileTheSocketWasDownGoesOutWhenItReconnects() async {
+        let world = MessagingWorld()
+        let (alice, bob, _) = await world.pair(on: .throughRelay, reconnectingUplinks: true)
+
+        let first = await alice.send("first", to: bob)
+        await world.advance(upTo: 60, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.confirmed(first)])
+
+        await world.quiet()
+        world.dropSocket(of: alice.port)
+        await world.run(until: { false }, timeout: .milliseconds(50))
+
+        let text = alice.text(.resource, to: bob)
+        let second = await alice.send(text, to: bob)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: second).isEmpty })
+        #expect(alice.outcomes(of: second) == [.confirmed(second)])
+        #expect(bob.inbox.map(\.content) == ["first", text])
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(bob.inbox.count == 2)
+        #expect(alice.outcomes(of: second) == [.confirmed(second)])
+        await world.shutDown()
+    }
+
+    /// The node was away long enough for the first message to give up; once it is back the next
+    /// message reaches it, though the node announces nothing.
+    @Test func aSendToTheNodeAfterItsParkGaveUpStillGoesOutOnceTheNodeIsBack() async {
+        let world = MessagingWorld()
+        let net = await world.production()
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        world.unplug(node.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 1800, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.failed(first)])
+
+        world.plug(node.port)
+        let second = await alice.send("second", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: second).isEmpty })
+        #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
+        #expect(node.storedCount == 1)
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(alice.outcomes(of: first) == [.failed(first)])
+        #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
+        #expect(node.storedCount == 1)
+        await world.shutDown()
+    }
+
+    /// The app is told a message was confirmed only after it reached the recipient's app, and a
+    /// recipient who relaunches afterwards is not shown it again.
+    @Test(arguments: [MessageSize.tiny, .resource])
+    func aConfirmedMessageIsStillThereAfterTheRecipientRelaunches(size: MessageSize) async {
+        let world = MessagingWorld()
+        let (alice, bob, _) = await world.pair(on: .throughRelay)
+
+        let text = alice.text(size, to: bob)
+        let sent = await alice.send(text, to: bob)
+        await world.advance(upTo: 120, promptly: true, until: { alice.outcomes(of: sent) == [.confirmed(sent)] })
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
+        #expect(bob.inbox.count == 1, "confirmed never precedes delivery to the app")
+
+        let saved = bob.saved()
+        let fresh = await world.relaunch(bob, restoring: saved)
+        await world.advance(seconds: 120, step: 5)
+
+        #expect(fresh.inbox.isEmpty, "the relaunched app is not shown the message again")
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
+        await world.shutDown()
+    }
+}
