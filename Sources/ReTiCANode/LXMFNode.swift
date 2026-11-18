@@ -902,14 +902,18 @@ public struct LXMFNode {
                 // against each later `now`, so it is immortal, which is the defect being fixed.
                 // Dropping is cheap: the next announce from that peer repopulates the entry.
                 let now = date.now
+                // Into a local table, written back once: a per-element `state.learnedPeers[hash] =`
+                // copies the whole table each time (see `Transport.rehydrateLearnedDestinations`).
+                var learnedPeers = state.learnedPeers
                 for (hash, peer) in peers {
                     guard peer.learnedAt.timeIntervalSinceReferenceDate.isFinite,
                           peer.learnedAt <= now,
                           now <= peer.learnedAt + LXMFNode.stampCostExpiry
                     else { continue }
-                    if let live = state.learnedPeers[hash], live.learnedAt >= peer.learnedAt { continue }
-                    state.learnedPeers[hash] = peer
+                    if let live = learnedPeers[hash], live.learnedAt >= peer.learnedAt { continue }
+                    learnedPeers[hash] = peer
                 }
+                state.learnedPeers = learnedPeers
                 return .none
 
             case let .ignoreDestination(hash):
@@ -1390,23 +1394,31 @@ public struct LXMFNode {
                 // Transport's Scope has run: read what it actually kept (it sweeps expired and
                 // future-dated rows), not the payload. Every aspect, as live `.pathLearned` does.
                 // One pass of plain inserts, not a send per row (a 24,603-row table once overflowed
-                // the stack through chained sends at launch).
+                // the stack through chained sends at launch). Into local tables, written back once:
+                // a per-element insert into the state's set or table copies it whole each time (see
+                // `Transport.rehydrateLearnedDestinations`).
+                var knownPaths = state.router.knownPaths
+                var knownIdentities = state.router.knownIdentities
                 for hash in destinations.keys {
                     guard let kept = state.endpoint.transport.learned[hash] else { continue }
-                    state.router.knownPaths.insert(hash)
-                    restoreSenderIdentity(&state, hash, kept.identity)
+                    knownPaths.insert(hash)
+                    Self.restoreSenderIdentity(into: &knownIdentities, hash, kept.identity)
                 }
+                state.router.knownPaths = knownPaths
+                state.router.knownIdentities = knownIdentities
                 return .none
 
             case let .endpoint(.transport(.rehydrateKnownDestinations(destinations))):
                 // A known destination outlives its path, so a contact can come back from storage
                 // with no route. Its messages still have to verify: the router checks a signature
                 // against `knownIdentities`, which is otherwise fed only by a live announce.
-                // As above, read what Transport kept, in one pass of plain inserts.
+                // As above, read what Transport kept, in one pass of plain inserts into a local table.
+                var knownIdentities = state.router.knownIdentities
                 for hash in destinations.keys {
                     guard let kept = state.endpoint.transport.knownDestinations[hash] else { continue }
-                    restoreSenderIdentity(&state, hash, kept.identity)
+                    Self.restoreSenderIdentity(into: &knownIdentities, hash, kept.identity)
                 }
+                state.router.knownIdentities = knownIdentities
                 return .none
 
             case let .endpoint(.delegate(.pathLearned(h, _))):
@@ -2205,10 +2217,12 @@ public struct LXMFNode {
     /// Give the router the identity to check a restored contact's signatures against. Only for an
     /// `lxmf.delivery` destination, the only kind a message can come from: stored tables hold every
     /// aspect ever heard, and the check also refuses a stored row whose identity does not belong
-    /// to its hash.
-    private func restoreSenderIdentity(_ state: inout State, _ destinationHash: Data, _ identity: Identity) {
+    /// to its hash. Writes into a caller-held copy of `router.knownIdentities`, so a restore of
+    /// thousands of rows copies that table once, not once per row.
+    private static func restoreSenderIdentity(into knownIdentities: inout [Data: Identity],
+                                              _ destinationHash: Data, _ identity: Identity) {
         guard destinationHash == LXMessage.deliveryHash(identityHash: identity.hash) else { return }
-        state.router.knownIdentities[destinationHash] = identity
+        knownIdentities[destinationHash] = identity
     }
 
     /// Copy Transport's CURRENT next hop for `destinationHash` into the router's retry-wait table

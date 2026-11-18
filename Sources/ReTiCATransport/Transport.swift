@@ -1334,6 +1334,13 @@ public struct Transport {
                 // Restore and sweep in one pass. See the action's declaration for the full
                 // rationale. Short form: drop expired, drop future-dated, never overwrite fresher.
                 let now = date.now
+                // Into a local table, written back once. Every `state.learned[hash] = …` would
+                // copy the whole table: the `@ObservableState` accessors keep the old value alive
+                // while a property is mutated, so copy-on-write never finds the storage unique and
+                // a loop of N inserts costs N whole-table copies (a 33 000-row table took over a
+                // minute at launch, with the main thread blocked throughout). The local copy is
+                // unique after its first mutation, so the loop is linear. Same pattern below.
+                var learned = state.learned
                 for (hash, candidate) in destinations {
                     // Drop non-finite or future-dated timestamps — they would be unexpired forever
                     // (future) or fail open (NaN: `now <= nan` evaluates to true). See the action
@@ -1343,13 +1350,16 @@ public struct Transport {
                           now <= candidate.learnedAt + Transport.pathExpiry
                     else { continue }
                     // Never overwrite a fresher live entry.
-                    if let live = state.learned[hash], live.learnedAt >= candidate.learnedAt { continue }
-                    state.learned[hash] = candidate
+                    if let live = learned[hash], live.learnedAt >= candidate.learnedAt { continue }
+                    learned[hash] = candidate
                 }
+                state.learned = learned
                 return .none
 
             case let .rehydrateKnownDestinations(destinations):
                 let now = date.now
+                // A local table for the same reason as `.rehydrateLearnedDestinations`.
+                var knownDestinations = state.knownDestinations
                 for (hash, candidate) in destinations {
                     guard candidate.lastHeard.timeIntervalSinceReferenceDate.isFinite,
                           candidate.lastHeard <= now,
@@ -1375,7 +1385,7 @@ public struct Transport {
                     // ratchet does not clear one (Identity.py:726), so the entry that was heard last need
                     // not hold the newest ratchet. The ratchet received later wins, the live one on a
                     // tie. A live ratchet without a receive time counts as expired and loses.
-                    let live = state.knownDestinations[hash]
+                    let live = knownDestinations[hash]
                     var keptRatchet = live?.ratchet
                     var keptReceived = live?.ratchetReceived
                     let restoredIsNewer: Bool = {
@@ -1391,17 +1401,18 @@ public struct Transport {
                         if live.ratchet != keptRatchet || live.ratchetReceived != keptReceived {
                             live.ratchet = keptRatchet
                             live.ratchetReceived = keptReceived
-                            state.knownDestinations[hash] = live
+                            knownDestinations[hash] = live
                         }
                         continue
                     }
                     // Public-only, whatever the host handed back: this table never holds a private key.
                     guard let publicOnly = Identity(publicKey: candidate.identity.publicKey) else { continue }
-                    state.knownDestinations[hash] = KnownDestination(
+                    knownDestinations[hash] = KnownDestination(
                         identity: publicOnly, appData: candidate.appData, lastHeard: candidate.lastHeard,
                         linkCost: candidate.linkCost, stampValue: candidate.stampValue,
                         ratchet: keptRatchet, ratchetReceived: keptReceived)
                 }
+                state.knownDestinations = knownDestinations
                 return .none
 
             case let .received(interfaceID, data):
@@ -2041,49 +2052,72 @@ public struct Transport {
 
             case .maintenanceTick:
                 let now = date.now
-                for (dest, entry) in state.learned
-                where now.timeIntervalSince(entry.learnedAt)
-                    > Self.pathExpiry(forMode: state.interfaces[entry.interfaceID]?.mode) {
-                    state.learned[dest] = nil
-                    state.announceBlobs[dest] = nil          // blob GC piggybacks on path expiry
-                    state.announceCache[dest] = nil          // cached announce GC piggybacks too
+                // Each table is swept through a local copy and written back once, and only when
+                // something expired: a per-element `state.table[key] = nil` copies the whole table
+                // every time (see `.rehydrateLearnedDestinations`), and a sweep that removes
+                // nothing must not touch the state at all.
+                let expiredPaths = state.learned.filter { _, entry in
+                    now.timeIntervalSince(entry.learnedAt)
+                        > Self.pathExpiry(forMode: state.interfaces[entry.interfaceID]?.mode)
+                }.map(\.key)
+                if !expiredPaths.isEmpty {
+                    var learned = state.learned
+                    var announceBlobs = state.announceBlobs
+                    var announceCache = state.announceCache
+                    for dest in expiredPaths {
+                        learned[dest] = nil
+                        announceBlobs[dest] = nil          // blob GC piggybacks on path expiry
+                        announceCache[dest] = nil          // cached announce GC piggybacks too
+                    }
+                    state.learned = learned
+                    state.announceBlobs = announceBlobs
+                    state.announceCache = announceCache
                 }
                 // Known destinations outlive their path; one goes only once it is pathless AND
                 // unheard for `knownDestinationExpiry` (reference `clean_known_destinations`,
                 // Identity.py:285-338 — see the constant for the divergence).
-                for (dest, known) in state.knownDestinations
-                where state.learned[dest] == nil
-                    && now.timeIntervalSince(known.lastHeard) > Transport.knownDestinationExpiry {
-                    state.knownDestinations[dest] = nil
-                }
                 // A ratchet first heard more than `ratchetExpiry` ago is cleared (reference
                 // `expire_ratchets` / `_clean_ratchets`, Identity.py:465-470, 578-615). `recallRatchet`
                 // already ignores it; this keeps it from sitting in state for the host to persist.
-                for (dest, known) in state.knownDestinations where known.ratchet != nil
-                    && !(known.ratchetReceived.map { Transport.ratchetIsFresh(received: $0, now: now) } ?? false) {
-                    state.knownDestinations[dest]?.ratchet = nil
-                    state.knownDestinations[dest]?.ratchetReceived = nil
+                let expiredKnown = state.knownDestinations.filter { dest, known in
+                    state.learned[dest] == nil
+                        && now.timeIntervalSince(known.lastHeard) > Transport.knownDestinationExpiry
+                }.map(\.key)
+                let staleRatchets = state.knownDestinations.filter { _, known in
+                    known.ratchet != nil
+                        && !(known.ratchetReceived.map { Transport.ratchetIsFresh(received: $0, now: now) } ?? false)
+                }.map(\.key)
+                if !expiredKnown.isEmpty || !staleRatchets.isEmpty {
+                    var knownDestinations = state.knownDestinations
+                    for dest in expiredKnown { knownDestinations[dest] = nil }
+                    for dest in staleRatchets {
+                        knownDestinations[dest]?.ratchet = nil
+                        knownDestinations[dest]?.ratchetReceived = nil
+                    }
+                    state.knownDestinations = knownDestinations
                 }
-                for (link, entry) in Array(state.linkTable) {
-                    let expired = entry.validated
+                let expiredLinks = state.linkTable.filter { _, entry in
+                    entry.validated
                         ? now.timeIntervalSince(entry.refreshedAt) > Transport.linkTableExpiry
                         : now > entry.proofDeadline
-                    if expired { state.linkTable[link] = nil }
+                }.map(\.key)
+                if !expiredLinks.isEmpty {
+                    var linkTable = state.linkTable
+                    for link in expiredLinks { linkTable[link] = nil }
+                    state.linkTable = linkTable
                 }
                 state.reverseTable = state.reverseTable.filter {
                     now.timeIntervalSince($0.value.forwardedAt) <= Transport.reverseTableExpiry
                 }
-                for (dest, startedAt) in state.discoveryPathRequests
-                where now.timeIntervalSince(startedAt) > Transport.pathRequestTimeout {
-                    state.discoveryPathRequests[dest] = nil
+                state.discoveryPathRequests = state.discoveryPathRequests.filter { _, startedAt in
+                    now.timeIntervalSince(startedAt) <= Transport.pathRequestTimeout
                 }
-                for (dest, issuedAt) in state.pathRequests
-                where now.timeIntervalSince(issuedAt) > Transport.pathRequestGateTimeout {
-                    state.pathRequests[dest] = nil
+                state.pathRequests = state.pathRequests.filter { _, issuedAt in
+                    now.timeIntervalSince(issuedAt) <= Transport.pathRequestGateTimeout
                 }
-                for (id, queue) in state.announceQueues {
+                state.announceQueues = state.announceQueues.compactMapValues { queue in
                     let live = queue.filter { now.timeIntervalSince($0.queuedAt) <= Transport.queuedAnnounceLife }
-                    state.announceQueues[id] = live.isEmpty ? nil : live
+                    return live.isEmpty ? nil : live
                 }
                 // Expired receipts go silently: the LXMF retry timer is the only failure authority,
                 // so reporting expiry here would double the retries (spec §2).
