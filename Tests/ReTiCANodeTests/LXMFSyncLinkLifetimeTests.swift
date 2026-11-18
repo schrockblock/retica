@@ -539,6 +539,48 @@ private func closed(_ log: LockIsolated<[Seen]>) -> Bool { log.value.contains(.c
         #expect(store.state.router.propagationTransferState.isInProgress, "a new sync, on a new link")
     }
 
+    /// After a node switch, the old node's late answer to the list request does not drive the new
+    /// node's sync: an empty offer does not complete it, and a non-empty one asks the new node for
+    /// nothing.
+    @Test(arguments: [false, true])
+    func anOldNodesLateOfferDoesNotDriveTheNewNodesSync(offersOne: Bool) async {
+        let log = LockIsolated<[Seen]>([])
+        let store = nodeStore(log: log, clock: TestClock(), phase: .awaitingList, transfer: .requestSent)
+        await linkUp(store)
+        let newPN = Data(repeating: 0x6F, count: 16)
+        let newLink = Data(repeating: 0xC3, count: 16)
+        await store.send(.setPropagationNode(destinationHash: newPN))
+        await store.send(.endpoint(.delegate(.linkEstablished(linkID: newLink, destinationHash: newPN))))
+        await settle(store)
+        #expect(store.state.router.propagationTransferState == .idle)
+        let requests = log.value.filter { if case .request = $0 { return true }; return false }.count
+
+        let offer: [MsgPackValue] = offersOne ? [.bin(Data(repeating: 0x77, count: 32))] : []
+        await respond(store, listID, MsgPack.encode(.array(offer)))
+        #expect(store.state.router.propagationTransferState == .idle, "not completed by the old node's answer")
+        #expect(store.state.router.propagationTransferLastResult == nil)
+        #expect(log.value.filter { if case .request = $0 { return true }; return false }.count == requests,
+                "nothing asked of either node")
+        #expect(store.state.syncPhase[syncLink] == nil)
+    }
+
+    /// After a node switch, the old node's late download is delivered (the messages are ours) and its
+    /// ids recorded, but it neither completes the new node's sync nor sends a purge.
+    @Test func anOldNodesLateDownloadIsDeliveredButCompletesNothing() async throws {
+        let log = LockIsolated<[Seen]>([])
+        let store = nodeStore(log: log, clock: TestClock(), phase: .awaitingMessages, transfer: .requestSent)
+        await linkUp(store)
+        await store.send(.setPropagationNode(destinationHash: Data(repeating: 0x6F, count: 16)))
+        await settle(store)
+        let blob = try #require(SyncStateFixtures.hex(SyncStateFixtures.json["blob"]))
+        let tid = LXMFPropagation.transientId(lxmfData: blob)
+        await respond(store, getID, MsgPack.encode(.array([.bin(blob)])))
+        #expect(store.state.router.propagationTransferState == .idle)
+        #expect(store.state.router.downloadedTransientIds.contains(tid))
+        #expect(!log.value.contains { if case .request = $0 { return true }; return false }, "no purge")
+        #expect(store.state.syncPhase[syncLink] == nil)
+    }
+
     /// An explicit `.sendViaPropagation` still in its stamp search is work for the node (the
     /// router does not see it yet): a completed sync leaves the link up for it.
     @Test func aPropagatedCopyInItsStampSearchKeepsTheLinkAfterASync() async {

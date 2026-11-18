@@ -123,6 +123,9 @@ private func download(_ store: TestStore<LXMFNode.State, LXMFNode.Action>, _ ent
         state.endpoint.transport.ownRatchets[delivery] = .init(ring: ring)
         let linkID = Data(repeating: 0xA7, count: 16)
         state.syncPhase[linkID] = .awaitingMessages
+        // The current propagation node's link: an answer on any other link drives no sync.
+        state.router.outboundPropagationNode = Data(repeating: 0x5E, count: 16)
+        state.router.directLinks[Data(repeating: 0x5E, count: 16)] = .active(linkID: linkID)
         let propagated = LockIsolated<[Data]>([])
         let store = node(state, propagated: propagated)
         let counter = Identity.LockedCounter()

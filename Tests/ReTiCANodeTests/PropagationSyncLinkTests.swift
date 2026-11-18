@@ -196,6 +196,75 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    /// The production network with a second propagation node, past the announce probe.
+    private func twoNodes(_ world: MessagingWorld)
+        async -> (alice: Messenger, bob: Messenger, node: PropagationHost, node2: PropagationHost) {
+        let alice = world.messenger("alice", on: [.uplink], ratchets: true)
+        let bob = world.messenger("bob", on: [.uplink], ratchets: true)
+        let node = world.propagationHost("node", on: [.uplink])
+        let node2 = world.propagationHost("node2", on: [.uplink])
+        let relay = world.relay()
+        await relay.comeOnline()
+        await world.bringOnline(alice, bob)
+        await node.comeOnline()
+        await node2.comeOnline()
+        await world.advance(seconds: 5)
+        await alice.usePropagationNode(node)
+        await bob.usePropagationNode(node)
+        await world.advance(seconds: 240, step: 5)
+        return (alice, bob, node, node2)
+    }
+
+    /// Alice asks her node for mail and switches to another node before its (empty) answer arrives.
+    /// The late answer does not complete anything: she has not synced with the new node.
+    @Test func anEmptyOfferFromANodeSwitchedAwayFromCompletesNothing() async {
+        let world = MessagingWorld()
+        let (alice, bob, node, node2) = await twoNodes(world)
+        // A message left for bob keeps alice's link to the node up, so her sync asks on it at once.
+        world.unplug(bob.port)
+        let sent = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.hasActiveLink(to: node.address))
+
+        await world.advanceHoldingOutput(of: node.port, seconds: 3) {
+            await alice.sync()
+            await alice.usePropagationNode(node2)
+        }
+        await world.advance(seconds: 10, step: 5)
+        #expect(!alice.syncReports.contains { $0.state == .complete }, "\(alice.syncReports)")
+        #expect(alice.store.state.router.propagationTransferState == .idle)
+        await world.shutDown()
+    }
+
+    /// Bob's download from his node is in flight when he switches to another node. The late download
+    /// is delivered (it is his mail) but does not complete a sync with the new node, and nothing is
+    /// purged at the old one: its next offer will be purged as already held.
+    @Test func aDownloadFromANodeSwitchedAwayFromIsDeliveredButCompletesNothing() async {
+        let world = MessagingWorld()
+        let (alice, bob, node, node2) = await twoNodes(world)
+
+        world.unplug(bob.port)
+        let sent = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.outcomes(of: sent) == [.acceptedByPropagationNode(sent)])
+        await world.advance(seconds: 300, step: 10)
+
+        world.plug(bob.port)
+        await bob.store.send(.syncFromPropagationNode)
+        let downloading = await world.run(until: { bob.store.state.syncPhase.values.contains(.awaitingMessages) },
+                                          promptly: true)
+        #expect(downloading)
+        await world.advanceHoldingOutput(of: node.port, seconds: 3) { await bob.usePropagationNode(node2) }
+        await world.advance(upTo: 30, until: { !bob.inbox.isEmpty })
+
+        #expect(bob.inbox.map(\.content) == ["first"])
+        #expect(!bob.syncReports.contains { $0.state == .complete }, "\(bob.syncReports)")
+        #expect(bob.store.state.router.propagationTransferState == .idle)
+        #expect(node2.servedCount == 0)
+        #expect(node.store.state.pn.store.entries(forDestination: bob.address).count == 1, "not purged")
+        await world.shutDown()
+    }
+
     /// Alice's link to the node was opened for a message she left there 594 s ago and has carried
     /// nothing since. She syncs over it and the node is slow to answer: its answer reaches her 8 s
     /// later, after her link's 600 s idle deadline as it stood. The sync's request re-armed that

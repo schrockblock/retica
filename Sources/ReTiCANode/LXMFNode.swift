@@ -1496,6 +1496,17 @@ public struct LXMFNode {
                 let stampingForNode = (state.stampQueue + [state.runningStampJob].compactMap { $0 })
                     .contains { !$0.isDelivery }
                 let finished: Effect<Action> = stampingForNode ? .none : .send(.router(.syncFinished(linkID: linkID)))
+                // Whether this is the current node's active link. After a node switch the old node's
+                // link keeps its phase, and its late answer must not drive the sync with the new node:
+                // the router's `.offeredMessageList` and `.messagesDownloaded` act on the current node
+                // and its link. Guarded here, by link, rather than by dropping the old link's phase at
+                // the switch, so the old answer is still read: an error still tears that link down, and
+                // messages it brings are still ours.
+                let current: Bool = {
+                    guard let pn = state.router.outboundPropagationNode,
+                          case let .active(link) = state.router.directLinks[pn] else { return false }
+                    return link == linkID
+                }()
                 switch phase {
                 case .awaitingList:
                     // An error code or a non-list answer ends the sync: the link it arrived on is torn
@@ -1509,6 +1520,12 @@ public struct LXMFNode {
                     }
                     let ids = items.compactMap { item -> Data? in
                         if case let .bin(d) = item { return d } else { return nil }
+                    }
+                    // An old node's offer: nothing is fetched from it, and the new node's sync is untouched.
+                    guard current else {
+                        state.syncPhase[linkID] = nil
+                        state.syncRequestIDs[linkID] = nil
+                        return activity
                     }
                     let offered = Effect<Action>.send(.router(.offeredMessageList(transientIds: ids)))
                     // An empty offer completes the sync with nothing to fetch (LXMRouter.py:1815-1818).
@@ -1548,6 +1565,14 @@ public struct LXMFNode {
                             // detail 5).
                             effects.append(.send(.router(delivered)))
                         }
+                    }
+                    // An old node's download: the messages are ours and are delivered, and their ids
+                    // recorded as held (`propagatedMessagesDeliveredLocally`, which leaves the sync state
+                    // alone), so the old node's next offer purges them. No purge here, no completion.
+                    guard current else {
+                        state.syncRequestIDs[linkID] = nil
+                        effects.append(.send(.router(.propagatedMessagesDeliveredLocally(transientIds: tids))))
+                        return .concatenate(activity, .merge(effects))
                     }
                     effects.append(.send(.router(.messagesDownloaded(transientIds: tids))))
                     guard !tids.isEmpty else {

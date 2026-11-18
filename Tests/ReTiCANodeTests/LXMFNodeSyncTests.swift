@@ -244,8 +244,12 @@ import ComposableArchitecture
     var initialState = LXMFNode.State(
         identity: aIdentity,
         endpoint: tcpDriverEndpoint(host: "h", port: 4242, reconnectOnDrop: false))
-    // Put the link into awaitingMessages phase so responseReceived dispatches that branch.
+    // Put the link into awaitingMessages phase so responseReceived dispatches that branch. The link
+    // is the current propagation node's: an answer on any other link drives no sync.
     initialState.syncPhase[linkID] = .awaitingMessages
+    let pn = Data(repeating: 0x5E, count: 16)
+    initialState.router.outboundPropagationNode = pn
+    initialState.router.directLinks[pn] = .active(linkID: linkID)
 
     let store = TestStore(initialState: initialState) { LXMFNode() } withDependencies: {
         $0.continuousClock = TestClock()

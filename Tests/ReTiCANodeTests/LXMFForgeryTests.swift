@@ -160,6 +160,9 @@ private func getResponse(_ entries: [Data]) -> Data {
     var state = aliceNodeState()
     state.deliveryDestinationHash = aliceDelivery
     state.syncPhase[linkID] = .awaitingMessages
+    // The current propagation node's link: an answer on any other link drives no sync.
+    state.router.outboundPropagationNode = Data(repeating: 0x5E, count: 16)
+    state.router.directLinks[Data(repeating: 0x5E, count: 16)] = .active(linkID: linkID)
     let store = makeNode(state)
     await store.send(.endpoint(.delegate(.responseReceived(linkID: linkID, requestID: Data(repeating: 1, count: 16),
                                                            data: getResponse([entry])))))

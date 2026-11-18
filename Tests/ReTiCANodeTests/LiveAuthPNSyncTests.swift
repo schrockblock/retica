@@ -104,7 +104,8 @@ private final class DefaultLXMD {
         Destination.hash(identityHash: identity.hash, appName: LXMessage.appName, aspects: ["propagation"])
     }
 
-    init() throws {
+    /// `logLevel` 6 (debug) also logs each message served to a client ("requested message").
+    init(logLevel: Int = 5) throws {
         let fm = FileManager.default
         try fm.createDirectory(atPath: "\(dir)/rns", withIntermediateDirectories: true)
         try fm.createDirectory(atPath: "\(dir)/lxmd", withIntermediateDirectories: true)
@@ -114,7 +115,7 @@ private final class DefaultLXMD {
           share_instance = no
 
         [logging]
-          loglevel = 5
+          loglevel = \(logLevel)
 
         [interfaces]
           [[TCP]]
@@ -136,7 +137,7 @@ private final class DefaultLXMD {
         announce_at_start = no
 
         [logging]
-        loglevel = 5
+        loglevel = \(logLevel)
         """.write(toFile: "\(dir)/lxmd/config", atomically: true, encoding: .utf8)
         try identity.privateKey!.write(to: URL(fileURLWithPath: "\(dir)/lxmd/identity"))
         fm.createFile(atPath: "\(dir)/lxmd.log", contents: nil)
@@ -256,7 +257,7 @@ private func poll<T>(seconds: Double, _ value: () -> T?) async -> T? {
     /// A message for us waits at a default lxmd. One sync downloads it once, purges it there (lxmd's
     /// store is empty afterwards), ends `complete` with result 1, and our end closes the link.
     @Test func aSyncDownloadsAMessageWaitingAtLxmdOncePurgesItAndClosesTheLink() async throws {
-        let lxmd = try DefaultLXMD()
+        let lxmd = try DefaultLXMD(logLevel: 6)
         defer { lxmd.stop(); lxmd.remove() }
         try lxmd.start()
         try await Task.sleep(for: .seconds(2))           // lxmd binds its port; it announces at 10 s
@@ -305,6 +306,9 @@ private func poll<T>(seconds: Double, _ value: () -> T?) async -> T? {
         #expect(recipient.state.node.router.downloadedTransientIds.count == 1, "downloaded once")
         let purged = await poll(seconds: 20) { lxmd.storedCount == 0 ? true : nil }
         #expect(purged == true, "the purge reached lxmd")
+        // lxmd served it once (`message_get_request` logs each message it serves, LXMRouter.py:1756).
+        let served = lxmd.log.components(separatedBy: "requested message").count - 1
+        #expect(served == 1, "lxmd log:\n\(lxmd.log)")
         #expect(recipient.state.node.router.propagationTransferState == .complete)
     }
 

@@ -134,6 +134,9 @@ private struct CloseCounter: Reducer {
     var state = LXMFNode.State(identity: Identity(),
                                endpoint: tcpDriverEndpoint(host: "h", port: 4242, reconnectOnDrop: false))
     state.syncPhase[link] = .awaitingList
+    // The current propagation node's link: an answer on any other link drives no sync.
+    state.router.outboundPropagationNode = Data(repeating: 0x5E, count: 16)
+    state.router.directLinks[Data(repeating: 0x5E, count: 16)] = .active(linkID: link)
     let closes = LockIsolated(0)
     let store = TestStore(initialState: state) { CloseCounter(closes: closes) } withDependencies: {
         $0.continuousClock = TestClock()
