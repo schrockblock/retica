@@ -84,8 +84,11 @@ import ComposableArchitecture
         let saved = alice.saved()
         await world.quiet()
         let fresh = await world.relaunch(alice, restoring: saved, namingNodeFirst: node)
-        #expect(await world.advance(upTo: 10, until: { fresh.isLinked(to: node.address) }),
-                "the node is linked at the first park deadline, from the route Transport already holds")
+        // The launch's sync is the node link's only work, and a completed sync closes its link at
+        // once (`LXMFRouter.Action.syncFinished`), so the link may already be gone when this looks:
+        // the completed sync is the evidence that the node was reached.
+        #expect(await world.advance(upTo: 10, until: { fresh.syncReports.contains { $0.state == .complete } }),
+                "the node is reached at the first park deadline, from the route Transport already holds")
 
         world.unplug(bob.port)
         let sent = await fresh.send("hi", to: bob, fallbackToPropagation: true)

@@ -352,6 +352,14 @@ public struct LXMFRouter {
         case noIdentityReceived = 0xF3
         case noAccess = 0xF4
         case failed = 0xFE
+
+        /// A sync is under way: from `pathRequested` up to `responseReceived`. Every other state
+        /// (`idle`, `complete` and each failure) is an outcome, and a new sync request may start
+        /// from it. `.syncFromPropagationNode` is a no-op while this holds.
+        public var isInProgress: Bool {
+            rawValue >= PropagationTransferState.pathRequested.rawValue
+                && rawValue < PropagationTransferState.complete.rawValue
+        }
     }
 
     /// A propagation node's sync response that is not a usable answer, as `LXMFNode` classifies it.
@@ -399,6 +407,20 @@ public struct LXMFRouter {
         case offeredMessageList(transientIds: [Data])
         /// The PN's answer to the wanted-messages request: completes the sync (last result `count`).
         case messagesDownloaded(transientIds: [Data])
+        /// `LXMFNode` has nothing more to ask on `linkID` for the sync that completed there: the
+        /// offer was empty, the download brought nothing, or the node answered the purge that
+        /// followed a download. If `linkID` is the current propagation node's active link, the sync
+        /// is `complete`, and nothing else needs that link (`hasLinkWork`, and no propagated copy in
+        /// its stamp search), the link is closed. Otherwise the link stays and its idle timer decides.
+        ///
+        /// A deliberate departure from reference: its client leaves the link open after a sync
+        /// (`message_list_response` / `message_get_response`, LXMF 1.3 LXMRouter.py:1815-1818,
+        /// 1850-1861, tear it down only on an error) and lets the node close it (`clean_links` tears
+        /// an inbound propagation link down after `P_LINK_MAX_INACTIVITY`, 180 s without data,
+        /// :1072-1080). Here both ends waited `linkMaxInactivitySeconds` (600 s: the client's idle
+        /// timer, and a ReTiCA-hosted node's client router, which holds the inbound link), so the
+        /// link sent keepalives for ten minutes after every sync.
+        case syncFinished(linkID: Data)
         /// The PN answered a sync request on `linkID` with an error or with something that is not a
         /// list. `LXMFNode` tears that link down itself. If `linkID` is the active link to the current
         /// propagation node, `noIdentity` / `noAccess` set their (sticky) state; otherwise nothing.
@@ -1143,6 +1165,15 @@ public struct LXMFRouter {
             case let .setOutboundPropagationNode(pn):
                 let old = state.outboundPropagationNode
                 state.outboundPropagationNode = pn
+                // A sync to the old node is abandoned, as reference's `cancel_propagation_node_requests`
+                // ends one (LXMRouter.py:623-628, `reset_state=True`): back to idle. Left in progress,
+                // nothing would end it (the old node's link events are no longer the sync's), and
+                // `.syncFromPropagationNode` would ignore every request from then on.
+                if old != pn, state.propagationTransferState.isInProgress || state.pendingDownloadFromPN {
+                    state.pendingDownloadFromPN = false
+                    state.propagationTransferState = .idle
+                    state.propagationTransferLastResult = nil
+                }
                 // The old node's retry wait, when nothing addressed to it is left (a copy dropped
                 // while it waited), ends here with its budget, rather than when its timer fires.
                 guard let old, old != pn, !state.hasLinkWork(for: old),
@@ -1185,7 +1216,15 @@ public struct LXMFRouter {
 
             case .syncFromPropagationNode:
                 guard let pn = state.outboundPropagationNode else { return .none }
-                // A new request overwrites any state, a sticky failure included
+                // A sync already under way reports for this request too. Reference starts over
+                // (`request_messages_from_propagation_node` sends a new list request on an active
+                // link, LXMRouter.py:587-597); here that reset `LXMFNode`'s phase and request id, so
+                // a download in flight was dropped on arrival and fetched again. Every in-progress
+                // state ends (`PropagationTransferState.isInProgress`): a link close, a request
+                // timeout, the give-up, or a node switch moves it to an outcome.
+                guard !state.propagationTransferState.isInProgress, !state.pendingDownloadFromPN
+                else { return .none }
+                // A new request overwrites any outcome, a sticky failure included
                 // (`request_messages_from_propagation_node`, LXMRouter.py:588-616).
                 if case let .active(linkID) = state.directLinks[pn] {
                     state.propagationTransferState = .requestSent
@@ -1223,6 +1262,23 @@ public struct LXMFRouter {
                 state.propagationTransferState = .complete
                 state.propagationTransferLastResult = transientIds.count
                 return .none
+
+            case let .syncFinished(linkID):
+                // Only the current node's active link, after a sync that completed there. Anything
+                // still bound for the node keeps the link: a copy pending in any phase (a link packet
+                // awaiting its proof, a Resource in flight or queued), one queued behind the link or
+                // withdrawn from that queue, or one in its stamp search. That work's own outcome, and
+                // the idle timer, decide the link from here (`.propagatedPacketTimedOut` may close it
+                // under a lost proof; this case then finds no active link and does nothing).
+                guard let pn = state.outboundPropagationNode, state.directLinks[pn] == .active(linkID: linkID),
+                      state.propagationTransferState == .complete,
+                      !state.hasLinkWork(for: pn), state.pendingPropagatedCopies.isEmpty
+                else { return .none }
+                // Nothing is in flight here (no pending copy), so the orphan effect is empty. The close
+                // that the host reports next moves `complete` to idle (`closed`, `syncLinkClosed`).
+                let orphaned = clearDirectLink(&state, pn)
+                return .merge(orphaned, .cancel(id: CancelID.idle(pn)),
+                              .send(.delegate(.closeLink(destinationHash: pn))))
 
             case let .syncError(error, linkID):
                 // LXMRouter.py:1781-1791, 1820-1823, 1826-1836. `LXMFNode` tears down `linkID`, the link

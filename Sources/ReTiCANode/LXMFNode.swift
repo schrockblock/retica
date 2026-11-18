@@ -14,7 +14,10 @@ public struct LXMFNode {
     /// Inbound drops the app is never told about (`.messageRejected`).
     static let log = Logger(subsystem: "com.retica", category: "lxmf")
 
-    public enum SyncPhase: Equatable { case awaitingList, awaitingMessages }
+    /// Where the propagation sync on a link stands: its list request, its download request, or the
+    /// purge that follows a download (`[None, haves]`, which the node answers with an empty list).
+    /// When the last answer is in, the router is told (`.syncFinished`) and may close the link.
+    public enum SyncPhase: Equatable { case awaitingList, awaitingMessages, awaitingPurge }
 
     /// Data learned from a peer's delivery-destination announce (`lxmf.delivery` aspect).
     ///
@@ -1460,12 +1463,21 @@ public struct LXMFNode {
             case let .endpoint(.delegate(.requestSent(linkID, requestID, path))):
                 guard path == "/get", state.syncPhase[linkID] != nil else { return .none }
                 state.syncRequestIDs[linkID] = requestID
-                return .none
+                // Sync traffic is data on the link, as reference's `no_data_for` counts it
+                // (RNS Link.py:720-724): it re-arms the link's idle timer, so a sync on a link that
+                // has been open for a while cannot race its idle close.
+                return .send(.router(.linkActivity(linkID: linkID)))
 
             case let .endpoint(.delegate(.responseReceived(linkID, requestID, data))):
                 // Only the answer to the sync's own `/get` (when its id is known).
                 if let expected = state.syncRequestIDs[linkID], expected != requestID { return .none }
-                switch state.syncPhase[linkID] {
+                guard let phase = state.syncPhase[linkID] else { return .none }
+                // The answer is data on the link too (see `requestSent`). Sent before the answer is
+                // acted on, so a close the answer leads to comes after it.
+                let activity = Effect<Action>.send(.router(.linkActivity(linkID: linkID)))
+                // The sync has nothing more to ask on this link: the router may close it.
+                let finished = Effect<Action>.send(.router(.syncFinished(linkID: linkID)))
+                switch phase {
                 case .awaitingList:
                     // An error code or a non-list answer ends the sync: the link it arrived on is torn
                     // down, and the router sets the state if that is its PN link (LXMRouter.py:1780-1823).
@@ -1474,12 +1486,17 @@ public struct LXMFNode {
                     let value = MsgPack.decodeValue(data)
                     guard case let .array(items)? = value else {
                         state.syncPhase[linkID] = nil
-                        return LXMFNode.endSync(LXMFNode.classifySyncError(value), linkID: linkID)
+                        return .concatenate(activity, LXMFNode.endSync(LXMFNode.classifySyncError(value), linkID: linkID))
                     }
                     let ids = items.compactMap { item -> Data? in
                         if case let .bin(d) = item { return d } else { return nil }
                     }
-                    return .send(.router(.offeredMessageList(transientIds: ids)))
+                    let offered = Effect<Action>.send(.router(.offeredMessageList(transientIds: ids)))
+                    // An empty offer completes the sync with nothing to fetch (LXMRouter.py:1815-1818).
+                    guard ids.isEmpty else { return .concatenate(activity, offered) }
+                    state.syncPhase[linkID] = nil
+                    state.syncRequestIDs[linkID] = nil
+                    return .concatenate(activity, offered, finished)
                 case .awaitingMessages:
                     state.syncPhase[linkID] = nil
                     // As for the list (LXMRouter.py:1825-1836). A non-list, non-error answer is
@@ -1489,7 +1506,7 @@ public struct LXMFNode {
                     // result, Link.py:931).
                     let value = MsgPack.decodeValue(data)
                     guard case let .array(items)? = value else {
-                        return LXMFNode.endSync(LXMFNode.classifySyncError(value), linkID: linkID)
+                        return .concatenate(activity, LXMFNode.endSync(LXMFNode.classifySyncError(value), linkID: linkID))
                     }
                     let blobs = items.compactMap { item -> Data? in
                         if case let .bin(d) = item { return d } else { return nil }
@@ -1514,13 +1531,24 @@ public struct LXMFNode {
                         }
                     }
                     effects.append(.send(.router(.messagesDownloaded(transientIds: tids))))
-                    if !tids.isEmpty {
-                        effects.append(.send(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get",
-                            data: MsgPack.encode(.array([.null, .array(tids.map { .bin($0) })]))))))
+                    guard !tids.isEmpty else {
+                        state.syncRequestIDs[linkID] = nil
+                        return .concatenate(activity, .merge(effects), finished)
                     }
-                    return .merge(effects)
-                case .none:
-                    return .none
+                    // The purge (`[None, haves]`, LXMRouter.py:1850-1856). The link stays until the node
+                    // answers it: a purge of more than about a dozen ids does not fit one packet
+                    // (`LinkSession.requestMDU`) and goes as a request Resource, which a
+                    // close would cut off. Reference sends it with `message_get_failed` as its failure
+                    // callback, which tears the link down; `.requestFailed` below does the same.
+                    state.syncPhase[linkID] = .awaitingPurge
+                    effects.append(.send(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get",
+                        data: MsgPack.encode(.array([.null, .array(tids.map { .bin($0) })]))))))
+                    return .concatenate(activity, .merge(effects))
+                case .awaitingPurge:
+                    // Whatever it says (a reference node answers `[]`), the sync asked its last question.
+                    state.syncPhase[linkID] = nil
+                    state.syncRequestIDs[linkID] = nil
+                    return .concatenate(activity, finished)
                 }
 
             // A sync request that failed (timed out) tears its link down, as reference

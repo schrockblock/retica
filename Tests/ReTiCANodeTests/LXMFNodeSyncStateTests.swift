@@ -141,7 +141,13 @@ private func respond(_ store: TestStoreOf<Recorded>, _ data: Data) async {
         await respond(store, c.response)
         #expect(store.state.router.propagationTransferState.rawValue == c.stateAfterResponse)
         #expect(store.state.router.propagationTransferLastResult == c.lastResultAfterResponse)
-        #expect(closedSyncLink(log) == c.teardown)
+        // Reference tears down only on an error. Deliberate departure: a sync that completed with
+        // nothing more to ask (an empty offer, an empty download) closes its link here, as the node
+        // link carries no other work in this store (`LXMFRouter.Action.syncFinished`). A download
+        // asks the purge first, so it does not close yet.
+        let finishedHere = c.stateAfterResponse == LXMFRouter.PropagationTransferState.complete.rawValue
+            && c.followUp == nil
+        #expect(closedSyncLink(log) == (c.teardown || finishedHere))
         // The follow-up request reference sends, byte for byte: `[wants, haves, limit]` after an offer,
         // the purge `[None, haves]` after a download. None after an error, an empty answer or garbage.
         #expect(syncRequests(log) == (c.followUp.map { [$0] } ?? []))
@@ -167,7 +173,9 @@ private func respond(_ store: TestStoreOf<Recorded>, _ data: Data) async {
         #expect(!reported(log).contains { $0.state == .linkFailed || $0.state == .transferFailed })
     }
 
-    /// The propagation node was switched mid-sync and both have active links. The OLD node's link
+    /// The propagation node was switched mid-sync and both have active links. The switch abandons
+    /// the old node's sync (idle, as reference's `cancel_propagation_node_requests` leaves it; before,
+    /// it stayed `requestSent`, which a sync request is now ignored in). The OLD node's link
     /// answering `ERROR_NO_ACCESS` tears down that link only, and the new node's sync state is
     /// untouched, by the answer and by the old link's close.
     @Test func aSwitchedAwayNodesErrorClosesOnlyItsOwnLink() async {
@@ -180,15 +188,15 @@ private func respond(_ store: TestStoreOf<Recorded>, _ data: Data) async {
         await store.send(.endpoint(.delegate(.linkEstablished(linkID: newLink, destinationHash: newPN))))
         await store.skipReceivedActions(strict: false)
         #expect(store.state.router.directLinks[newPN] == .active(linkID: newLink))
-        #expect(store.state.router.propagationTransferState == .requestSent)
+        #expect(store.state.router.propagationTransferState == .idle)
 
         await respond(store, MsgPack.encode(.uint(LXMFPropagation.errorNoAccess)))
         #expect(closedSyncLink(log))
         #expect(!log.value.contains(.closeLink(newLink)))
-        #expect(store.state.router.propagationTransferState == .requestSent)
+        #expect(store.state.router.propagationTransferState == .idle)
 
         await closeSyncLink(store)
-        #expect(store.state.router.propagationTransferState == .requestSent)
+        #expect(store.state.router.propagationTransferState == .idle)
         #expect(store.state.router.directLinks[newPN] == .active(linkID: newLink))
         #expect(!reported(log).contains { $0.state == .noAccess || $0.state == .transferFailed })
     }

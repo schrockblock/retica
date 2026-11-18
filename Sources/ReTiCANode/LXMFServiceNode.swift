@@ -243,6 +243,19 @@ public struct LXMFServiceNode {
     public var body: some ReducerOf<Self> {
         Scope(state: \.client, action: \.client) { LXMFNode() }
         Scope(state: \.pn, action: \.pn) { PropagationNode() }
+        // A request on a link to our propagation destination is data on that link, as reference's
+        // `no_data_for` counts it (RNS Link.py:720-724). The client router holds such an inbound
+        // link as a direct link (`LXMFNode`'s `.linkEstablished`) and closes it
+        // `linkMaxInactivitySeconds` after its last activity; before, only Resource progress counted,
+        // so a client's sync on a link it had kept open for ten minutes was cut off by this node.
+        Reduce { state, action in
+            // Gated as the request handler is: with node mode off the request is not served.
+            guard case let .client(.endpoint(.delegate(.requestReceived(linkID, _, _, _)))) = action,
+                  state.nodeModeEnabled, let served = state.client.propagationDestinationHash,
+                  state.client.linkDestinations[linkID] == served
+            else { return .none }
+            return .send(.client(.router(.linkActivity(linkID: linkID))))
+        }
         Reduce { [date, clock, stampGenerator] state, action in
             /// True when this link terminates on the lxmf.propagation destination WE serve — i.e. the
             /// peer is a propagation client of ours, not a direct correspondent.

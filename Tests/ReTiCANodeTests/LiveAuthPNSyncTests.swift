@@ -173,7 +173,17 @@ private struct Harness {
     @ObservableState
     struct State: Equatable { var node: LXMFNode.State }
     enum Action { case node(LXMFNode.Action) }
+    /// Every sync state change the node reported, in order. A completed sync closes its link at
+    /// once (`LXMFRouter.Action.syncFinished`), so `complete` lasts only until that close: a poll
+    /// of the state can miss it.
+    var reports = LockIsolated<[LXMFRouter.TransferReport]>([])
     var body: some ReducerOf<Self> {
+        Reduce { _, action in
+            if case let .node(.delegate(.propagationTransferStateChanged(s, r))) = action {
+                reports.withValue { $0.append(.init(state: s, lastResult: r)) }
+            }
+            return .none
+        }
         Scope(state: \.node, action: \.node) { LXMFNode() }
     }
 }
@@ -199,10 +209,11 @@ private func poll<T>(seconds: Double, _ value: () -> T?) async -> T? {
         try lxmd.start()
 
         let identity = Identity()
+        let reports = LockIsolated<[LXMFRouter.TransferReport]>([])
         let store = Store(initialState: Harness.State(node: LXMFNode.State(
             identity: identity,
             endpoint: TCPEndpoint.State(host: "127.0.0.1", port: UInt16(lxmd.port), reconnectOnDrop: true)))) {
-            Harness()
+            Harness(reports: reports)
         } withDependencies: { $0.context = .live }
         defer { store.send(.node(.endpoint(.stop))) }
         try await Task.sleep(for: .seconds(2))           // lxmd binds its port
@@ -211,9 +222,10 @@ private func poll<T>(seconds: Double, _ value: () -> T?) async -> T? {
 
         func syncUntil(_ goal: LXMFRouter.PropagationTransferState, seconds: Double) async -> LXMFRouter.PropagationTransferState? {
             var lastSync = Date.distantPast
+            let from = reports.value.count
             return await poll(seconds: seconds) { () -> LXMFRouter.PropagationTransferState? in
                 let current = store.state.node.router.propagationTransferState
-                if current == goal { return current }
+                if current == goal || reports.value.dropFirst(from).contains(where: { $0.state == goal }) { return goal }
                 let busy: Set<LXMFRouter.PropagationTransferState> = [.pathRequested, .linkEstablishing, .requestSent]
                 if !busy.contains(current), Date().timeIntervalSince(lastSync) > 5 {
                     lastSync = Date()
@@ -237,7 +249,14 @@ private func poll<T>(seconds: Double, _ value: () -> T?) async -> T? {
         try lxmd.start()
         let served = await syncUntil(.complete, seconds: 180)
         #expect(served == .complete, "got \(store.state.node.router.propagationTransferState)")
-        #expect(store.state.node.router.propagationTransferLastResult == 0)
+        #expect(reports.value.contains(.init(state: .complete, lastResult: 0)))
+        // The completed sync closes its link to lxmd at once, rather than leaving lxmd to reap it
+        // after 180 s without data (`P_LINK_MAX_INACTIVITY`).
+        let closedAfterSync = await poll(seconds: 10) {
+            store.state.node.directLinks[lxmd.propagationHash] == nil ? true : nil
+        }
+        #expect(closedAfterSync == true)
+        #expect(store.state.node.router.propagationTransferState == .idle)
     }
 
     /// A default lxmd and our service node, both propagation nodes, announce and peer with each other.

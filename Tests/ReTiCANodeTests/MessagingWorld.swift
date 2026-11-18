@@ -222,6 +222,8 @@ final class NetworkPort {
     /// A relay with this set never gets an announce with context PATH_RESPONSE from a client: its
     /// transport drops them (a non-reference hub that ignores quiet announces).
     fileprivate var dropsPathResponseAnnounces = false
+    /// While set, nothing this node writes is carried yet (`MessagingWorld.advanceHoldingOutput`).
+    fileprivate var outputHeld = false
 
     fileprivate init(name: String, media: Set<Medium>, uplinkTo: String, isRelay: Bool, wiring: Wiring) {
         self.name = name
@@ -432,18 +434,21 @@ final class MessagingWorld {
         let identity = Identity()
         let state = LXMFServiceNode.State(identity: identity, endpoint: endpoint(port), targetStampCost: 1)
         let stored = LockIsolated(0)
+        let served = LockIsolated(0)
         let wiring = port.wiring
         let store = TestStore(initialState: state) {
             Tapped(base: LXMFServiceNode()) { action in
-                guard case let .delegate(.messagesStored(entries)) = action else { return }
-                stored.withValue { $0 += entries.count }
+                switch action {
+                case let .delegate(.messagesStored(entries)): stored.withValue { $0 += entries.count }
+                case let .pn(.delegate(.deliverMessages(_, entries))): served.withValue { $0 += entries.count }                default: break
+                }
             }
         } withDependencies: {
             wiring.apply(&$0)
         }
         store.exhaustivity = .off
         let host = PropagationHost(name: name, identity: identity, store: store, port: port,
-                                   stored: stored, world: self)
+                                   stored: stored, served: served, world: self)
         propagationHosts.append(host)
         return host
     }
@@ -595,7 +600,7 @@ final class MessagingWorld {
     /// Carry everything written since the last pass. Returns whether anything moved.
     private func carry() async -> Bool {
         var moved = false
-        for sender in ports {
+        for sender in ports where !sender.outputHeld {
             for socket in sender.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
                 let frames = socket.out.value
                 while sender.carried[socket.key, default: 0] < frames.count {
@@ -748,6 +753,34 @@ final class MessagingWorld {
         return false
     }
 
+    /// Run `start`, then let `seconds` of virtual time pass (1 s steps), and through both carry
+    /// nothing the node behind `port` writes; at the end it all arrives, in the order it was
+    /// written. What every other node writes, to `port`'s node too, arrives as usual. A slow path
+    /// out of that node: a node that answers late. Keep it under the link request timeout
+    /// (`LinkSession`: 11.25 s + 6 · rtt), or the request being answered times out first.
+    func advanceHoldingOutput(of port: NetworkPort, seconds: Int, after start: () async -> Void = {}) async {
+        port.outputHeld = true
+        await start()
+        await advance(seconds: seconds, step: 1)
+        port.outputHeld = false
+        await settle()
+    }
+
+    /// Link keepalives (`PacketContext.keepalive`) the node behind `port` wrote to any of its TCP
+    /// connections at or after `since` (virtual time since the world began), lost frames included.
+    func keepalivesWritten(by port: NetworkPort, since: Duration) -> Int {
+        var count = 0
+        for socket in port.wiring.sockets.values {
+            for (frame, at) in socket.out.value where at >= since {
+                var deframer = HDLCDeframer()
+                for raw in deframer.ingest(frame) {
+                    if let packet = Packet(raw: raw), packet.context == .keepalive { count += 1 }
+                }
+            }
+        }
+        return count
+    }
+
     /// Stop every node.
     func shutDown() async {
         for node in messengers where node.port.online { await node.store.send(.endpoint(.stop)) }
@@ -815,6 +848,8 @@ final class Messenger {
         /// Distinct announces (by random hash) with context NONE that reached this client, by
         /// destination: what the network flooded.
         let floodedHeard = LockIsolated<[Data: Set<Data>]>([:])
+        /// Every `propagationTransferStateChanged` the app was told, in order.
+        let syncReports = LockIsolated<[LXMFRouter.TransferReport]>([])
 
         func record(_ action: LXMFNode.Action) {
             switch action {
@@ -826,6 +861,9 @@ final class Messenger {
                 let destination = packet.destinationHash
                 floodedHeard.withValue { $0[destination, default: []].insert(randomHash) }
             case let .delegate(delegate):
+                if case let .propagationTransferStateChanged(state, lastResult) = delegate {
+                    syncReports.withValue { $0.append(.init(state: state, lastResult: lastResult)) }
+                }
                 if case let .messageReceived(message, _, _) = delegate {
                     receivedHashes.withValue { $0.append(message.hash) }
                 }
@@ -897,6 +935,14 @@ final class Messenger {
 
     /// Whether the app was told this send is waiting to find its recipient ("Looking for them").
     func hadToLookForRecipient(of hash: Data) -> Bool { journal.lookedFor.value.contains(hash) }
+
+    /// Every propagation sync state change the app was told, in order.
+    var syncReports: [LXMFRouter.TransferReport] { journal.syncReports.value }
+
+    /// Links this client holds to `destination` that are not closed (pending, handshake or active).
+    func openLinks(to destination: Data) -> Int {
+        store.state.endpoint.linkPlane.links.filter { $0.destinationHash == destination && $0.status != .closed }.count
+    }
 
     // MARK: What the app can read
 
@@ -1226,15 +1272,17 @@ final class PropagationHost {
     let store: TestStoreOf<LXMFServiceNode>
     let port: NetworkPort
     private let stored: LockIsolated<Int>
+    private let served: LockIsolated<Int>
     private unowned let world: MessagingWorld
 
     fileprivate init(name: String, identity: Identity, store: TestStoreOf<LXMFServiceNode>, port: NetworkPort,
-                     stored: LockIsolated<Int>, world: MessagingWorld) {
+                     stored: LockIsolated<Int>, served: LockIsolated<Int>, world: MessagingWorld) {
         self.name = name
         self.identity = identity
         self.store = store
         self.port = port
         self.stored = stored
+        self.served = served
         self.world = world
     }
 
@@ -1245,6 +1293,18 @@ final class PropagationHost {
 
     /// How many messages it has reported storing.
     var storedCount: Int { stored.value }
+
+    /// How many stored messages it has sent to clients that asked for them, counting every time it
+    /// sent one (a message downloaded twice counts twice).
+    var servedCount: Int { served.value }
+
+    /// Links to this node that `client` opened and identified on, not closed.
+    func openLinks(from client: Messenger) -> Int {
+        let state = store.state
+        return state.client.endpoint.linkPlane.links.filter {
+            $0.status != .closed && state.clientIdentities[$0.linkID]?.hash == client.identity.hash
+        }.count
+    }
 
     /// Launch with node mode on: registers and announces the propagation destination.
     func comeOnline() async {

@@ -1,0 +1,183 @@
+import Testing
+import Foundation
+import ComposableArchitecture
+@testable import ReTiCANode
+@testable import ReTiCA
+@testable import ReTiCAInterfaces
+@testable import ReTiCATransport
+
+// The link a phone opens to its propagation node to collect mail, as the app's periodic sync uses it:
+// closed when a sync completes and nothing else needs it, kept alive by the sync's own traffic, and
+// never restarted under a download by a second sync request.
+
+@Suite(.timeLimit(.minutes(10))) @MainActor struct PropagationSyncLinkTests {
+
+    /// The production network, run past every client's announce probe (75 s after it connected), so
+    /// the scenario can step coarsely afterwards.
+    private func productionPastTheProbe(_ world: MessagingWorld) async -> ProductionNetwork {
+        let net = await world.production()
+        await world.advance(seconds: 240, step: 5)
+        return net
+    }
+
+    /// An empty sync: the phone's link to the node is gone at both ends within a few seconds, not
+    /// `linkMaxInactivitySeconds` (600 s) later, and no keepalive goes out on it afterwards.
+    @Test func afterAnEmptySyncTheLinkToTheNodeIsClosed() async {
+        let world = MessagingWorld()
+        let net = await productionPastTheProbe(world)
+        let (bob, node) = (net.bob, net.node)
+
+        await bob.sync()
+        let closed = await world.advance(upTo: 5, until: {
+            bob.openLinks(to: node.address) == 0 && node.openLinks(from: bob) == 0
+        })
+        #expect(closed, "the link to the node was closed within 5 s of the sync")
+        #expect(!bob.isLinked(to: node.address))
+        #expect(bob.syncReports.contains(.init(state: .complete, lastResult: 0)))
+        #expect(!bob.syncReports.contains { $0.state == .transferFailed || $0.state == .linkFailed })
+
+        let after = world.elapsed
+        await world.advance(seconds: 600, step: 30)
+        #expect(world.keepalivesWritten(by: bob.port, since: after) == 0, "no keepalives on a closed link")
+        #expect(bob.openLinks(to: node.address) == 0)
+        #expect(node.openLinks(from: bob) == 0)
+        await world.shutDown()
+    }
+
+    /// Two messages wait at the node. One sync delivers each once, purges them there, and closes the
+    /// link once the node has answered the purge.
+    @Test func aSyncThatDownloadsTwoMessagesDeliversEachOnceAndThenClosesTheLink() async {
+        let world = MessagingWorld()
+        let net = await productionPastTheProbe(world)
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        let long = alice.text(.resource, to: bob)
+        let second = await alice.send(long, to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: {
+            !alice.outcomes(of: first).isEmpty && !alice.outcomes(of: second).isEmpty
+        })
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
+        #expect(node.storedCount == 2)
+        // The direct copies give up before bob is back, so the node is the only way in.
+        await world.advance(seconds: 300, step: 10)
+
+        world.plug(bob.port)
+        await bob.sync()
+        await world.advance(upTo: 60, until: { bob.inbox.count >= 2 })
+        #expect(bob.inbox.map(\.content).sorted() == ["first", long].sorted())
+        #expect(bob.inbox.allSatisfy { $0.method == .propagated && $0.validated && $0.from == alice.address })
+        let closed = await world.advance(upTo: 5, until: {
+            bob.openLinks(to: node.address) == 0 && node.openLinks(from: bob) == 0
+        })
+        #expect(closed, "the link closed once the sync was over")
+        #expect(bob.syncReports.contains(.init(state: .complete, lastResult: 2)))
+        #expect(node.store.state.pn.store.entries(forDestination: bob.address).isEmpty, "the purge reached the node")
+
+        let after = world.elapsed
+        await world.advance(seconds: 120, step: 10)
+        #expect(bob.inbox.count == 2)
+        #expect(node.servedCount == 2)
+        #expect(world.keepalivesWritten(by: bob.port, since: after) == 0)
+        await world.shutDown()
+    }
+
+    /// Alice's short message for the node is out on her open link and still waiting for the node's
+    /// proof when she syncs. The sync completes, and the link stays under that copy: it is proved on
+    /// that link (its resend) and stored once.
+    @Test func aSyncWhileAShortStoredCopyAwaitsItsProofLeavesTheLinkUp() async {
+        let world = MessagingWorld()
+        let net = await productionPastTheProbe(world)
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        #expect(alice.hasActiveLink(to: node.address))
+
+        // The hub drops what alice writes until her copy for the node has gone out once: lost.
+        world.hubIsDeaf(to: alice.port, forSeconds: 60)
+        let second = await alice.send("second", to: bob, fallbackToPropagation: true)
+        let key = LXMFRouter.DeliveryKey.propagated(second)
+        let handedOff = await world.advance(upTo: 40, until: { alice.store.state.router.pendingDeliveries[key] != nil })
+        #expect(handedOff)
+        #expect(alice.hasActiveLink(to: node.address), "the copy went out as a link packet on the open link")
+        world.hubIsDeaf(to: alice.port, forSeconds: 0)
+
+        await alice.sync()
+        #expect(alice.syncReports.last == .init(state: .complete, lastResult: 0))
+        #expect(alice.store.state.router.pendingDeliveries[key] != nil, "the copy still awaits its proof")
+        #expect(alice.hasActiveLink(to: node.address), "the sync did not close the link under that copy")
+        #expect(node.openLinks(from: alice) == 1)
+
+        await world.advance(upTo: 60, until: { !alice.outcomes(of: second).isEmpty })
+        #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
+        #expect(node.storedCount == 2)
+        await world.advance(seconds: 60, step: 10)
+        #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)], "nothing more was reported")
+        #expect(node.storedCount == 2)
+        await world.shutDown()
+    }
+
+    /// The app asks for mail twice in quick succession, the second time while the node is already
+    /// sending a long message. The message is downloaded once.
+    @Test func twoSyncRequestsInQuickSuccessionDownloadALongMessageOnce() async {
+        let world = MessagingWorld()
+        let net = await productionPastTheProbe(world)
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let text = alice.text(.resource, to: bob)
+        let sent = await alice.send(text, to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.outcomes(of: sent) == [.acceptedByPropagationNode(sent)])
+        await world.advance(seconds: 300, step: 10)
+
+        world.plug(bob.port)
+        await bob.store.send(.syncFromPropagationNode)
+        let downloading = await world.run(until: {
+            bob.store.state.syncPhase.values.contains(.awaitingMessages)
+        }, promptly: true)
+        #expect(downloading, "the download request was out when the app asked again")
+        await bob.sync()
+        await world.advance(upTo: 60, until: { !bob.inbox.isEmpty })
+        await world.advance(seconds: 30, step: 5)
+
+        #expect(bob.inbox == [Received(content: text, from: alice.address, validated: true, method: .propagated)])
+        #expect(node.servedCount == 1, "the node sent the message once")
+        #expect(bob.syncReports.filter { $0.state == .complete } == [.init(state: .complete, lastResult: 1)])
+        #expect(!bob.syncReports.contains { $0.state == .transferFailed })
+        #expect(bob.openLinks(to: node.address) == 0)
+        await world.shutDown()
+    }
+
+    /// Alice's link to the node was opened for a message she left there 594 s ago and has carried
+    /// nothing since. She syncs over it and the node is slow to answer: its answer reaches her 8 s
+    /// later, after her link's 600 s idle deadline as it stood. The sync's request re-armed that
+    /// deadline at both ends, so the sync completes instead of failing with the link closed under it.
+    @Test func aSyncOnALinkOpenedNearlyTenMinutesAgoSucceeds() async {
+        let world = MessagingWorld()
+        let net = await productionPastTheProbe(world)
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let sent = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.outcomes(of: sent) == [.acceptedByPropagationNode(sent)])
+        // The link came up, carried the copy and was proved within the last second.
+        await world.advance(seconds: 594, step: 6)
+        #expect(alice.hasActiveLink(to: node.address), "the link opened for the message is still up")
+
+        // The request reaches the node at once; everything the node writes is held for 8 s.
+        await world.advanceHoldingOutput(of: node.port, seconds: 8) { await alice.sync() }
+
+        #expect(alice.syncReports.contains(.init(state: .complete, lastResult: 0)))
+        #expect(!alice.syncReports.contains { $0.state == .transferFailed })
+        await world.advance(seconds: 10, step: 5)
+        #expect(alice.openLinks(to: node.address) == 0, "and the link closed once the sync was over")
+        await world.shutDown()
+    }
+}
