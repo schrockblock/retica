@@ -236,6 +236,10 @@ public struct TransportEndpoint {
             /// Forwarded from `Transport.Action.Delegate.announceReceived`, right after the
             /// `.pathLearned` it accompanies; see there.
             case announceReceived(destinationHash: Data, hops: UInt8, isPathResponse: Bool, appData: Data?)
+            /// Forwarded from `Transport.Action.Delegate.pathConfirmed`: a path response re-sent the
+            /// announce of a route already held. Not an announce, and not a new path; a host has
+            /// nothing to do on it (see there).
+            case pathConfirmed(destinationHash: Data, hops: UInt8)
             case sendFailed(destinationHash: Data, reason: Transport.SendFailure)
             case linkEstablished(linkID: Data, destinationHash: Data)
             case linkDataReceived(linkID: Data, data: Data, packetHash: Data)
@@ -675,6 +679,8 @@ public struct TransportEndpoint {
             case let .transport(.delegate(.announceReceived(h, hops, isPathResponse, appData))):
                 return .send(.delegate(.announceReceived(destinationHash: h, hops: hops,
                                                          isPathResponse: isPathResponse, appData: appData)))
+            case let .transport(.delegate(.pathConfirmed(h, hops))):
+                return .send(.delegate(.pathConfirmed(destinationHash: h, hops: hops)))
             case let .transport(.delegate(.sendFailed(h, r))):
                 return .send(.delegate(.sendFailed(destinationHash: h, reason: r)))
 

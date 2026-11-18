@@ -194,11 +194,14 @@ private func hubPathResponse(replaying originalRaw: Data, hops: UInt8) -> Data {
 
 /// The hub's answer to a path request is the announce we learned the route from, replayed as a
 /// path response. The route is live and unchanged, so nothing is adopted or relayed, but the answer
-/// is still reported as a learned path: it is the network vouching for the route again, and the
+/// is still reported, as a CONFIRMED path: it is the network vouching for the route again, and the
 /// router that asked (parked after a link failure) waits for exactly that report. Seen on two
 /// devices (2026-11-17): without it, every answer was a dropped replay and the propagation node
-/// stayed unreachable until its next announce, six hours later.
-@Test @MainActor func aPathResponseReplayingASeenAnnounceOverALiveRouteReportsThePathAgain() async {
+/// stayed unreachable until its next announce, six hours later. It is reported as nothing more:
+/// not `.pathLearned`, not `.announceReceived`, which hosts read as "this destination just
+/// announced" (reference calls no announce handler for a replay: they run only inside
+/// `should_add`, RNS 1.6 Transport.py:2579, 2756-2801).
+@Test @MainActor func aPathResponseReplayingASeenAnnounceOverALiveRouteConfirmsThePathAndNothingMore() async {
     let id = Identity()
     let tcp = InterfaceID("tcp:hub")
     let (announce, destHash) = makeAnnouncePacket(identity: id, appName: "app", aspects: [], hops: 1,
@@ -208,13 +211,14 @@ private func hubPathResponse(replaying originalRaw: Data, hops: UInt8) -> Data {
     await store.send(.interfaceConnected(tcp))
     await store.send(.received(tcp, announce))
     await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 1)))
+    await store.receive { if case .delegate(.announceReceived) = $0 { return true }; return false }
     let before = store.state.learned[destHash]
 
     await store.send(.received(tcp, hubPathResponse(replaying: announce, hops: 2)))
-    await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 2)))
-    await store.receive(.delegate(.announceReceived(destinationHash: destHash, hops: 2, isPathResponse: true,
-                                                     appData: Data("meta".utf8))))
+    // Exhaustive from here: the confirmation must be the NEXT action, and anything after it (a
+    // `.pathLearned` or `.announceReceived` for the replay) fails at teardown.
     store.exhaustivity = .on
+    await store.receive(.delegate(.pathConfirmed(destinationHash: destHash, hops: 2)))
     #expect(store.state.learned[destHash] == before, "the live route is kept as it was")
     #expect(store.state.announceTable[destHash] == nil)
 }
@@ -235,7 +239,7 @@ private func hubPathResponse(replaying originalRaw: Data, hops: UInt8) -> Data {
 
     await store.send(.received(tcp, peerRebroadcast(of: announce, hops: 2)))
     #expect(store.state.learned[destHash] == before)
-    store.exhaustivity = .on   // a path report for the replay would now fail at cleanup
+    store.exhaustivity = .on   // a path report or confirmation for the replay would now fail at cleanup
 }
 
 @Test @MainActor func olderAnnounceDoesNotReplaceARouteWhoseInterfaceIsStillConnected() async {

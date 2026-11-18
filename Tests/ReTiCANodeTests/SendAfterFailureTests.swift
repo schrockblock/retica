@@ -146,9 +146,7 @@ import ComposableArchitecture
         await world.advance(upTo: 1800, until: { !alice.outcomes(of: sent).isEmpty })
         #expect(alice.outcomes(of: sent) == [.failed(sent)])
         let heardAfterFailure = alice.lastHeard(bob)
-        withKnownIssue("the hub's answer to the path requests of a send to a vanished contact is reported as an announce, so the contact list shows them as just heard (Transport.swift:1525 re-reports the replayed announce; LXMFNode.swift:1355 stamps learnedAt)") {
-            #expect(heardAfterFailure == heard, "a failed send did not refresh when bob was last heard")
-        }
+        #expect(heardAfterFailure == heard, "a failed send did not refresh when bob was last heard")
 
         await world.advance(seconds: 90, step: 5)
         #expect(alice.outcomes(of: sent) == [.failed(sent)])

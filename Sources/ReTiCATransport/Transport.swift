@@ -717,6 +717,17 @@ public struct Transport {
             /// it). `appData` is this announce's app data, carried so a consumer does not read a store
             /// a later announce may have overwritten.
             case announceReceived(destinationHash: Data, hops: UInt8, isPathResponse: Bool, appData: Data?)
+            /// A path response replayed the announce of a route we already hold on a live interface:
+            /// a transport answers a path request by resending the announce it cached (RNS 1.6
+            /// Transport.py:928), so this is the network standing by that route, and nothing more.
+            /// The route is unchanged and NOTHING about the destination is new: this is not an
+            /// announce (reference calls no announce handler for it, as handlers run only for an
+            /// announce that is added to the path table, Transport.py:2579, 2756-2801), so it must
+            /// not refresh when the destination was last heard, its name or its costs. `hops` is the
+            /// on-wire count of the answer. A host has nothing to do on it; it exists for a requester
+            /// waiting for an answer to its path request (`LXMFNode`'s router, parked after a link
+            /// on that route failed).
+            case pathConfirmed(destinationHash: Data, hops: UInt8)
             case sendFailed(destinationHash: Data, reason: SendFailure)
             case linkPacket(linkID: Data, arrivalInterface: InterfaceID, data: Data)
             case linkRequest(destinationHash: Data, arrivalInterface: InterfaceID, data: Data)
@@ -1517,18 +1528,21 @@ public struct Transport {
                         // so the answer to OUR request carries the blob our route came from. The route
                         // is kept as it is, and nothing is relayed, but the answer is still reported:
                         // whoever asked (the router, parked after a link failure with the route
-                        // dropped from its own table) waits for `.pathLearned` and nothing else, and
-                        // the answer is the network standing by the route. Reference needs none of
-                        // this because `has_path` never dropped the entry. Without it the park ran
-                        // out on every send for hours (two devices, 2026-11-17), until the
-                        // destination's next fresh announce.
+                        // dropped from its own table) waits for an answer, and this one is the
+                        // network standing by the route. Reference needs none of this because
+                        // `has_path` never dropped the entry. Without it the park ran out on every
+                        // send for hours (two devices, 2026-11-17), until the destination's next
+                        // fresh announce.
+                        //
+                        // Reported as `.pathConfirmed` only, never as `.pathLearned` or
+                        // `.announceReceived`: it is a hub's cached copy of an old announce, not the
+                        // destination speaking, and those two are read as "it just announced" (last
+                        // heard, name, costs). Reference calls no announce handler for a replay
+                        // (handlers run only inside `should_add`, RNS 1.6 Transport.py:2579,
+                        // 2756-2801).
                         if packet.context == .pathResponse, state.reachableLearned(packet.destinationHash) != nil {
-                            return .concatenate(
-                                .send(.delegate(.pathLearned(destinationHash: packet.destinationHash,
-                                                             hops: packet.hops))),
-                                .send(.delegate(.announceReceived(destinationHash: packet.destinationHash,
-                                                                  hops: packet.hops, isPathResponse: true,
-                                                                  appData: parsed.appData))))
+                            return .send(.delegate(.pathConfirmed(destinationHash: packet.destinationHash,
+                                                                  hops: packet.hops)))
                         }
                         // REPLAY. A peer/downstream re-broadcast of an announce we are holding is a
                         // same-blob replay. Collaborative suppression: cancel our pending RETRY once

@@ -1398,6 +1398,22 @@ public struct LXMFNode {
                 return .concatenate(withdraw, .merge(effects),
                                     .merge(restamp, handOverWaitingSends(&state, destinationHash: h)))
 
+            case let .endpoint(.delegate(.pathConfirmed(h, _))):
+                // A hub answered a path request by replaying the announce of the route Transport
+                // already holds. For the router that is an answer: a park on `h` ends and the link
+                // is tried again, counted against the establishment budget like any attempt
+                // (`establishAttempts`, `LXMFDelivery.maxAttempts`), so a route that stays dead
+                // still ends in `.failed`. Deliberately not `.requestPath`'s `failedRoutes` check:
+                // that stops US handing back a route a link just failed on, while this is the
+                // network standing by it.
+                //
+                // Nothing else `.pathLearned` does: no announce arrived. `learnedPeers` (last heard,
+                // name, stamp cost) keeps what the last fresh announce wrote, as reference's
+                // delivery announce handler is not called for a replay (RNS 1.6 Transport.py:2579,
+                // 2756-2801); the identity, the next-hop wait and unsent hand-overs depend on the
+                // route and the announced cost, neither of which changed.
+                return .send(.router(.learnedPath(destinationHash: h)))
+
             case let .router(.delegate(.messageDelivered(message, validated, method))):
                 // Remember a ticket the sender gave us, first, as reference `lxmf_delivery` does
                 // (LXMRouter.py:2176-2188, LXMF 1.3.0): before stamp validation and the ignore

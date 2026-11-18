@@ -15,12 +15,14 @@ import ComposableArchitecture
 private let iface = InterfaceID("parked-path-iface")
 
 @MainActor
-private func makeNode(_ me: Identity, _ clock: TestClock<Duration>) -> TestStoreOf<LXMFNode> {
+private func makeNode(_ me: Identity, _ clock: TestClock<Duration>,
+                      now: LockIsolated<Date> = LockIsolated(Date(timeIntervalSince1970: 1700000000)))
+    -> TestStoreOf<LXMFNode> {
     let store = TestStore(initialState: LXMFNode.State(identity: me, endpoint: TransportEndpoint.State())) {
         LXMFNode()
     } withDependencies: {
         $0.continuousClock = clock
-        $0.date = .constant(Date(timeIntervalSince1970: 1700000000))
+        $0.date = DateGenerator { now.value }
         $0.uuid = .incrementing
     }
     store.exhaustivity = .off
@@ -33,14 +35,16 @@ private func route(to peer: Identity) -> [Data: LearnedDestination] {
                                      nextHop: dest, announceEmitted: 0, learnedAt: Date(timeIntervalSince1970: 0))]
 }
 
-/// The announce a peer's `lxmf.delivery` destination emits, heard directly (hops 0).
-private func deliveryAnnounce(of peer: Identity) -> Data {
+/// The announce a peer's `lxmf.delivery` destination emits, heard directly (hops 0). A later
+/// `emitted` with another `blob` byte is a fresh announce; the defaults are the first one.
+private func deliveryAnnounce(of peer: Identity, emitted: UInt64 = 1_700_000_000, blob: UInt8 = 0x02,
+                              name: String = "Peer", stampCost: Double? = nil) -> Data {
     let dest = Destination(kind: .single, direction: .in, appName: LXMessage.appName,
                            aspects: LXMessage.deliveryAspects, identity: peer)!
-    let randomHash = Announce.randomHash(now: 1_700_000_000, randomPrefix: Data(repeating: 0x02, count: 5))
+    let randomHash = Announce.randomHash(now: emitted, randomPrefix: Data(repeating: blob, count: 5))
     let payload = Announce.buildPayload(identity: peer, destinationHash: dest.hash, nameHash: dest.nameHash,
                                         randomHash: randomHash,
-                                        appData: LXMFAnnounceData.pack(displayName: "Peer", stampCost: nil))
+                                        appData: LXMFAnnounceData.pack(displayName: name, stampCost: stampCost))
     return try! Packet.announce(from: dest, payload: payload).packed()
 }
 
@@ -119,5 +123,83 @@ private func routerSend(_ store: TestStoreOf<LXMFNode>, from me: Identity, to de
         await store.send(.endpoint(.transport(.received(iface, hubPathResponse(replaying: announce)))))
         await store.skipReceivedActions(strict: false)
         #expect(store.state.router.directLinks[dest] == .establishing, "the hub's answer ends the park")
+    }
+
+    /// The same answer, ten minutes after the contact was last heard. It confirms the route, so the
+    /// park still ends, but it is the hub's cached copy of an old announce, not the contact speaking:
+    /// what the contact list shows (when last heard, name, stamp cost) stays as it was. Reported as
+    /// an announce instead, a send to a contact who had switched off made them look just heard.
+    @Test func aHubsAnswerToTheParkEndsItWithoutRefreshingTheContact() async {
+        let me = Identity(), peer = Identity(), clock = TestClock()
+        let now = LockIsolated(Date(timeIntervalSince1970: 1_700_000_000))
+        let dest = LXMessage.deliveryHash(identityHash: peer.hash)
+        let announce = deliveryAnnounce(of: peer, stampCost: 8)
+        let store = makeNode(me, clock, now: now)
+        await store.send(.endpoint(.transport(.interfaceConnected(iface, .tcp))))
+        await store.send(.endpoint(.transport(.received(iface, announce))))
+        await store.skipReceivedActions(strict: false)
+        let heard = store.state.learnedPeers[dest]
+        #expect(heard?.learnedAt == Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(heard?.displayName == "Peer")
+        #expect(heard?.stampCost == 8)
+        await routerSend(store, from: me, to: dest)
+        await store.send(.endpoint(.delegate(.linkFailed(destinationHash: dest, reason: .establishmentTimedOut))))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.router.directLinks[dest] == .awaitingPath)
+
+        now.setValue(Date(timeIntervalSince1970: 1_700_000_600))
+        await store.send(.endpoint(.transport(.received(iface, hubPathResponse(replaying: announce)))))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.router.directLinks[dest] == .establishing, "the hub's answer still ends the park")
+        #expect(store.state.learnedPeers[dest] == heard, "a replayed announce is not the contact being heard")
+    }
+
+    /// The hub keeps answering for a route that stays dead (the contact switched off): each answer
+    /// ends the park and costs one link attempt from the establishment budget, so the cycle "link
+    /// fails, park, the hub answers, link again" stops at `LXMFDelivery.maxAttempts` attempts and
+    /// the router gives up on the destination.
+    @Test func aRouteThatStaysDeadIsTriedOnlyUntilTheEstablishmentBudgetIsSpent() async {
+        let me = Identity(), peer = Identity(), clock = TestClock()
+        let dest = LXMessage.deliveryHash(identityHash: peer.hash)
+        let announce = deliveryAnnounce(of: peer)
+        let store = makeNode(me, clock)
+        await store.send(.endpoint(.transport(.interfaceConnected(iface, .tcp))))
+        await store.send(.endpoint(.transport(.received(iface, announce))))
+        await store.skipReceivedActions(strict: false)
+        await routerSend(store, from: me, to: dest)
+        var linkAttempts = 0
+        for _ in 0..<(LXMFDelivery.maxAttempts + 3) {
+            guard store.state.router.directLinks[dest] == .establishing else { break }
+            linkAttempts += 1
+            await store.send(.endpoint(.delegate(.linkFailed(destinationHash: dest, reason: .establishmentTimedOut))))
+            await store.skipReceivedActions(strict: false)
+            await store.send(.endpoint(.transport(.received(iface, hubPathResponse(replaying: announce)))))
+            await store.skipReceivedActions(strict: false)
+        }
+        #expect(linkAttempts == LXMFDelivery.maxAttempts)
+        #expect(store.state.router.directLinks[dest] == nil, "the router gave up on the destination")
+        #expect(store.state.router.outboundQueue[dest] == nil, "and failed what was queued for it")
+    }
+
+    /// A fresh announce from the contact (a new random blob, emitted later) still updates what the
+    /// contact list shows.
+    @Test func aFreshAnnounceStillRefreshesTheContact() async {
+        let me = Identity(), peer = Identity(), clock = TestClock()
+        let now = LockIsolated(Date(timeIntervalSince1970: 1_700_000_000))
+        let dest = LXMessage.deliveryHash(identityHash: peer.hash)
+        let store = makeNode(me, clock, now: now)
+        await store.send(.endpoint(.transport(.interfaceConnected(iface, .tcp))))
+        await store.send(.endpoint(.transport(.received(iface, deliveryAnnounce(of: peer, stampCost: 8)))))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.learnedPeers[dest]?.learnedAt == Date(timeIntervalSince1970: 1_700_000_000))
+
+        now.setValue(Date(timeIntervalSince1970: 1_700_000_600))
+        let fresh = deliveryAnnounce(of: peer, emitted: 1_700_000_600, blob: 0x03, name: "Peer, renamed", stampCost: 12)
+        await store.send(.endpoint(.transport(.received(iface, fresh))))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.learnedPeers[dest] == LXMFNode.LearnedPeer(
+            displayName: "Peer, renamed", stampCost: 12,
+            supportsCompression: store.state.learnedPeers[dest]?.supportsCompression ?? false,
+            learnedAt: Date(timeIntervalSince1970: 1_700_000_600)))
     }
 }
