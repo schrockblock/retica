@@ -175,7 +175,30 @@ public struct LXMFRouter {
         /// copies are charged no attempt by their retry timers (`.retryDue`): reference counts an
         /// attempt only when it starts a link or a path request, never while one is pending
         /// (LXMRouter.py:3273-3284). The establishment budget bounds that saga instead, and `giveUp`
-        /// fails those copies with it.
+        /// fails those copies with it. Every `.linkEstablished` sends the destination's retrying
+        /// propagated copies at once, as their next counted attempt (reference's
+        /// `established_callback=self.process_outbound`, LXMRouter.py:3291).
+        ///
+        /// The bound, per propagated copy, from the constants: at most `maxAttempts` (5) uploads, one
+        /// per link-up that carries it (after the fifth upload fails, the copy fails: `orphanTransfer`,
+        /// `.resourceFailedOnLink`); before each of those link-ups, at most `maxAttempts` charged
+        /// establishment steps (a link attempt or a park deadline), the sixth being `giveUp`, which
+        /// fails the copy. Worst case 5 sagas of 5 steps: 25 link requests and 5 uploads.
+        /// Each step costs at most the retry wait plus the longer of the establishment timeout and
+        /// `pathRequestWaitSeconds`; on TCP with a 15 s establishment timeout that is 25 s, so about
+        /// 125 s for a node that never answers and about 10.5 minutes, plus the five transfers'
+        /// own timeouts, for a node whose link keeps coming up and failing every upload.
+        ///
+        /// Remaining differences from reference, which keeps ONE `delivery_attempts` counter per
+        /// message across links (LXMRouter.py:3277-3300): (b) the node's establishment budget resets
+        /// at every link-up, so up to 5 failing establishments may precede each of the 4 link-ups,
+        /// where reference allows 4 link or path attempts in all; each link-up is still charged to
+        /// the copy, so the reset cannot extend the saga past the bound above. (d) On a slow path
+        /// reference lowers the limit to max(3, round(5 · 10 / rtt)) (LXMRouter.py:2025); ReTiCA
+        /// keeps 5 and stretches the wait (`nextHopRetryWaits`), so with an 80 s stretched wait and,
+        /// say, a 30 s establishment timeout a never-answering node fails after about 5 · 110 s ≈ 9
+        /// minutes where reference fails after about 3 attempts. And ReTiCA allows `maxAttempts` = 5
+        /// establishments where reference opens at most 4 links (`delivery_attempts < 5`, 3286).
         ///
         /// Bounded: only `outboundPropagationNode` is inserted, at most once (a set), each entry with
         /// one `CancelID.linkRetryWait` timer. An entry leaves when its timer fires, when `establish`
@@ -1090,8 +1113,14 @@ public struct LXMFRouter {
                 }
 
             case let .setOutboundPropagationNode(pn):
+                let old = state.outboundPropagationNode
                 state.outboundPropagationNode = pn
-                return .none
+                // The old node's retry wait, when nothing addressed to it is left (a copy dropped
+                // while it waited), ends here with its budget, rather than when its timer fires.
+                guard let old, old != pn, !state.hasLinkWork(for: old),
+                      state.propagationLinkRetryWaits.remove(old) != nil else { return .none }
+                state.establishAttempts[old] = nil
+                return .cancel(id: CancelID.linkRetryWait(old))
 
             case let .sendViaPropagation(message, propagationPacked):
                 state.pendingPropagatedCopies.remove(message.hash)       // handed over: armed or failed below
@@ -1241,6 +1270,23 @@ public struct LXMFRouter {
                     } else {
                         effects.append(startOrQueueResource(&state, key, dest: dest, linkID: linkID))
                     }
+                }
+                // A propagated copy retrying for this destination goes out now, as its next counted
+                // attempt, through the path a due retry takes (its pending timer is replaced, as at a
+                // hold's release). Reference opens the node link with
+                // `established_callback=self.process_outbound` (LXMRouter.py:3291), so a waiting
+                // message is sent the moment its link is up. This is also what bounds a node link
+                // that keeps coming up and dropping: `establishAttempts` resets here, so without a
+                // charge per link-up the copy, uncharged while its link is reopened (`.retryDue`),
+                // would retry forever. A copy transferring or queued on this link, or still in its
+                // stamp search (not in `pendingDeliveries`), is left alone.
+                let waiting = state.pendingDeliveries
+                    .filter { $0.key.leg == .propagated && $0.value.phase == .retrying
+                              && $0.value.resend.destinationHash == dest }
+                    .keys.sorted { $0.messageHash.lexicographicallyPrecedes($1.messageHash) }
+                for key in waiting {
+                    effects.append(.concatenate(.cancel(id: CancelID.retry(key)),
+                                                .send(.retryDue(messageHash: key.messageHash, leg: key.leg))))
                 }
                 // Always arm — not only when a queue was drained. A link re-established for a
                 // still-pending delivery or a PN sync drains no queue, so the old "only if queued"

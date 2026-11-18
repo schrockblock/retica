@@ -142,9 +142,13 @@ private func advance(_ store: TestStoreOf<LXMFRouter>, _ clock: TestClock<Durati
         await advance(store, clock, 79); #expect(store.state.directLinks[pn] == nil)
         await advance(store, clock, 1);  #expect(store.state.directLinks[pn] == .awaitingPath)
         #expect(store.state.pendingDeliveries[key]?.attempts == 2)
+        // The link coming up sends the copy at once, as its next attempt; its resend is then armed
+        // at the stretched wait.
         await store.send(.linkEstablished(destinationHash: pn, linkID: linkID))
-        await advance(store, clock, 79); #expect(store.state.pendingDeliveries[key]?.attempts == 2)
-        await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 3)   // re-check re-armed at the stretched wait
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.pendingDeliveries[key]?.attempts == 3)
+        await advance(store, clock, 79); #expect(store.state.pendingDeliveries[key]?.attempts == 3)
+        await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 4)   // resend at the stretched wait
     }
 
     @Test func aDestinationWithNoEntryKeepsTenSeconds() async {

@@ -271,3 +271,129 @@ private func quietTenMinutes(_ store: Recorded, _ clock: TestClock<Duration>) as
     #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 0)
     #expect(s.router.establishAttempts[pn] == nil, "the next message gets a full budget")
 }
+
+// --- Every link-up sends the waiting copy and counts it (reference opens the node link with
+// `established_callback=self.process_outbound`, LXMRouter.py:3291) ---
+
+private let otherNode = Data(repeating: 0xBC, count: 16)
+
+/// A retrying propagated copy for `pn`: sent as a Resource on an active link, the transfer failed,
+/// the link closed. `switchAway` makes another node the outbound one while the transfer runs.
+@MainActor
+private func retryingCopy(_ m: LXMessage, _ clock: TestClock<Duration>, switchAway: Bool = false) async -> Recorded {
+    let store = recordedStore(nodeKnown(linkActive: true), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: large)))
+    if switchAway { await store.send(.router(.setOutboundPropagationNode(otherNode))) }
+    await store.send(.router(.resourceFailedOnLink(linkID: pnLink, rejected: false)))
+    await store.send(.router(.linkClosed(destinationHash: pn)))
+    return store
+}
+
+/// The link to the node comes up and drops again, over and over, with no time between: each link-up
+/// sends the copy, as its next counted attempt, so the copy fails once at `maxAttempts` uploads and
+/// nothing is tried after. Bounded at 50 rounds, so a regression fails rather than hangs.
+@MainActor
+private func keepsComingUpAndDropping(switchAway: Bool) async {
+    let m = message()
+    let key = LXMFRouter.DeliveryKey.propagated(m.hash)
+    let clock = TestClock()
+    let store = await retryingCopy(m, clock, switchAway: switchAway)
+    for round in 0..<50 {
+        for _ in 0..<LXMFDelivery.retryWaitSeconds {
+            await clock.advance(by: .seconds(1))
+            await store.skipReceivedActions(strict: false)
+        }
+        await store.send(.router(.linkEstablished(destinationHash: pn, linkID: Data(repeating: UInt8(round), count: 16))))
+        await store.send(.router(.linkClosed(destinationHash: pn)))
+    }
+    let s = await settled(store)
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 1, "the copy failed, once")
+    #expect(s.count(.propagationAccepted(messageHash: m.hash)) == 0)
+    #expect(s.router.pendingDeliveries[key] == nil)
+    // The first upload plus one per link-up: `maxAttempts` uploads, so `maxAttempts - 1` link-ups,
+    // each preceded by one link request.
+    #expect(s.count(.sendPropagated(linkID: pnLink, propagationPacked: large)) == 1)
+    #expect(s.log.filter { if case .sendPropagated = $0 { return true } else { return false } }.count
+            == LXMFDelivery.maxAttempts)
+    #expect(s.linkRequests == LXMFDelivery.maxAttempts - 1)
+}
+
+@Test @MainActor func aNodeLinkThatKeepsComingUpAndDroppingStillFailsTheCopyAtItsBudget() async {
+    await keepsComingUpAndDropping(switchAway: false)
+}
+
+/// The same for a copy addressed to a node the host has since switched away from, whose link is
+/// re-established at once rather than after a wait.
+@Test @MainActor func aSwitchedAwayNodeLinkThatKeepsComingUpAndDroppingStillFailsTheCopyAtItsBudget() async {
+    await keepsComingUpAndDropping(switchAway: true)
+}
+
+/// A link that comes up sends the retrying copy at once, as its next attempt, and its retry timer is
+/// replaced, not doubled: one upload, and none more while that transfer runs.
+@Test @MainActor func aNodeLinkThatComesUpSendsTheRetryingCopyOnce() async {
+    let m = message()
+    let key = LXMFRouter.DeliveryKey.propagated(m.hash)
+    let clock = TestClock()
+    let store = await retryingCopy(m, clock)
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    await store.send(.router(.linkEstablished(destinationHash: pn, linkID: freshLink)))
+    var s = await settled(store)
+    #expect(s.count(.sendPropagated(linkID: freshLink, propagationPacked: large)) == 1, "sent the moment the link is up")
+    #expect(s.router.pendingDeliveries[key]?.attempts == 2)
+    #expect(s.router.pendingDeliveries[key]?.phase == .transferring)
+    await quietTenMinutes(store, clock)
+    s = await settled(store)
+    #expect(s.count(.sendPropagated(linkID: freshLink, propagationPacked: large)) == 1, "and not again")
+    #expect(s.router.pendingDeliveries[key]?.attempts == 2)
+}
+
+/// A link that comes up for a copy already transferring on it, or still in its stamp search, sends
+/// nothing more.
+@Test @MainActor func aNodeLinkThatComesUpDoesNotResendACopyInFlightOrStillStamping() async {
+    let inFlight = message("a"), stamping = message("b")
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(linkActive: true), clock)
+    await store.send(.router(.sendViaPropagation(message: inFlight, propagationPacked: large)))
+    await store.send(.router(.propagatedCopyPending(messageHash: stamping.hash)))
+    // Reported again for the link carrying the transfer (a new link ID would orphan the transfer,
+    // and resending it there is right).
+    await store.send(.router(.linkEstablished(destinationHash: pn, linkID: pnLink)))
+    let s = await settled(store)
+    #expect(s.log.filter { if case .sendPropagated = $0 { return true } else { return false } }.count == 1)
+    #expect(s.router.pendingDeliveries[.propagated(inFlight.hash)]?.attempts == 1)
+    #expect(s.router.pendingDeliveries[.propagated(stamping.hash)] == nil)
+}
+
+/// A hold that starts during the retry wait: the wait ends without establishing anything, and the
+/// release re-establishes.
+@Test @MainActor func aHoldThatStartsDuringTheRetryWaitDefersTheReopenToTheRelease() async {
+    let m = message()
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: large)))
+    await store.send(.router(.linkClosed(destinationHash: pn)))
+    await store.send(.router(.setHold(true)))
+    await quietTenMinutes(store, clock)
+    var s = await settled(store)
+    #expect(s.linkRequests == 1, "nothing established while held")
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 0)
+    await store.send(.router(.setHold(false)))
+    s = await settled(store)
+    #expect(s.linkRequests == 2, "the release re-establishes")
+}
+
+/// Switching to another node ends the old node's wait when nothing for the old node is left.
+@Test @MainActor func switchingNodesEndsTheOldNodesWaitWhenNothingIsLeftForIt() async {
+    var state = nodeKnown()
+    state.propagationLinkRetryWaits = [pn]
+    state.establishAttempts[pn] = 2
+    let clock = TestClock()
+    let store = recordedStore(state, clock)
+    await store.send(.router(.setOutboundPropagationNode(otherNode)))
+    var s = await settled(store)
+    #expect(s.router.propagationLinkRetryWaits.isEmpty)
+    #expect(s.router.establishAttempts[pn] == nil)
+    await quietTenMinutes(store, clock)
+    s = await settled(store)
+    #expect(s.log.isEmpty)
+}
