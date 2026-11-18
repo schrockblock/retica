@@ -55,6 +55,55 @@ struct Received: Equatable, Sendable {
 
 enum Medium: Hashable, Sendable { case hub, uplink, lan }
 
+/// A message size named by the total `LXMessage.packed.count` it produces.
+enum MessageSize: Int, CaseIterable, Sendable, CustomTestStringConvertible {
+    /// Content "hi"; the packed size is whatever that gives.
+    case tiny = 0
+    /// Opportunistic payload 383 = `Packet.encryptedMDU`: the largest single packet any header carries.
+    case fitsAnyHeader = 399
+    /// Payload 384: one over what every header carries.
+    case oneOverAnyHeader = 400
+    /// Payload 391 = `LXMessage.encryptedPacketMDU`: the reference implementation's single-packet limit.
+    case referenceOnePacket = 407
+    case oneOverReference = 408
+    /// `Link.mdu`: the most one link packet carries.
+    case fillsALinkPacket = 431
+    /// The first size that goes as a Resource.
+    case oneOverALinkPacket = 432
+    case resource = 2000
+
+    /// `.opportunistic` up to `.fitsAnyHeader`, `.direct` above.
+    var expectedMethod: LXMFRouter.DeliveryMethod {
+        rawValue <= MessageSize.fitsAnyHeader.rawValue ? .opportunistic : .direct
+    }
+
+    var testDescription: String {
+        switch self {
+        case .tiny: "tiny"
+        case .fitsAnyHeader: "fitsAnyHeader (399)"
+        case .oneOverAnyHeader: "oneOverAnyHeader (400)"
+        case .referenceOnePacket: "referenceOnePacket (407)"
+        case .oneOverReference: "oneOverReference (408)"
+        case .fillsALinkPacket: "fillsALinkPacket (431)"
+        case .oneOverALinkPacket: "oneOverALinkPacket (432)"
+        case .resource: "resource (2000)"
+        }
+    }
+}
+
+/// Where two clients sit relative to each other.
+enum Topology: CaseIterable, Sendable, CustomTestStringConvertible {
+    case sharedSegment, throughRelay, lan
+
+    var testDescription: String {
+        switch self {
+        case .sharedSegment: "sharedSegment"
+        case .throughRelay: "throughRelay"
+        case .lan: "lan"
+        }
+    }
+}
+
 /// What a host app keeps on disk between launches, as far as announces, paths and messages go.
 /// Every field is a `var` so a test can launch with part of it missing.
 struct SavedSession {
@@ -695,6 +744,49 @@ final class Messenger {
     func sync() async {
         await store.send(.syncFromPropagationNode)
         await world.settle()
+    }
+}
+
+extension Messenger {
+    /// Text whose message from this client to `recipient` packs to exactly `size.rawValue` bytes
+    /// (`.tiny`: "hi"). Packs a probe and adjusts the character count by the difference, until the
+    /// packed size is exact (the content's length prefix can change width on the way).
+    func text(_ size: MessageSize, to recipient: Messenger) -> String {
+        if size == .tiny { return "hi" }
+        func packedCount(_ length: Int) -> Int {
+            LXMessage.create(source: identity, destinationHash: recipient.address,
+                             timestamp: world.now.timeIntervalSince1970, title: Data(),
+                             content: Data(String(repeating: "x", count: length).utf8)).packed.count
+        }
+        var length = 300
+        for _ in 0..<4 {
+            let count = packedCount(length)
+            if count == size.rawValue { break }
+            length += size.rawValue - count
+        }
+        precondition(packedCount(length) == size.rawValue, "no text packs to \(size.rawValue) bytes")
+        return String(repeating: "x", count: length)
+    }
+}
+
+extension MessagingWorld {
+    /// Two clients on `topology`, online and introduced; the relay is online for `.throughRelay`.
+    func pair(on topology: Topology, ratchets: Bool = false) async -> (alice: Messenger, bob: Messenger, relay: RelayHub?) {
+        let media: Set<Medium> = switch topology {
+        case .sharedSegment: [.hub]
+        case .throughRelay: [.uplink]
+        case .lan: [.lan]
+        }
+        let alice = messenger("alice", on: media, ratchets: ratchets)
+        let bob = messenger("bob", on: media, ratchets: ratchets)
+        var hub: RelayHub?
+        if topology == .throughRelay {
+            let node = self.relay()
+            await node.comeOnline()
+            hub = node
+        }
+        await bringOnline(alice, bob)
+        return (alice, bob, hub)
     }
 }
 
