@@ -76,7 +76,28 @@ behaviour fails the test.
 
 | Documented limit | Test |
 |---|---|
-| A send to a contact after a week in which nobody announced fails when the only hub is ReTiCA's own relay: its route has expired too, and it forwards a path request for an unknown destination only with `recursivePathRequests` (off by default), and does not send the answer of such a search back to the requester. A reference hub, or peers that re-announce (ReTiCAMsgr does every ten hours), do not hit it: `KeyAgeAndUptimeTests.afterAWeekInWhichPeersReannounceEveryTenHoursASendStillArrives` | `KeyAgeAndUptimeTests.afterAWeekOfTotalSilenceThroughOurOwnRelayASendFails` (asserts `.failed` and an empty inbox) |
+| A send to a contact after a week in which nobody announced fails when the only hub is ReTiCA's own relay: its route has expired too, and it forwards a path request for an unknown destination only with `recursivePathRequests` (off by default), and does not send the answer of such a search back to the requester. A default reference hub shares the limit: RNS 1.6 searches for an unknown destination only when the asking interface has `recursive_prs` or is in a path-discovering mode (access point, gateway, roaming, internal, or boundary; Transport.py:3778-3783, modes Interface.py:55-56); otherwise, with no local clients, it ignores the request ("Ignoring path request … no path known", Transport.py:3962-3963). A network avoids the limit only because its destinations keep announcing (ReTiCAMsgr does every ten hours): `KeyAgeAndUptimeTests.afterAWeekInWhichPeersReannounceEveryTenHoursASendStillArrives` | `KeyAgeAndUptimeTests.afterAWeekOfTotalSilenceThroughOurOwnRelayASendFails` (asserts `.failed` and an empty inbox) |
+
+**Open question, read in reference and NOT reproduced: a reference hub forgets an unused path after
+1 h 45 min.** No test covers this. In RNS 1.6 (`rns-latest`, Transport.py):
+
+```
+228:    UNUSED_PATH_LINGER          = 60*60*1.75   # Linger time for never used paths
+1145:   elif path_used == 0 and now > path_timestamp + (Transport.unused_path_linger * (Transport.PATH_SLOW_LINGER_FACTOR if slow_interface else 1)):
+2494:   path_used    = 0
+```
+
+A transport-enabled hub uses `UNUSED_PATH_LINGER` (:451-454; a non-transport instance uses 12 min,
+:229). A path learned from an announce starts unused (:2494, stored with the announce's time at
+:2726) and is marked used only when the hub sends a packet along it (:1618, :2387, :2440). Its table
+cull (:1145) removes a path still unused 1 h 45 min after that announce (ten times longer on an
+interface below `PATH_SLOW_BITRATE`, :233, :1132; not a TCP link). So a destination nobody has
+routed to through the hub is forgotten 1 h 45 min after its last announce there, and the hub then
+ignores path requests for it (the limit above). A host that re-announces less often than that
+(ReTiCAMsgr: every ten hours) can become unreachable through the hub until its next announce, its
+reconnect, or a repair the announce probe triggers; the probe runs once per connection, shortly after
+it comes up, so it does not cover this. Whether the host's re-announce interval should be shorter
+than 1 h 45 min is open.
 
 ## Running the live tier
 
