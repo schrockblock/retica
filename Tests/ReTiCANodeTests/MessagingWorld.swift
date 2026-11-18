@@ -324,6 +324,9 @@ final class MessagingWorld {
     private var relays: [RelayHub] = []
     private var addressesIssued = 0
     private let draws = LockIsolated<UInt64>(0)
+    /// Per client name: packets the relay wrote to that client's connection while it was not
+    /// reachable, oldest first.
+    private var missedByRelay: [String: [Data]] = [:]
 
     init() { epoch = clock.now }
 
@@ -570,7 +573,12 @@ final class MessagingWorld {
                     }
                     guard sender.reachable, !socket.down.value else { continue }
                     if socket.role == .uplink, let deafUntil = sender.deafUntil, writtenAt < deafUntil { continue }
-                    for destination in destinations(of: socket, from: sender) {
+                    let receivers = destinations(of: socket, from: sender)
+                    if case let .downlink(client) = socket.role, receivers.isEmpty {
+                        var deframer = HDLCDeframer()
+                        missedByRelay[client, default: []].append(contentsOf: deframer.ingest(frame))
+                    }
+                    for destination in receivers {
                         destination.input.yield(.data(frame))
                     }
                     await Task.megaYield()
@@ -701,6 +709,26 @@ final class MessagingWorld {
         for relay in relays where relay.port.online { await relay.store.send(.stop) }
         await settle()
     }
+
+    /// What the host app does on a push wake, before its hub socket is up: ratchets, interfaces,
+    /// what was saved, the delivery destination. Nothing is connected.
+    fileprivate func startWithoutSocket(_ node: Messenger, restoring saved: SavedSession?) async {
+        if node.ratchets {
+            await node.store.send(.endpoint(.enableRatchets(destinationHash: node.address, ring: saved?.ratchetRing ?? [])))
+        }
+        await node.store.send(.endpoint(.start))
+        if let saved {
+            await node.store.send(.endpoint(.transport(.rehydrateKnownDestinations(saved.knownDestinations))))
+            await node.store.send(.router(.rehydrateDedup(seenHashes: saved.receivedMessages,
+                                                          downloadedTransientIds: saved.downloadedTransientIds)))
+            await node.store.send(.rehydrateLearnedPeers(saved.contacts))
+            await node.store.send(.endpoint(.transport(.rehydrateLearnedDestinations(saved.paths))))
+        }
+        await node.store.send(.registerDelivery)
+        await settle()
+    }
+
+    fileprivate func packetsMissed(by client: String) -> [Data] { missedByRelay[client] ?? [] }
 
     fileprivate func connect(_ port: NetworkPort) {
         port.online = true
@@ -1116,6 +1144,43 @@ final class RelayHub {
         world.connect(port)
         await world.settle()
         await store.send(.enableRelay(identity))
+        await world.settle()
+    }
+}
+
+extension MessagingWorld {
+    /// Raw packets the relay wrote for `client` while it was unreachable (unplugged, not yet
+    /// launched, or its connection dropped), oldest first, limited to DATA packets addressed to its
+    /// delivery destination: what the hub's push service would send. Frames are deframed with the
+    /// decoder `TCPClientInterface` uses.
+    func pushedPackets(for client: Messenger) -> [Data] {
+        packetsMissed(by: client.name).filter {
+            guard let packet = Packet(raw: $0) else { return false }
+            return packet.packetType == .data && packet.destinationHash == client.address
+        }
+    }
+
+    /// End `old`'s process and start a new one that restores `saved` but whose socket is NOT
+    /// connected yet (a push wake). Call `connect(_:)` on it later.
+    func wake(_ old: Messenger, restoring saved: SavedSession?) async -> Messenger {
+        let fresh = await replace(old)
+        await startWithoutSocket(fresh, restoring: saved)
+        return fresh
+    }
+
+    /// The app's hub socket comes up on a node started by `wake`.
+    func connect(_ node: Messenger) async {
+        connect(node.port)
+        await settle()
+    }
+}
+
+extension Messenger {
+    /// Hand packets over as the app's push inbox drain does: `.receivedPushed(InterfaceID("push"), raw)`.
+    func drainPushInbox(_ packets: [Data]) async {
+        for raw in packets {
+            await store.send(.endpoint(.transport(.receivedPushed(InterfaceID("push"), raw))))
+        }
         await world.settle()
     }
 }
