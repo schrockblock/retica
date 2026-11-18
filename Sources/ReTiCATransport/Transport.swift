@@ -594,7 +594,9 @@ public struct Transport {
         /// the interface's deep-scan budget: that bound exists against floods on a live socket, and a
         /// push carries at most eight packets, gated by APNs. One that no key opens is reported with
         /// `.delegate(.undecryptable)` so the host can stop keeping it. `interfaceID` is where a proof
-        /// goes back out, as for `.received`; it need not be registered.
+        /// goes back out, as for `.received`; it need not be registered. A pushed packet that is not
+        /// DATA (a LINKREQUEST, which the hub also pushes) is not acted on and is reported with
+        /// `.delegate(.pushedPacketIgnored)`.
         case receivedPushed(InterfaceID, Data)
         /// Announce a local destination. `interface: nil` sends on every connected interface (the
         /// original behaviour). A non-nil `interface` sends on THAT interface only — used to
@@ -725,6 +727,12 @@ public struct Transport {
             /// the identity key, decrypts. Only pushed packets are reported: the socket path drops
             /// such packets silently, as it sees junk by the thousand.
             case undecryptable(destinationHash: Data, packetHash: Data, interfaceID: InterfaceID)
+            /// A `.receivedPushed` packet that is not DATA (in practice a LINKREQUEST, which the push
+            /// hub also pushes) was not acted on. By the time a host drains its push inbox the
+            /// request's initiator has long given up on it, so accepting it would only sign and send
+            /// an LRPROOF nobody waits for and hold a half-open link. Reported so the host can stop
+            /// keeping the packet; `packetHash` is the full 32-byte `Packet.packetHash`.
+            case pushedPacketIgnored(packetHash: Data, interfaceID: InterfaceID)
             case pathLearned(destinationHash: Data, hops: UInt8)
             /// A valid announce for `destinationHash` was taken into the path table: reference calls
             /// its announce handlers inside the same path-update branch (RNS 1.6.0
@@ -1429,6 +1437,16 @@ public struct Transport {
                     // deferred until an actual miss is observed in practice.
                 }
                 guard let packet = Packet(raw: plain) else { return .none }
+                // A pushed packet is of use only if it is DATA. The push hub also pushes LINKREQUESTs
+                // for a sleeping client's delivery destination (ReTiCAPush docs/server-contract.md
+                // §2), but by the time the host drains them the initiator gave up on the link (its
+                // establishment timeout is seconds) and fell back to a propagation node. Accepting
+                // one would sign and send an LRPROOF nobody waits for and hold a half-open responder
+                // link, and again on every drain, since link requests skip the packet-hash dedup
+                // below. Reference has no push path. Reported so the host can stop keeping it.
+                if inboundIsPushed, packet.packetType != .data {
+                    return .send(.delegate(.pushedPacketIgnored(packetHash: packet.packetHash, interfaceID: interfaceID)))
+                }
                 // Link traffic is recognized and routed up BEFORE the announce/data dedup:
                 // byte-identical keepalives share a packet hash and must not be deduped, and a
                 // retried link request should still reach us.

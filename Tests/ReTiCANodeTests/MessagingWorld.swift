@@ -1165,10 +1165,13 @@ extension MessagingWorld {
     /// delivery destination: what the hub's push service would send. Frames are deframed with the
     /// decoder `TCPClientInterface` uses. A retried packet appears once per copy the relay wrote;
     /// Transport drops repeats by packet hash.
-    func pushedPackets(for client: Messenger) -> [Data] {
+    ///
+    /// With `includingLinkRequests`, LINKREQUEST packets to the delivery destination are kept too: the
+    /// push hub pushes both kinds (ReTiCAPush `docs/server-contract.md` §2, the dormant-interface rule).
+    func pushedPackets(for client: Messenger, includingLinkRequests: Bool = false) -> [Data] {
         packetsMissed(by: client.name).filter {
-            guard let packet = Packet(raw: $0) else { return false }
-            return packet.packetType == .data && packet.destinationHash == client.address
+            guard let packet = Packet(raw: $0), packet.destinationHash == client.address else { return false }
+            return packet.packetType == .data || (includingLinkRequests && packet.packetType == .linkRequest)
         }
     }
 
@@ -1194,9 +1197,37 @@ extension MessagingWorld {
 
 extension Messenger {
     /// Hand packets over as the app's push inbox drain does: `.receivedPushed(InterfaceID("push"), raw)`.
-    func drainPushInbox(_ packets: [Data]) async {
+    ///
+    /// `on`: the interface the packets are credited to. ReTiCAMsgr credits its push node's TCP slot
+    /// when that slot exists (`AppFeature.State.pushInjectInterface`), so a reply Transport makes to a
+    /// pushed packet is written to that slot.
+    func drainPushInbox(_ packets: [Data], on interfaceID: InterfaceID = InterfaceID("push")) async {
         for raw in packets {
-            await store.send(.endpoint(.transport(.receivedPushed(InterfaceID("push"), raw))))
+            await store.send(.endpoint(.transport(.receivedPushed(interfaceID, raw))))
+        }
+        await world.settle()
+    }
+
+    /// The TCP slot of this client's connection to the relay (`.uplink` clients only).
+    var relaySlotID: InterfaceID { InterfaceID("tcp:relay") }
+
+    /// The app goes to the background, as ReTiCAMsgr does (`closeHubSockets`): it closes its hub
+    /// socket, so whatever the hub writes for it from now on is what the push service would push.
+    func background() async {
+        world.unplug(port)
+        await store.send(.endpoint(.tcpClients(.element(id: relaySlotID, action: .disconnect))))
+        await world.settle()
+    }
+
+    /// The app comes back to the foreground, as ReTiCAMsgr does (`.didBecomeActive`): it redials
+    /// its hub socket and, in the same turn, drains its push inbox onto that socket's slot
+    /// (`.merge(redial, …, .send(.push(.drainInbox)))`): the packets reach Transport while the
+    /// redial is still in progress.
+    func foreground(injecting packets: [Data]) async {
+        world.plug(port)
+        await store.send(.endpoint(.tcpClients(.element(id: relaySlotID, action: .connect))))
+        for raw in packets {
+            await store.send(.endpoint(.transport(.receivedPushed(relaySlotID, raw))))
         }
         await world.settle()
     }

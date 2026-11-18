@@ -76,22 +76,28 @@ public struct TCPServerInterface {
             // order must be fixed at reduce time rather than by one `.run` Task per frame — and
             // its CANCELLATION note for why a writer is reset (generation bump) rather than trusted
             // to report back, and why the writer checks for cancellation before EVERY frame (the
-            // send itself ignores cancellation). Here the reset points are the listener starting
-            // and stopping.
+            // send itself ignores cancellation), why the writer's cancel id is registered when the
+            // store starts it (`TCPClientInterface.registeredAtStart`), and why a starting writer
+            // must not cancel another
+            // (`cancelInFlight`: a late-starting superseded writer cancelled the current one, whose
+            // `.writerFinished` was then dropped, wedging the writer). Here the reset points are
+            // the listener starting, stopping and failing, and frames are written only while
+            // listening (reference `process_outgoing` writes only `if self.online`, RNS 1.6.0
+            // Interfaces/TCPInterface.py:314-315), so the outbox is empty whenever it is stopped.
             func startWriter(_ state: inout State) -> Effect<Action> {
-                guard !state.isWriting, !state.outbox.isEmpty else { return .none }
+                guard state.status == .listening, !state.isWriting, !state.outbox.isEmpty else { return .none }
                 let batch = state.outbox
                 let generation = state.writerGeneration
                 state.outbox = []
                 state.isWriting = true
-                return .run { send in
+                let writer = Effect<Action>.run { send in
                     for item in batch {
                         guard !Task.isCancelled else { return }
                         await tcpListener.send(item.conn, item.framed)
                     }
                     await send(.writerFinished(generation: generation))
                 }
-                .cancellable(id: CancelID.writer, cancelInFlight: true)
+                return TCPClientInterface.registeredAtStart(writer, id: CancelID.writer)
             }
             func resetWriter(_ state: inout State) -> Effect<Action> {
                 state.writerGeneration &+= 1
@@ -127,9 +133,10 @@ public struct TCPServerInterface {
             case .listenerEvent(.failed):
                 state.status = .stopped
                 state.deframers.removeAll()
+                state.outbox = []
                 // The listener finishes its stream on failure but leaves accepted sockets open,
                 // and their events are lost with the stream: close them.
-                return .run { _ in await tcpListener.stop() }
+                return .merge(resetWriter(&state), .run { _ in await tcpListener.stop() })
 
             case let .listenerEvent(.accepted(conn)):
                 // Fresh, per-connection deframer.
@@ -149,6 +156,9 @@ public struct TCPServerInterface {
                 return .send(.delegate(.connectionClosed(conn)))
 
             case let .send(conn, raw):
+                // Every connection went with the listener. Deliberately no counter or log in this
+                // module: reference drops these silently too.
+                guard state.status == .listening else { return .none }
                 state.outbox.append(OutboundFrame(conn: conn, framed: HDLC.frame(raw)))
                 return startWriter(&state)
 
