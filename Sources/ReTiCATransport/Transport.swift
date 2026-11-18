@@ -582,6 +582,14 @@ public struct Transport {
         case registerLocalLink(Data)
         case unregisterLocalLink(Data)
         case received(InterfaceID, Data)
+        /// A packet handed over out of band: pushed by a hub while our socket was closed and drained
+        /// from the host's push inbox. Handled exactly as `.received`, except that a DATA packet for a
+        /// local destination is decrypted with the WHOLE own-ratchet ring, not the shallow depth and
+        /// the interface's deep-scan budget: that bound exists against floods on a live socket, and a
+        /// push carries at most eight packets, gated by APNs. One that no key opens is reported with
+        /// `.delegate(.undecryptable)` so the host can stop keeping it. `interfaceID` is where a proof
+        /// goes back out, as for `.received`; it need not be registered.
+        case receivedPushed(InterfaceID, Data)
         /// Announce a local destination. `interface: nil` sends on every connected interface (the
         /// original behaviour). A non-nil `interface` sends on THAT interface only — used to
         /// re-announce on an interface that just came up (2026-10-16 Meshtastic spec, Contract 4) —
@@ -695,6 +703,10 @@ public struct Transport {
             /// `Packet.packetHash` (what a proof signs) and `interfaceID` is where it arrived (where
             /// a proof must go back out).
             case received(destinationHash: Data, plaintext: Data, packetHash: Data, interfaceID: InterfaceID)
+            /// A `.receivedPushed` DATA packet for a local destination that no ratchet of ours, nor
+            /// the identity key, decrypts. Only pushed packets are reported: the socket path drops
+            /// such packets silently, as it sees junk by the thousand.
+            case undecryptable(destinationHash: Data, packetHash: Data, interfaceID: InterfaceID)
             case pathLearned(destinationHash: Data, hops: UInt8)
             /// A valid announce for `destinationHash` was taken into the path table: reference calls
             /// its announce handlers inside the same path-update branch (RNS 1.6.0
@@ -1080,7 +1092,21 @@ public struct Transport {
                 return .none
             }
 
-            switch action {
+            // A pushed packet takes the ordinary `.received` path; only the decrypt site reads the flag.
+            let inboundIsPushed: Bool
+            let dispatched: Action
+            if case let .receivedPushed(interfaceID, data) = action {
+                inboundIsPushed = true
+                dispatched = .received(interfaceID, data)
+            } else {
+                inboundIsPushed = false
+                dispatched = action
+            }
+
+            switch dispatched {
+            case .receivedPushed:
+                return .none   // rewritten to `.received` above; never reached
+
             case let .interfaceConnected(id, profile):
                 state.interfaces[id] = profile
                 // Spec 2026-10-16 §7 E.0(b): a repeated connect for a registered id (a radio preset
@@ -1752,14 +1778,23 @@ public struct Transport {
                     // on the same interface, has its packet dropped unanswered. LXMF retries it later and it
                     // lands once the bucket refills. The budget is per interface, so new remote
                     // connections (a TCP server, BLE peers) each start with a full bucket.
+                    //
+                    // A PUSHED packet (`.receivedPushed`) is exempt: it is decrypted with the whole ring
+                    // at once, on any interface, and spends no token. A push carries at most eight
+                    // packets and APNs gates it, so the flood bound above has nothing to protect
+                    // there, while the wake that drains the inbox runs before the hub socket is up,
+                    // so the interface is usually unregistered and would get no deep scan. Seen on a
+                    // device (2026-11-17): a packet to a day-old ratchet of ours, already proved to
+                    // the sender by the notification extension, dropped here unreported.
                     let own = state.ownRatchets[packet.destinationHash]
                     guard let destination = state.localDestinations[packet.destinationHash],
                           destination.kind == packet.destinationType
                     else { return .none }
                     var plaintext = destination.decrypt(
-                        packet.payload, ratchets: own.map { Array($0.ring.prefix(Transport.ratchetShallowDepth)) },
+                        packet.payload,
+                        ratchets: own.map { inboundIsPushed ? $0.ring : Array($0.ring.prefix(Transport.ratchetShallowDepth)) },
                         enforceRatchets: own?.enforce ?? false)
-                    if plaintext == nil, destination.kind == .single, let own,
+                    if plaintext == nil, !inboundIsPushed, destination.kind == .single, let own,
                        own.ring.count > Transport.ratchetShallowDepth,
                        state.interfaces[interfaceID] != nil {
                         let take = Transport.takeDeepScan(from: state.ratchetDeepScanBudgets[interfaceID],
@@ -1772,7 +1807,12 @@ public struct Transport {
                                 enforceRatchets: true)
                         }
                     }
-                    guard let plaintext else { return .none }
+                    guard let plaintext else {
+                        guard inboundIsPushed else { return .none }
+                        return .send(.delegate(.undecryptable(destinationHash: packet.destinationHash,
+                                                              packetHash: packet.packetHash,
+                                                              interfaceID: interfaceID)))
+                    }
                     return .send(.delegate(.received(destinationHash: packet.destinationHash,
                                                      plaintext: plaintext,
                                                      packetHash: packet.packetHash,
