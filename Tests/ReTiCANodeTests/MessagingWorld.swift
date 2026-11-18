@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import CryptoKit
 import ComposableArchitecture
 @testable import ReTiCANode
 @testable import ReTiCA
@@ -231,6 +232,8 @@ private struct Wiring: Sendable {
     let epoch: TestClock<Duration>.Instant
     /// Whether the client's sockets redial after a drop.
     let reconnectOnDrop: Bool
+    /// Draws made so far by every node of the world, for `randomBytes`.
+    let draws: LockIsolated<UInt64>
 
     var linkLocal: String { nic.linkLocals[0] }
 
@@ -282,7 +285,23 @@ private struct Wiring: Sendable {
         // The test default is a fixed ramp, which gives every path request the same tag, and a hub
         // drops a request whose (destination, tag) it has already seen: a node's second request
         // for a destination would never be answered.
-        values.randomBytes = RandomBytesGenerator.liveValue
+        // A per-world counter, so runs repeat exactly and no two draws (of any node) are alike.
+        let draws = draws
+        values.randomBytes = RandomBytesGenerator { count in
+            let n = draws.withValue { value -> UInt64 in
+                value += 1
+                return value
+            }
+            var bytes = Data()
+            var block: UInt32 = 0
+            while bytes.count < count {
+                var input = withUnsafeBytes(of: n.bigEndian) { Data($0) }
+                input.append(contentsOf: withUnsafeBytes(of: block.bigEndian) { Data($0) })
+                bytes.append(contentsOf: SHA256.hash(data: input))
+                block += 1
+            }
+            return bytes.prefix(count)
+        }
     }
 }
 
@@ -297,6 +316,7 @@ final class MessagingWorld {
     private var propagationHosts: [PropagationHost] = []
     private var relays: [RelayHub] = []
     private var addressesIssued = 0
+    private let draws = LockIsolated<UInt64>(0)
 
     init() { epoch = clock.now }
 
@@ -326,7 +346,8 @@ final class MessagingWorld {
         }
         let wiring = Wiring(sockets: Dictionary(uniqueKeysWithValues: sockets.map { ($0.key, $0) }),
                             nic: AutoNIC(name: "en0", index: 4, linkLocals: [linkLocal]),
-                            clock: clock, epoch: epoch, reconnectOnDrop: reconnectOnDrop)
+                            clock: clock, epoch: epoch, reconnectOnDrop: reconnectOnDrop,
+                            draws: draws)
         let port = NetworkPort(name: name, media: media, isRelay: relayClients != nil, wiring: wiring)
         ports.append(port)
         return port
@@ -472,7 +493,9 @@ final class MessagingWorld {
 
     /// The connection from this client to the relay drops: the client is told, and nothing written
     /// to it or sent to it arrives until it dials again. A client built with `reconnectingUplinks`
-    /// redials after 5 s of virtual time and is connected again.
+    /// redials after 5 s of virtual time and is connected again. The relay's side of the connection is
+    /// never told about the drop, so the relay's link and path state survive it (a real server would
+    /// tear down the spawned interface).
     func dropSocket(of port: NetworkPort) {
         for socket in port.wiring.sockets.values where socket.role == .uplink {
             socket.down.setValue(true)

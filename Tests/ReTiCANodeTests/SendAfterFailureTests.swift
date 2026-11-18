@@ -39,10 +39,13 @@ import ComposableArchitecture
         // request to the node goes nowhere, and the connection is back a moment later.
         world.unplug(alice.port)
         let second = await alice.send("second", to: bob, fallbackToPropagation: true)
+        let sentAt = world.elapsed
         let tried = await world.advance(upTo: 600, until: { alice.isLinked(to: node.address) })
         #expect(tried)
         world.plug(alice.port)
-        await world.advance(upTo: 120, until: { !alice.outcomes(of: second).isEmpty })
+        // Two minutes from the send, not from the reconnect.
+        let left = max(1, 120 - Int((world.elapsed - sentAt).components.seconds))
+        await world.advance(upTo: left, until: { !alice.outcomes(of: second).isEmpty })
         #expect(alice.outcomes(of: second) == [.acceptedByPropagationNode(second)])
         #expect(node.storedCount == 2)
 
@@ -87,6 +90,8 @@ import ComposableArchitecture
         let saved = alice.saved()
         await world.quiet()
         let fresh = await world.relaunch(alice, restoring: saved, namingNodeFirst: node)
+        #expect(await world.advance(upTo: 10, until: { fresh.isLinked(to: node.address) }),
+                "the node is linked at the first park deadline, from the route Transport already holds")
 
         world.unplug(bob.port)
         let sent = await fresh.send("hi", to: bob, fallbackToPropagation: true)
@@ -102,6 +107,7 @@ import ComposableArchitecture
 
     /// After a relaunch the saved paths are enough: the first send goes out at once and the app
     /// never shows "Looking for them".
+    /// `.tiny` is the control case: an opportunistic send never goes through the router's park.
     @Test(arguments: [MessageSize.tiny, .oneOverAnyHeader, .resource])
     func afterARelaunchASendGoesOutWithoutLooking(size: MessageSize) async {
         let world = MessagingWorld()
