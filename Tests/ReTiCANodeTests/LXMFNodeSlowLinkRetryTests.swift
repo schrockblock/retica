@@ -96,6 +96,25 @@ private func attemptsAfter(_ store: TestStoreOf<LXMFNode>, _ clock: TestClock<Du
         #expect(store.state.router.nextHopRetryWaits[dest] == nil)
     }
 
+    /// The slow interface goes away, and a copy of the SAME announce (already taken: a hub's cache)
+    /// arrives over TCP. The route moves to TCP without counting as a fresh announce
+    /// (`.pathConfirmed`), and the retry wait follows the new next hop all the same.
+    @Test func aSeenAnnounceMovingThePathOffAGoneSlowInterfaceDropsTheStretchedWait() async {
+        let me = Identity(), peer = Identity(), clock = TestClock()
+        let store = makeNode(me, clock)
+        let dest = LXMessage.deliveryHash(identityHash: peer.hash)
+        let announce = deliveryAnnounce(of: peer, wireHops: 0)
+        await store.send(.endpoint(.transport(.interfaceConnected(fastIface, .tcp))))
+        await hear(store, announce, on: slowIface, as: slow202)
+        #expect(store.state.router.nextHopRetryWaits[dest] == 80)
+        await store.send(.endpoint(.transport(.interfaceDisconnected(slowIface))))
+        await store.skipReceivedActions(strict: false)
+        await store.send(.endpoint(.transport(.received(fastIface, announce))))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.endpoint.transport.learned[dest]?.interfaceID == fastIface)
+        #expect(store.state.router.nextHopRetryWaits[dest] == nil)
+    }
+
     @Test func aRehydratedSlowPathStretchesTheRetryAtFirstSend() async {
         let me = Identity(), peer = Identity(), clock = TestClock()
         let store = makeNode(me, clock)

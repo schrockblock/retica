@@ -154,6 +154,35 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    /// Alice heard bob over the LAN, and the hub has the same announce. Bob switches off, so the
+    /// LAN route goes with him. A send to bob moves alice's route onto the hub's copy, and fails as
+    /// he is gone; neither makes the contact list claim bob was just heard.
+    @Test func aContactWhoseOnlyRouteDroppedIsNotShownAsFreshlyHeardWhenTheHubRemembersThem() async {
+        let world = MessagingWorld()
+        let alice = world.messenger("alice", on: [.uplink, .lan])
+        let bob = world.messenger("bob", on: [.uplink, .lan])
+        let relay = world.relay()
+        await relay.comeOnline()
+        await world.bringOnline(alice, bob)
+
+        let heard = alice.lastHeard(bob)
+        #expect(heard != nil)
+        let heardOver = alice.store.state.endpoint.transport.learned[bob.address]?.interfaceID.rawValue
+        #expect(heardOver?.hasPrefix("auto:") == true, "alice's route to bob is on the LAN")
+        await world.quiet()
+        await world.quit(bob)
+        await world.advance(seconds: 60, step: 5)   // the LAN forgets bob (peering timeout 22 s)
+
+        // A long message: it needs a link, and the link's path request is what the hub answers.
+        let sent = await alice.send(alice.text(.resource, to: bob), to: bob)
+        await world.advance(upTo: 1800, until: { !alice.outcomes(of: sent).isEmpty })
+        #expect(alice.outcomes(of: sent) == [.failed(sent)])
+        let route = alice.store.state.endpoint.transport.learned[bob.address]?.interfaceID.rawValue
+        #expect(route?.hasPrefix("auto:") == false, "the route moved onto the hub's copy of bob's announce")
+        #expect(alice.lastHeard(bob) == heard, "a copy of an announce alice already had is not bob being heard")
+        await world.shutDown()
+    }
+
     @Test func aContactWhoComesBackAfterAFailedSendIsReachableAgain() async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)

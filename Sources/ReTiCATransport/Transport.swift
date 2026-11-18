@@ -717,16 +717,25 @@ public struct Transport {
             /// it). `appData` is this announce's app data, carried so a consumer does not read a store
             /// a later announce may have overwritten.
             case announceReceived(destinationHash: Data, hops: UInt8, isPathResponse: Bool, appData: Data?)
-            /// A path response replayed the announce of a route we already hold on a live interface:
-            /// a transport answers a path request by resending the announce it cached (RNS 1.6
-            /// Transport.py:928), so this is the network standing by that route, and nothing more.
-            /// The route is unchanged and NOTHING about the destination is new: this is not an
-            /// announce (reference calls no announce handler for it, as handlers run only for an
-            /// announce that is added to the path table, Transport.py:2579, 2756-2801), so it must
-            /// not refresh when the destination was last heard, its name or its costs. `hops` is the
-            /// on-wire count of the answer. A host has nothing to do on it; it exists for a requester
-            /// waiting for an answer to its path request (`LXMFNode`'s router, parked after a link
-            /// on that route failed).
+            /// An announce we had ALREADY taken (its random blob is recorded) arrived again and
+            /// confirmed a route to `destinationHash`, in one of two ways:
+            ///  - a path response replayed the announce of the route we hold on a live interface (a
+            ///    transport answers a path request by resending the announce it cached, RNS 1.6
+            ///    Transport.py:928): the route is unchanged, and this is the network standing by it;
+            ///  - the route we held is on an interface that has gone, and the copy (a path response
+            ///    or a plain rebroadcast) came in on a live one: the route has moved there. `hops` and
+            ///    `learned[destinationHash]` describe the new route.
+            /// Either way NOTHING about the destination is new: this is not an announce, and it must
+            /// not refresh when the destination was last heard, its name or its costs (those come
+            /// with `.pathLearned` + `.announceReceived`, for an announce never seen before). Reference
+            /// calls no announce handler for a replay (handlers run only for an announce added to the
+            /// path table, Transport.py:2579, 2756-2801). `hops` is the on-wire count.
+            ///
+            /// A host has nothing to do on it. It exists for whoever waits for a route to this
+            /// destination: `LXMFNode`'s router, parked after a link failed or with its only route on
+            /// a gone interface. It does not release a send waiting in `LXMFNode`'s first-contact
+            /// stamp-cost wait (`waitingForPeerCost`) when a route is held but no cost is known: that
+            /// waits for a fresh announce or its own timer.
             case pathConfirmed(destinationHash: Data, hops: UInt8)
             case sendFailed(destinationHash: Data, reason: SendFailure)
             case linkPacket(linkID: Data, arrivalInterface: InterfaceID, data: Data)
@@ -1512,16 +1521,21 @@ public struct Transport {
                     guard ring.insert(parsed.randomHash) else {
                         if strandedRoute {
                             // A seen announce: adopt the live route, but never relay it again.
+                            //
+                            // Reported as `.pathConfirmed`, not `.pathLearned` + `.announceReceived`:
+                            // the route really moved, and a router parked on the dead one must hear
+                            // of it, but this is a copy (a hub's cache, a neighbour's rebroadcast) of
+                            // an announce already taken, not the destination speaking again, and
+                            // those two are read as "it just announced" (last heard, name, costs).
+                            // Reference would call its handlers here, because it forgot the path,
+                            // blobs and all, when the interface went (RNS 1.6 Transport.py:1142-1146,
+                            // 1270), so it cannot tell the copy from a new announce; this table
+                            // still can.
                             state.learned[packet.destinationHash] = candidate
                             state.announceCache[packet.destinationHash] = State.CachedAnnounce(
                                 payload: packet.payload, contextFlag: packet.contextFlag)
-                            return .concatenate(
-                                .send(.delegate(.pathLearned(destinationHash: packet.destinationHash,
-                                                             hops: packet.hops))),
-                                .send(.delegate(.announceReceived(destinationHash: packet.destinationHash,
-                                                                  hops: packet.hops,
-                                                                  isPathResponse: packet.context == .pathResponse,
-                                                                  appData: parsed.appData))))
+                            return .send(.delegate(.pathConfirmed(destinationHash: packet.destinationHash,
+                                                                  hops: packet.hops)))
                         }
                         // A path response for a route we hold on a live interface: a transport answers
                         // a path request by resending the announce it cached (RNS Transport.py:928),

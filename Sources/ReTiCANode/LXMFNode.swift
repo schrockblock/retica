@@ -1399,19 +1399,33 @@ public struct LXMFNode {
                                     .merge(restamp, handOverWaitingSends(&state, destinationHash: h)))
 
             case let .endpoint(.delegate(.pathConfirmed(h, _))):
-                // A hub answered a path request by replaying the announce of the route Transport
-                // already holds. For the router that is an answer: a park on `h` ends and the link
-                // is tried again, counted against the establishment budget like any attempt
+                // An announce already taken arrived again: a hub replaying the announce of the route
+                // Transport holds, or a copy that moved a route off a gone interface onto the live
+                // one it came in on. For the router that is an answer: a park on `h` ends and the
+                // link is tried again, counted against the establishment budget like any attempt
                 // (`establishAttempts`, `LXMFDelivery.maxAttempts`), so a route that stays dead
                 // still ends in `.failed`. Deliberately not `.requestPath`'s `failedRoutes` check:
                 // that stops US handing back a route a link just failed on, while this is the
                 // network standing by it.
                 //
+                // The route may now be on another interface, so the retry wait follows its next
+                // hop's bitrate, as on `.pathLearned` and with the same gate. For an unmoved route
+                // it is recomputed to what it was.
+                let isDeliveryDestination = state.endpoint.learned[h].map {
+                    h == LXMessage.deliveryHash(identityHash: $0.identity.hash)
+                } ?? false
+                if isDeliveryDestination || h == state.router.outboundPropagationNode {
+                    refreshNextHopRetryWait(&state, h)
+                }
                 // Nothing else `.pathLearned` does: no announce arrived. `learnedPeers` (last heard,
                 // name, stamp cost) keeps what the last fresh announce wrote, as reference's
                 // delivery announce handler is not called for a replay (RNS 1.6 Transport.py:2579,
-                // 2756-2801); the identity, the next-hop wait and unsent hand-overs depend on the
-                // route and the announced cost, neither of which changed.
+                // 2756-2801). The identity is the one the route already carried (the router got it
+                // with the announce, or `rehydrateLearnedDestinations` restored it). Unsent
+                // hand-overs are re-stamped only by an announce bringing a cost, and this brings
+                // none new. A send in the first-contact cost wait (`waitingForPeerCost`) is not
+                // released here: it waits for a fresh announce or its own timer, as it did before a
+                // replayed answer was reported at all.
                 return .send(.router(.learnedPath(destinationHash: h)))
 
             case let .router(.delegate(.messageDelivered(message, validated, method))):

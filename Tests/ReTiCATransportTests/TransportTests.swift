@@ -174,9 +174,72 @@ private func makeAnnouncePacket(identity: Identity, appName: String, aspects: [S
     await store.send(.received(radio, overRadio))
     await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 0)))
     await store.send(.interfaceDisconnected(radio))
-    // The hub answers a path request with the announce it cached, which we have seen before.
+    // The hub answers a path request with the announce it cached, which we have seen before: the
+    // route moves, and that is reported as a confirmation, not as a learned path or an announce.
+    await store.skipReceivedActions(strict: false)
     await store.send(.received(tcp, overTCP))
-    await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 2)))
+    store.exhaustivity = .on
+    await store.receive(.delegate(.pathConfirmed(destinationHash: destHash, hops: 2)))
+    #expect(store.state.learned[destHash]?.interfaceID == tcp)
+}
+
+/// A destination heard on interface A (a radio, a BLE session, a LAN peer), whose interface then
+/// goes away, while a hub on B still caches the same announce. When the hub's copy arrives on B,
+/// as the answer to a path request or as a plain rebroadcast, the route moves to B (reference has
+/// dropped the path with A, Transport.py:1142-1146, so it would take the copy). But it is the
+/// announce we already took on A, not the destination speaking again: it is reported as a
+/// confirmation only, never as `.pathLearned` or `.announceReceived`, which hosts read as "it just
+/// announced".
+@Test(arguments: [true, false]) @MainActor
+func aSeenAnnounceOnANewInterfaceReHomesTheRouteAsAConfirmation(asPathResponse: Bool) async {
+    let id = Identity()
+    let radio = InterfaceID("meshtastic:radio")
+    let tcp = InterfaceID("tcp:hub")
+    let (announce, destHash) = makeAnnouncePacket(identity: id, appName: "app", aspects: [], hops: 0,
+                                                  emitted: 100, appData: Data("meta".utf8))
+    let store = TestStore(initialState: Transport.State()) { Transport() }
+    store.exhaustivity = .off
+    await store.send(.interfaceConnected(radio))
+    await store.send(.interfaceConnected(tcp))
+    await store.send(.received(radio, announce))
+    await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 0)))
+    await store.receive { if case .delegate(.announceReceived) = $0 { return true }; return false }
+    await store.send(.interfaceDisconnected(radio))
+    await store.skipReceivedActions(strict: false)
+
+    let copy = asPathResponse ? hubPathResponse(replaying: announce, hops: 1) : peerRebroadcast(of: announce, hops: 1)
+    await store.send(.received(tcp, copy))
+    store.exhaustivity = .on   // the confirmation is the next action, and nothing follows it
+    await store.receive(.delegate(.pathConfirmed(destinationHash: destHash, hops: 1)))
+    #expect(store.state.learned[destHash]?.interfaceID == tcp, "the route moved to the live interface")
+    #expect(store.state.reachableLearned(destHash) != nil)
+    #expect(store.state.announceTable[destHash] == nil, "and is not relayed again")
+}
+
+/// The same, but the destination announces again (a new blob) and it reaches us on B: that IS the
+/// destination speaking, and is reported as a learned path and an announce.
+@Test @MainActor func aFreshAnnounceOnANewInterfaceIsReportedAsAnAnnounce() async {
+    let id = Identity()
+    let radio = InterfaceID("meshtastic:radio")
+    let tcp = InterfaceID("tcp:hub")
+    let (announce, destHash) = makeAnnouncePacket(identity: id, appName: "app", aspects: [], hops: 0,
+                                                  emitted: 100, appData: Data("meta".utf8))
+    let (fresh, _) = makeAnnouncePacket(identity: id, appName: "app", aspects: [], hops: 1, emitted: 200,
+                                        appData: Data("meta2".utf8), randomPrefix: Data(repeating: 0x5A, count: 5))
+    let store = TestStore(initialState: Transport.State()) { Transport() }
+    store.exhaustivity = .off
+    await store.send(.interfaceConnected(radio))
+    await store.send(.interfaceConnected(tcp))
+    await store.send(.received(radio, announce))
+    await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 0)))
+    await store.receive { if case .delegate(.announceReceived) = $0 { return true }; return false }
+    await store.send(.interfaceDisconnected(radio))
+    await store.skipReceivedActions(strict: false)
+
+    await store.send(.received(tcp, fresh))
+    await store.receive(.delegate(.pathLearned(destinationHash: destHash, hops: 1)))
+    await store.receive(.delegate(.announceReceived(destinationHash: destHash, hops: 1, isPathResponse: false,
+                                                     appData: Data("meta2".utf8))))
     #expect(store.state.learned[destHash]?.interfaceID == tcp)
 }
 

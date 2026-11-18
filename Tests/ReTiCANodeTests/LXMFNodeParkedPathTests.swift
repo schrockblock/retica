@@ -181,6 +181,63 @@ private func routerSend(_ store: TestStoreOf<LXMFNode>, from me: Identity, to de
         #expect(store.state.router.outboundQueue[dest] == nil, "and failed what was queued for it")
     }
 
+    /// The contact was heard over a radio that has since gone; a hub still caches the same announce.
+    /// A send to them parks (the only route is on the gone radio), and the hub's answer moves the
+    /// route onto the hub: the send leaves the park and opens a link over the hub. The answer is the
+    /// announce already taken from the radio, so what the contact list shows stays as it was.
+    @Test func aHubsCopyOfAnAnnounceFromAGoneInterfaceReleasesTheSendWithoutRefreshingTheContact() async {
+        let me = Identity(), peer = Identity(), clock = TestClock()
+        let radio = InterfaceID("parked-path-radio")
+        let now = LockIsolated(Date(timeIntervalSince1970: 1_700_000_000))
+        let dest = LXMessage.deliveryHash(identityHash: peer.hash)
+        let announce = deliveryAnnounce(of: peer, stampCost: 8)
+        let store = makeNode(me, clock, now: now)
+        await store.send(.endpoint(.transport(.interfaceConnected(radio, .tcp))))
+        await store.send(.endpoint(.transport(.interfaceConnected(iface, .tcp))))
+        await store.send(.endpoint(.transport(.received(radio, announce))))
+        await store.skipReceivedActions(strict: false)
+        let heard = store.state.learnedPeers[dest]
+        #expect(heard?.learnedAt == Date(timeIntervalSince1970: 1_700_000_000))
+        await store.send(.endpoint(.transport(.interfaceDisconnected(radio))))
+        await store.skipReceivedActions(strict: false)
+        await routerSend(store, from: me, to: dest)
+        #expect(store.state.router.directLinks[dest] == .awaitingPath, "the only route is on the gone radio")
+
+        now.setValue(Date(timeIntervalSince1970: 1_700_000_600))
+        await store.send(.endpoint(.transport(.received(iface, hubPathResponse(replaying: announce)))))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.endpoint.transport.learned[dest]?.interfaceID == iface, "the route moved to the hub")
+        #expect(store.state.router.directLinks[dest] == .establishing, "the hub's copy ends the park")
+        #expect(store.state.endpoint.links.contains { $0.destinationHash == dest && $0.interfaceID == iface },
+                "and the link goes out over the hub")
+        #expect(store.state.learnedPeers[dest] == heard, "a copy of an announce already taken is not the contact being heard")
+    }
+
+    /// The same, but the contact announces again and that reaches us over the hub: it is the
+    /// contact speaking, so the contact list is refreshed.
+    @Test func aFreshAnnounceOverANewInterfaceRefreshesTheContact() async {
+        let me = Identity(), peer = Identity(), clock = TestClock()
+        let radio = InterfaceID("parked-path-radio")
+        let now = LockIsolated(Date(timeIntervalSince1970: 1_700_000_000))
+        let dest = LXMessage.deliveryHash(identityHash: peer.hash)
+        let store = makeNode(me, clock, now: now)
+        await store.send(.endpoint(.transport(.interfaceConnected(radio, .tcp))))
+        await store.send(.endpoint(.transport(.interfaceConnected(iface, .tcp))))
+        await store.send(.endpoint(.transport(.received(radio, deliveryAnnounce(of: peer, stampCost: 8)))))
+        await store.skipReceivedActions(strict: false)
+        await store.send(.endpoint(.transport(.interfaceDisconnected(radio))))
+        await store.skipReceivedActions(strict: false)
+
+        now.setValue(Date(timeIntervalSince1970: 1_700_000_600))
+        let fresh = deliveryAnnounce(of: peer, emitted: 1_700_000_600, blob: 0x03, name: "Peer, renamed", stampCost: 12)
+        await store.send(.endpoint(.transport(.received(iface, hubPathResponse(replaying: fresh)))))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.endpoint.transport.learned[dest]?.interfaceID == iface)
+        #expect(store.state.learnedPeers[dest]?.learnedAt == Date(timeIntervalSince1970: 1_700_000_600))
+        #expect(store.state.learnedPeers[dest]?.displayName == "Peer, renamed")
+        #expect(store.state.learnedPeers[dest]?.stampCost == 12)
+    }
+
     /// A fresh announce from the contact (a new random blob, emitted later) still updates what the
     /// contact list shows.
     @Test func aFreshAnnounceStillRefreshesTheContact() async {

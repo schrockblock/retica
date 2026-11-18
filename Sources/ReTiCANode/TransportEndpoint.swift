@@ -236,9 +236,9 @@ public struct TransportEndpoint {
             /// Forwarded from `Transport.Action.Delegate.announceReceived`, right after the
             /// `.pathLearned` it accompanies; see there.
             case announceReceived(destinationHash: Data, hops: UInt8, isPathResponse: Bool, appData: Data?)
-            /// Forwarded from `Transport.Action.Delegate.pathConfirmed`: a path response re-sent the
-            /// announce of a route already held. Not an announce, and not a new path; a host has
-            /// nothing to do on it (see there).
+            /// Forwarded from `Transport.Action.Delegate.pathConfirmed`: an announce already taken
+            /// arrived again and confirmed the route held, or moved it off a gone interface. Not an
+            /// announce; a host has nothing to do on it (see there).
             case pathConfirmed(destinationHash: Data, hops: UInt8)
             case sendFailed(destinationHash: Data, reason: Transport.SendFailure)
             case linkEstablished(linkID: Data, destinationHash: Data)
