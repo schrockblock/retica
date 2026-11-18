@@ -104,6 +104,16 @@ public struct LXMFNode {
         /// linkID → the destination hash that link terminates on. For an inbound (responder) link this is
         /// OUR local destination; for an outbound link it is the remote one.
         public var linkDestinations: [Data: Data] = [:]
+        /// Receipts outstanding for direct messages sent as one link packet: receipt token
+        /// (`directReceiptToken`) → the message and the link it went out on. A proof under one of
+        /// these tokens confirms that message's DELIVERY copy; any other link receipt is the
+        /// propagated copy's (token = message hash).
+        ///
+        /// Bound: one entry per message (the token is derived from its hash), and only for a message
+        /// the router still holds as a pending delivery copy — entries for any other are pruned at
+        /// every insert. Emptied for a message on its outcome (confirmed, failed, rejected,
+        /// cancelled) and on `cancelOutbound`, and for a link when it closes.
+        var directPacketReceipts: [Data: DirectPacketReceipt] = [:]
         /// Our served `lxmf.propagation` destination hash while node-mode is on (nil = not serving).
         /// Data arriving on a link to this destination is a propagation offer, not a direct message.
         public var propagationDestinationHash: Data?
@@ -531,6 +541,24 @@ public struct LXMFNode {
         }
         guard value >= 0, value < 0x1p64, value.rounded() == value else { return nil }
         return UInt64(value)
+    }
+
+    /// An outstanding receipt of a direct message sent as one link packet (`State.directPacketReceipts`).
+    struct DirectPacketReceipt: Equatable, Sendable {
+        var messageHash: Data
+        var linkID: Data
+    }
+
+    /// Marks a link receipt token as a direct message's. The propagated copy's token is the bare
+    /// 32-byte message hash, so a token with this suffix can never be taken for one.
+    static let directReceiptTokenSuffix = Data("direct".utf8)
+
+    /// The receipt token of `messageHash`'s direct link packet: one per message, so every resend of
+    /// it on a link shares the token, and the first proof of any of them confirms it.
+    static func directReceiptToken(_ messageHash: Data) -> Data { messageHash + directReceiptTokenSuffix }
+
+    static func isDirectReceiptToken(_ token: Data) -> Bool {
+        token.count == 32 + directReceiptTokenSuffix.count && token.suffix(directReceiptTokenSuffix.count) == directReceiptTokenSuffix
     }
 
     /// A sync answered with `error` on `linkID`: tell the router (which sets the state only if
@@ -1130,6 +1158,7 @@ public struct LXMFNode {
                     || state.preparingPhases[hash] == .stamping || state.preparingPhases[hash] == .queued
                 state.inFlightDeliveryStamps.removeAll { $0 == hash }
                 state.preparingPhases[hash] = nil
+                state.directPacketReceipts[LXMFNode.directReceiptToken(hash)] = nil
                 state.pendingFallbacks[hash] = nil      // the router drops its eligibility below
                 forgetUnstampedHandOver(&state, hash)
                 let routerReports = state.router.hasOutboundState(for: hash)
@@ -1481,6 +1510,7 @@ public struct LXMFNode {
             // The message is over, so a fallback it was waiting on is not needed (a rejected
             // delivery copy ends the message without a hand-off).
             case let .router(.delegate(.deliveryFailed(hash))):
+                state.directPacketReceipts[LXMFNode.directReceiptToken(hash)] = nil
                 clearProgress(&state, hash)
                 state.pendingFallbacks[hash] = nil
                 state.preparingPhases[hash] = nil
@@ -1488,6 +1518,7 @@ public struct LXMFNode {
                 return .send(.delegate(.deliveryFailed(messageHash: hash)))
 
             case let .router(.delegate(.deliveryRejected(hash))):
+                state.directPacketReceipts[LXMFNode.directReceiptToken(hash)] = nil
                 clearProgress(&state, hash)
                 state.pendingFallbacks[hash] = nil
                 state.preparingPhases[hash] = nil
@@ -1495,6 +1526,7 @@ public struct LXMFNode {
                 return .send(.delegate(.deliveryRejected(messageHash: hash)))
 
             case let .router(.delegate(.deliveryCancelled(hash))):
+                state.directPacketReceipts[LXMFNode.directReceiptToken(hash)] = nil
                 clearProgress(&state, hash)
                 state.pendingFallbacks[hash] = nil
                 state.preparingPhases[hash] = nil
@@ -1504,6 +1536,7 @@ public struct LXMFNode {
             case let .router(.delegate(.deliveryConfirmed(hash))):
                 // The propagated copy is not needed: drop one not yet started, and stop one still in
                 // its stamp search (the router has already dropped its pending marker).
+                state.directPacketReceipts[LXMFNode.directReceiptToken(hash)] = nil
                 state.pendingFallbacks[hash] = nil
                 state.preparingPhases[hash] = nil
                 forgetUnstampedHandOver(&state, hash)
@@ -1569,7 +1602,23 @@ public struct LXMFNode {
                 return .concatenate(request, .send(.router(.learnedPath(destinationHash: dest))))
 
             case let .router(.delegate(.sendDirect(linkID, data, asResource))):
-                guard asResource else { return .send(.endpoint(.sendOverLink(linkID: linkID, data: data))) }
+                // One link packet asks for a receipt, and its proof marks the message delivered:
+                // reference `LXMessage.send`, DIRECT in PACKET representation (LXMessage.py:489-497,
+                // `receipt.set_delivery_callback(self.__mark_delivered)`). The recipient proves every
+                // delivery-link packet (LXMRouter.py:2263). `data` is our own packed message, so it
+                // always unpacks; the receipt is keyed by its hash.
+                guard asResource else {
+                    guard let hash = LXMessage.unpack(data)?.hash else {
+                        return .send(.endpoint(.sendOverLink(linkID: linkID, data: data)))
+                    }
+                    let pending = state.router.pendingDeliveries
+                    state.directPacketReceipts = state.directPacketReceipts.filter {
+                        pending[.delivery($0.value.messageHash)] != nil
+                    }
+                    let token = LXMFNode.directReceiptToken(hash)
+                    state.directPacketReceipts[token] = DirectPacketReceipt(messageHash: hash, linkID: linkID)
+                    return .send(.endpoint(.sendWithReceiptOverLink(linkID: linkID, data: data, token: token)))
+                }
                 // A new transfer starts on this link; its first sender progress names its hash.
                 let started = startResourceTransfer(&state, linkID)
                 return .merge(started, .send(.endpoint(.sendResourceOverLink(linkID: linkID, data: data))))
@@ -1582,14 +1631,25 @@ public struct LXMFNode {
                 return .send(.endpoint(.sendWithReceiptOverLink(linkID: linkID, data: propagationPacked, token: messageHash)))
 
             case let .endpoint(.delegate(.packetDelivered(token))):
-                // token == message.hash, set when `sendPropagatedPacket` was dispatched. That is the
-                // ONLY link send that requests a receipt (direct link packets go out via
-                // `sendOverLink`, unreceipted), so a link receipt always belongs to the PROPAGATED copy.
+                // `LinkSession` reports a receipt only after validating the proof's signature, so this
+                // is the recipient's own proof. A direct link packet's token confirms the DELIVERY
+                // copy; once confirmed (or with its link gone) the token is no longer held, and a
+                // later proof of a resend confirms nothing more.
+                if let receipt = state.directPacketReceipts.removeValue(forKey: token) {
+                    return .send(.router(.delivered(messageHash: receipt.messageHash, leg: .delivery)))
+                }
+                guard !LXMFNode.isDirectReceiptToken(token) else { return .none }
+                // Any other token is the message hash `sendPropagatedPacket` sent with: the PROPAGATED copy.
                 return .send(.router(.delivered(messageHash: token, leg: .propagated)))
 
             case let .endpoint(.delegate(.packetDeliveryFailed(token))):
-                // Treat a lost packet the same as a retry-due so the message isn't silently dropped.
-                // Same reasoning as above: a link receipt is always the propagated copy's.
+                // A direct link packet's receipt timing out counts nothing: the router's retry timer,
+                // armed with the send, already resends it and counts the attempt, and turning this
+                // into a `retryDue` too would spend two attempts per loss. Reference tears the link
+                // down here instead and lets the next outbound pass count the attempt
+                // (`__link_packet_timed_out`, LXMessage.py:638-643; LXMRouter.py:3190-3207).
+                if LXMFNode.isDirectReceiptToken(token) { return .none }
+                // A lost propagated packet is treated as a retry-due so the copy isn't silently dropped.
                 return .send(.router(.retryDue(messageHash: token, leg: .propagated)))
 
             case let .endpoint(.delegate(.singlePacketDelivered(token))):
@@ -1621,6 +1681,9 @@ public struct LXMFNode {
                 return .send(.router(.linkEstablished(destinationHash: dest, linkID: linkID)))
 
             case let .endpoint(.delegate(.linkClosed(linkID, _))):
+                // The closed session took its pending receipts with it, so no proof can follow for a
+                // packet sent on this link; its messages are the router's retry path's again.
+                state.directPacketReceipts = state.directPacketReceipts.filter { $0.value.linkID != linkID }
                 state.linkDestinations[linkID] = nil
                 state.outboundTransfers[linkID] = nil
                 state.inboundProgress[linkID] = nil

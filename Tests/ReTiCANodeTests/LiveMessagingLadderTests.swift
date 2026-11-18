@@ -305,12 +305,6 @@ private enum Ladder {
     }
 }
 
-/// The sizes ReTiCA sends as one packet over a link: delivered, but sent without asking for a
-/// receipt, so never confirmed (LXMFNode.swift:1572).
-private func goesAsOneLinkPacket(_ size: MessageSize) -> Bool {
-    size.rawValue > MessageSize.fitsAnyHeader.rawValue && size.rawValue <= MessageSize.fillsALinkPacket.rawValue
-}
-
 @Suite(.serialized, .enabled(if: pythonPath != nil), .timeLimit(.minutes(10)))
 @MainActor struct LiveMessagingLadderTests {
 
@@ -336,13 +330,7 @@ private func goesAsOneLinkPacket(_ size: MessageSize) -> Bool {
               + "peerEcho=\(network.echoRecords(of: sent))")
 
         #expect(peerHas != nil, "the reference peer never received it. \(network.diagnosis)")
-        if goesAsOneLinkPacket(size) {
-            withKnownIssue("a direct message sent as one link packet is delivered but never confirmed; the sender is told it failed") {
-                #expect(outcomes == [.confirmed(sent)], "\(network.diagnosis)")
-            }
-        } else {
-            #expect(outcomes == [.confirmed(sent)], "\(network.diagnosis)")
-        }
+        #expect(outcomes == [.confirmed(sent)], "\(network.diagnosis)")
         #expect(echo == Received(content: text, from: network.peer, validated: true, method: size.expectedMethod),
                 "\(network.diagnosis)")
         #expect(echoOutcome == "delivered", "the peer's router must be told its echo arrived. \(network.diagnosis)")

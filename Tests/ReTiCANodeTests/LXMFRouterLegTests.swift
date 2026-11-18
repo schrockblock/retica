@@ -123,8 +123,9 @@ private func makeStore(_ state: LXMFRouter.State,
     await store.receive(.delegate(.propagationAccepted(messageHash: big.hash)))
 }
 
-/// Link receipts come only from `sendPropagatedPacket` (the one receipted link send), so LXMFNode
-/// routes them to the propagated copy.
+/// A link receipt whose token is a bare message hash comes from `sendPropagatedPacket`, so LXMFNode
+/// routes it to the propagated copy. (A direct link packet's receipt carries its own token:
+/// `LXMFNodeDirectReceiptTests`.)
 @Test @MainActor func routerLegNodeRoutesLinkReceiptsToThePropagatedCopy() async {
     let store = TestStore(initialState: LXMFNode.State(
         identity: Identity(), endpoint: TCPEndpoint.State(host: "h", port: 4242, reconnectOnDrop: false))

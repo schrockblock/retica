@@ -71,10 +71,6 @@ defect is fixed the wrapper reports "known issue was not recorded", and comes ou
 
 | Known issue | Test |
 |---|---|
-| a direct message sent as one link packet is delivered but never confirmed; the sender is told it failed | `MessageSizeLadderTests.aMessageOfThisSizeArrivesOnceAndIsConfirmed` (400, 407, 408, 431) |
-| a direct message sent as one link packet is never confirmed, so the sender retries | `MessageSizeLadderTests.aMessageOfThisSizeArrivesOnceAndIsConfirmed` (400, 407, 408, 431) |
-| a message sent as one link packet is delivered but never confirmed (LXMFNode.swift:1572) | `ProductionTopologyTests.aMessageToAPhoneThatIsOnGoesStraightThere` (400, 407, 408, 431); `SendAfterFailureTests.afterARelaunchASendGoesOutWithoutLooking` (400) |
-| the unconfirmed one-link-packet copy falls back to the node, which stores it (LXMFNode.swift:1572) | `ProductionTopologyTests.aMessageToAPhoneThatIsOnGoesStraightThere` (400, 407, 408, 431) |
 | a propagated send fails for good when the node is away while its link is being opened (LXMFRouter giveUp; mechanism to be established) | `ProductionTopologyTests.aLinkToTheNodeThatDiesWhileOpeningIsRetriedAndTheMessageIsStoredOnce` |
 | a propagated upload that loses its node for longer than the retry budget (about 40 s) fails for good although the node comes back (LXMFRouter.swift:1416 retry ceiling; mechanism inferred from 20 s passing and 40 s failing) | `ProductionTopologyTests.aLinkToTheNodeThatDiesMidUploadIsRetriedAndTheMessageIsStoredOnce` |
 | a propagated upload that loses its node for longer than the retry budget is never stored (LXMFRouter.swift:1416) | `ProductionTopologyTests.aLinkToTheNodeThatDiesMidUploadIsRetriedAndTheMessageIsStoredOnce` |
@@ -82,7 +78,6 @@ defect is fixed the wrapper reports "known issue was not recorded", and comes ou
 | a send to a contact silent for a week fails: the library's relay, its route expired too, neither searches for an unknown destination by default nor relays the path response back | `KeyAgeAndUptimeTests.afterAWeekOfSilenceASendFindsTheContactAgain` |
 | a hub that missed a phone's launch announce never learns her and does not search for unknown destinations (Transport.swift:1713: recursivePathRequests is off and set nowhere, as for rnsd's full-mode interfaces); the library has no re-announce of its own, so the host is unreachable through that hub until its next announce, which in the app means the ten-hour tick, a reconnect or a relaunch | `HubFaultTests.aPhoneWhoseLaunchAnnounceTheHubMissedCanStillBeMessaged` |
 | an announce lost while the hub was deaf is never re-sent: the host is unreachable through that hub until its next announce (the app's ten-hour tick, a reconnect or a relaunch) | `HubFaultTests.afterTheHubRestartsAndIsDeafForItsFirstMinuteMessagesFlowAgain` |
-| a direct message sent as one link packet is delivered but never confirmed; the sender is told it failed | `LiveMessagingLadderTests.aMessageOfThisSizeReachesAReferencePeerAndItsEchoComesBack` (400, 407, 408, 431). Seen against reference LXMF 1.3: its peer delivers each of these sizes and echoes it, and ReTiCA reports `.failed` |
 
 ## Running the live tier
 

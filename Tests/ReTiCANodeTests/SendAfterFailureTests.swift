@@ -12,12 +12,6 @@ import ComposableArchitecture
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct SendAfterFailureTests {
 
-    /// A message that fits one link packet but not one packet to the recipient's address goes over
-    /// the link as a single packet, which carries no receipt.
-    private static func sentAsOneLinkPacket(_ size: MessageSize) -> Bool {
-        size.rawValue > MessageSize.fitsAnyHeader.rawValue && size.rawValue <= MessageSize.fillsALinkPacket.rawValue
-    }
-
     /// The phone's link to the propagation node died; the next message for an absent contact must
     /// still be stored with the node (2026-11-17: the hub's answer to the path request was dropped
     /// as a replay, so the phone never looked at the route it held).
@@ -129,13 +123,7 @@ import ComposableArchitecture
         #expect(bob.inbox == [Received(content: text, from: fresh.address, validated: true,
                                        method: size.expectedMethod)])
         let outcomes = fresh.outcomes(of: sent)
-        if Self.sentAsOneLinkPacket(size) {
-            withKnownIssue("a message sent as one link packet is delivered but never confirmed (LXMFNode.swift:1572)") {
-                #expect(outcomes == [.confirmed(sent)])
-            }
-        } else {
-            #expect(outcomes == [.confirmed(sent)])
-        }
+        #expect(outcomes == [.confirmed(sent)])
 
         await world.advance(seconds: 90, step: 5)
         #expect(bob.inbox.count == 1)

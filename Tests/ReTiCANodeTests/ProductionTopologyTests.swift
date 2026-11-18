@@ -11,12 +11,6 @@ import ComposableArchitecture
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct ProductionTopologyTests {
 
-    /// A message that fits one link packet but not one packet to the recipient's address goes over
-    /// the link as a single packet, which carries no receipt.
-    private static func sentAsOneLinkPacket(_ size: MessageSize) -> Bool {
-        size.rawValue > MessageSize.fitsAnyHeader.rawValue && size.rawValue <= MessageSize.fillsALinkPacket.rawValue
-    }
-
     @Test(arguments: MessageSize.allCases)
     func aMessageToAPhoneThatIsOffIsLeftWithTheNodeAndCollected(size: MessageSize) async {
         let world = MessagingWorld()
@@ -100,17 +94,8 @@ import ComposableArchitecture
                                        method: size.expectedMethod)])
         let outcomes = alice.outcomes(of: sent)
         let stored = node.storedCount
-        if Self.sentAsOneLinkPacket(size) {
-            withKnownIssue("a message sent as one link packet is delivered but never confirmed (LXMFNode.swift:1572)") {
-                #expect(outcomes == [.confirmed(sent)])
-            }
-            withKnownIssue("the unconfirmed one-link-packet copy falls back to the node, which stores it (LXMFNode.swift:1572)") {
-                #expect(stored == 0)
-            }
-        } else {
-            #expect(outcomes == [.confirmed(sent)])
-            #expect(stored == 0)
-        }
+        #expect(outcomes == [.confirmed(sent)])
+        #expect(stored == 0)
 
         await world.advance(seconds: 90, step: 5)
         #expect(bob.inbox.count == 1)

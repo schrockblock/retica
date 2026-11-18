@@ -26,22 +26,8 @@ import ComposableArchitecture
                                        method: size.expectedMethod)])
         let outcomes = alice.outcomes(of: sent)
         let elapsed = world.elapsed
-        // A message that fits one link packet but not one packet to the recipient's address goes over
-        // the link as a single packet, which carries no receipt: the recipient has it, and the sender
-        // is told it failed after its retries.
-        let sentAsOneLinkPacket = size.rawValue > MessageSize.fitsAnyHeader.rawValue
-            && size.rawValue <= MessageSize.fillsALinkPacket.rawValue
-        if sentAsOneLinkPacket {
-            withKnownIssue("a direct message sent as one link packet is delivered but never confirmed; the sender is told it failed") {
-                #expect(outcomes == [.confirmed(sent)])
-            }
-            withKnownIssue("a direct message sent as one link packet is never confirmed, so the sender retries") {
-                #expect(elapsed < .seconds(LXMFDelivery.retryWaitSeconds), "no retry was needed")
-            }
-        } else {
-            #expect(outcomes == [.confirmed(sent)])
-            #expect(elapsed < .seconds(LXMFDelivery.retryWaitSeconds), "no retry was needed")
-        }
+        #expect(outcomes == [.confirmed(sent)])
+        #expect(elapsed < .seconds(LXMFDelivery.retryWaitSeconds), "no retry was needed")
 
         await world.advance(seconds: 90, step: 5)
         #expect(bob.inbox.count == 1)
