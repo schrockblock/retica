@@ -99,6 +99,18 @@ let package = Package(
             ],
             resources: [.process("Vectors/ble_fixtures.json"), .process("Vectors/meshtastic_fixtures.json"), .process("Vectors/meshtastic_our_split.json"), .process("Vectors/meshcore_fixtures.json"), .process("Vectors/meshcore_our_split.json"), .process("Vectors/autointerface_fixtures.json"), .process("Vectors/autointerface_traces.json")]
         ),
+        // The TCP writer race tests force a scheduling order by saturating the cooperative pool and
+        // count the runs in which the order was forced. Next to the other interface suites, which
+        // run in parallel in the same process, no run is forced and they fail; in a target of their
+        // own they get the pool to themselves.
+        .testTarget(
+            name: "ReTiCAWriterRaceTests",
+            dependencies: [
+                "ReTiCAInterfaces",
+                "ReTiCA",
+                .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
+            ]
+        ),
         .target(
             name: "ReTiCATransport",
             dependencies: [
