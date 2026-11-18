@@ -197,7 +197,9 @@ import ComposableArchitecture
     /// the connection is back, with nobody announcing in between.
     @Test func aSendParkedWhileTheSocketWasDownGoesOutWhenItReconnects() async {
         let world = MessagingWorld()
-        let (alice, bob, _) = await world.pair(on: .throughRelay, reconnectingUplinks: true)
+        // A silent host: the point is that the send goes out although nobody announces.
+        let (alice, bob, _) = await world.pair(on: .throughRelay, reconnectingUplinks: true,
+                                               announcesOnReconnect: false)
 
         let first = await alice.send("first", to: bob)
         await world.advance(upTo: 60, until: { !alice.outcomes(of: first).isEmpty })

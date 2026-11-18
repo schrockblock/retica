@@ -35,18 +35,16 @@ import ComposableArchitecture
         #expect(!bob.hasPath(to: alice))
         #expect(alice.hasPath(to: bob))
 
-        let hash = await bob.send("hi", to: alice)
+        let text = bob.text(.tiny, to: alice)
+        let hash = await bob.send(text, to: alice)
         await world.advance(upTo: 180, until: { !bob.outcomes(of: hash).isEmpty })
-        withKnownIssue("a hub that missed a phone's launch announce never learns her and does not search for unknown destinations (Transport.swift:1713: recursivePathRequests is off and set nowhere, as for rnsd's full-mode interfaces); the library has no re-announce of its own, so a send to her fails") {
-            #expect(bob.outcomes(of: hash) == [.confirmed(hash)])
-            #expect(alice.inbox.map(\.content) == ["hi"])
-        }
+        let why: Comment = "a hub that missed a phone's launch announce never learns her and does not search for unknown destinations (Transport.swift:1713: recursivePathRequests is off and set nowhere, as for rnsd's full-mode interfaces); the library has no re-announce of its own, so the host is unreachable through that hub until its next announce, which in the app means the ten-hour tick, a reconnect or a relaunch"
+        withKnownIssue(why) { #expect(bob.outcomes(of: hash) == [.confirmed(hash)]) }
+        withKnownIssue(why) { #expect(alice.inbox.map(\.content) == [text]) }
 
         await world.advance(seconds: 90, step: 5)
-        withKnownIssue("same: the hub never learns her, so the sender stays failed and nothing is delivered") {
-            #expect(alice.inbox.count == 1)
-            #expect(bob.outcomes(of: hash) == [.confirmed(hash)])
-        }
+        withKnownIssue(why) { #expect(alice.inbox.count == 1) }
+        withKnownIssue(why) { #expect(bob.outcomes(of: hash) == [.confirmed(hash)]) }
         await world.shutDown()
     }
 
@@ -54,15 +52,16 @@ import ComposableArchitecture
         let world = MessagingWorld()
         let (alice, bob) = await aHubThatMissedAlicesLaunchAnnounce(world)
 
+        let tiny = alice.text(.tiny, to: bob)
         let big = alice.text(.resource, to: bob)
-        let small = await alice.send("hi", to: bob)
+        let small = await alice.send(tiny, to: bob)
         let large = await alice.send(big, to: bob)
         await world.advance(upTo: 180, until: {
             !alice.outcomes(of: small).isEmpty && !alice.outcomes(of: large).isEmpty
         })
         #expect(alice.outcomes(of: small) == [.confirmed(small)])
         #expect(alice.outcomes(of: large) == [.confirmed(large)])
-        #expect(bob.inbox.map(\.content) == ["hi", big])
+        #expect(bob.inbox.map(\.content) == [tiny, big])
 
         await world.advance(seconds: 90, step: 5)
         #expect(bob.inbox.count == 2)
@@ -72,7 +71,7 @@ import ComposableArchitecture
     }
 
     /// The hub's process restarts with the same identity and no memory; the phones reconnect and
-    /// nobody announces.
+    /// their apps announce on the new connection, as ReTiCAMsgr does.
     @Test func afterTheHubRestartsMessagesFlowAgain() async {
         let world = MessagingWorld()
         let (alice, bob, relay) = await world.pair(on: .throughRelay, reconnectingUplinks: true)
@@ -90,18 +89,97 @@ import ComposableArchitecture
         await world.advance(upTo: 300, until: {
             !alice.outcomes(of: small).isEmpty && !alice.outcomes(of: large).isEmpty
         })
-        withKnownIssue("a restarted hub holds no route to bob and drops alice's packets for him (Transport.swift:1736); alice keeps her route through it and nobody re-announces, so both sends fail") {
-            #expect(alice.outcomes(of: small) == [.confirmed(small)])
-            #expect(alice.outcomes(of: large) == [.confirmed(large)])
-            #expect(bob.inbox.map(\.content) == ["first", "second", big])
-        }
+        #expect(alice.outcomes(of: small) == [.confirmed(small)])
+        #expect(alice.outcomes(of: large) == [.confirmed(large)])
+        #expect(bob.inbox.map(\.content) == ["first", "second", big])
 
         await world.advance(seconds: 90, step: 5)
-        withKnownIssue("same: the restarted hub never learns bob again") {
-            #expect(bob.inbox.count == 3)
-            #expect(alice.outcomes(of: small) == [.confirmed(small)])
-            #expect(alice.outcomes(of: large) == [.confirmed(large)])
-        }
+        #expect(bob.inbox.count == 3)
+        #expect(alice.outcomes(of: small) == [.confirmed(small)])
+        #expect(alice.outcomes(of: large) == [.confirmed(large)])
+        await world.shutDown()
+    }
+
+    /// The same restart with hosts that announce nothing on reconnect: the library does not
+    /// re-announce for them, so the new hub never learns them and a send through it fails until
+    /// someone announces. A third phone that arrives after the restart asks for bob and gets no
+    /// answer: the new hub holds nothing.
+    @Test func afterTheHubRestartsAHostThatStaysSilentIsCutOffUntilSomeoneAnnounces() async {
+        let world = MessagingWorld()
+        let alice = world.messenger("alice", on: [.uplink], reconnectingUplinks: true, announcesOnReconnect: false)
+        let bob = world.messenger("bob", on: [.uplink], reconnectingUplinks: true, announcesOnReconnect: false)
+        let carol = world.messenger("carol", on: [.uplink])
+        let relay = world.relay()
+        await relay.comeOnline()
+        await world.bringOnline(alice, bob)
+        let first = await alice.send("first", to: bob)
+        await world.advance(upTo: 60, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.confirmed(first)])
+
+        await world.quiet()
+        _ = await world.restartRelay(relay)
+        await world.advance(seconds: 30, step: 5)
+
+        await carol.comeOnline()
+        await carol.lookUp(bob)
+        await world.advance(seconds: 30, step: 5)
+        #expect(!carol.hasPath(to: bob))
+
+        let big = alice.text(.resource, to: bob)
+        let small = await alice.send("second", to: bob)
+        let large = await alice.send(big, to: bob)
+        await world.advance(upTo: 300, until: {
+            !alice.outcomes(of: small).isEmpty && !alice.outcomes(of: large).isEmpty
+        })
+        #expect(alice.outcomes(of: small) == [.failed(small)])
+        #expect(alice.outcomes(of: large) == [.failed(large)])
+        #expect(bob.inbox.map(\.content) == ["first"])
+
+        await alice.announce()
+        await bob.announce()
+        await world.advance(seconds: 10)
+        let third = await alice.send("third", to: bob)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: third).isEmpty })
+        #expect(alice.outcomes(of: third) == [.confirmed(third)])
+        #expect(bob.inbox.map(\.content) == ["first", "third"])
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(bob.inbox.count == 2)
+        #expect(alice.outcomes(of: small) == [.failed(small)])
+        #expect(alice.outcomes(of: third) == [.confirmed(third)])
+        await world.shutDown()
+    }
+
+    /// What rnsd does: it accepts the phones' new connections and drops everything for its first
+    /// minute. Each phone's announce on reconnect is lost.
+    @Test func afterTheHubRestartsAndIsDeafForItsFirstMinuteMessagesFlowAgain() async {
+        let world = MessagingWorld()
+        let (alice, bob, relay) = await world.pair(on: .throughRelay, reconnectingUplinks: true)
+        let first = await alice.send("first", to: bob)
+        await world.advance(upTo: 60, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.confirmed(first)])
+
+        await world.quiet()
+        _ = await world.restartRelay(relay!)
+        world.hubIsDeaf(to: alice.port, forSeconds: 60)
+        world.hubIsDeaf(to: bob.port, forSeconds: 60)
+        await world.advance(seconds: 90, step: 5)
+
+        let big = alice.text(.resource, to: bob)
+        let small = await alice.send(alice.text(.tiny, to: bob), to: bob)
+        let large = await alice.send(big, to: bob)
+        await world.advance(upTo: 300, until: {
+            !alice.outcomes(of: small).isEmpty && !alice.outcomes(of: large).isEmpty
+        })
+        let why: Comment = "an announce lost while the hub was deaf is never re-sent: the host is unreachable through that hub until its next announce (the app's ten-hour tick, a reconnect or a relaunch)"
+        withKnownIssue(why) { #expect(alice.outcomes(of: small) == [.confirmed(small)]) }
+        withKnownIssue(why) { #expect(alice.outcomes(of: large) == [.confirmed(large)]) }
+        withKnownIssue(why) { #expect(bob.inbox.map(\.content) == ["first", "hi", big]) }
+
+        await world.advance(seconds: 90, step: 5)
+        withKnownIssue(why) { #expect(bob.inbox.count == 3) }
+        withKnownIssue(why) { #expect(alice.outcomes(of: small) == [.confirmed(small)]) }
+        withKnownIssue(why) { #expect(alice.outcomes(of: large) == [.confirmed(large)]) }
         await world.shutDown()
     }
 }

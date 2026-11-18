@@ -155,7 +155,8 @@ private final class Socket: Sendable {
     static let port: UInt16 = 4242
     let role: Role
     let host: String
-    let out = LockIsolated<[Data]>([])
+    /// What the node wrote, each frame with the virtual time (since the world began) it was written.
+    let out = LockIsolated<[(frame: Data, at: Duration)]>([])
     /// Whether the connection is down: nothing written to it arrives, nothing reaches it.
     let down = LockIsolated(false)
 
@@ -255,7 +256,10 @@ private struct Wiring: Sendable {
             }
             return TCPConnection(
                 open: { _, _ in socket.open() },
-                send: { frame in socket.out.withValue { $0.append(frame) } },
+                send: { frame in
+                    let at = epoch.duration(to: clock.now)
+                    socket.out.withValue { $0.append((frame, at)) }
+                },
                 close: { })
         })
         values.autoInterfaceDriver = AutoInterfaceDriver(
@@ -364,16 +368,20 @@ final class MessagingWorld {
     /// A messaging client, not yet online. `configure` sets what the host would have set before
     /// launch (a display name, a stamp cost). With `ratchets`, the host enables ratchets on the
     /// delivery destination at every launch, as ReTiCAMsgr does. With `reconnectingUplinks`, the
-    /// client's sockets redial after a drop (see `dropSocket(of:)`).
+    /// client's sockets redial after a drop (see `dropSocket(of:)`). With `announcesOnReconnect`
+    /// (the default), the host announces on every interface that comes up after the first one
+    /// registered delivery, as ReTiCAMsgr does (AppFeature `.interfaceConnected`: the first connect
+    /// registers delivery, every later one sends `announceDeliveryOnInterface`); false is a silent host.
     func messenger(_ name: String, on media: Set<Medium> = [.hub], ratchets: Bool = false,
-                   reconnectingUplinks: Bool = false,
+                   reconnectingUplinks: Bool = false, announcesOnReconnect: Bool = true,
                    configure: @escaping (inout LXMFNode.State) -> Void = { _ in }) -> Messenger {
         makeMessenger(name, identity: Identity(), media: media, linkLocal: newLinkLocal(),
-                      ratchets: ratchets, reconnects: reconnectingUplinks, configure: configure)
+                      ratchets: ratchets, reconnects: reconnectingUplinks,
+                      announcesOnReconnect: announcesOnReconnect, configure: configure)
     }
 
     private func makeMessenger(_ name: String, identity: Identity, media: Set<Medium>, linkLocal: String,
-                               ratchets: Bool, reconnects: Bool,
+                               ratchets: Bool, reconnects: Bool, announcesOnReconnect: Bool,
                                configure: @escaping (inout LXMFNode.State) -> Void) -> Messenger {
         let port = makePort(name, media, linkLocal: linkLocal, reconnectOnDrop: reconnects)
         var state = LXMFNode.State(identity: identity, endpoint: endpoint(port))
@@ -387,7 +395,8 @@ final class MessagingWorld {
         }
         store.exhaustivity = .off
         let messenger = Messenger(name: name, identity: identity, store: store, port: port, journal: journal,
-                                  ratchets: ratchets, reconnects: reconnects, configure: configure, world: self)
+                                  ratchets: ratchets, reconnects: reconnects,
+                                  announcesOnReconnect: announcesOnReconnect, configure: configure, world: self)
         messengers.append(messenger)
         return messenger
     }
@@ -479,7 +488,8 @@ final class MessagingWorld {
         await quit(old)
         return makeMessenger(old.name, identity: old.identity, media: old.port.media,
                              linkLocal: old.port.wiring.linkLocal, ratchets: old.ratchets,
-                             reconnects: old.reconnects, configure: old.configure)
+                             reconnects: old.reconnects, announcesOnReconnect: old.announcesOnReconnect,
+                             configure: old.configure)
     }
 
     /// End a client's process. Nothing is told to anyone.
@@ -551,7 +561,7 @@ final class MessagingWorld {
             for socket in sender.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
                 let frames = socket.out.value
                 while sender.carried[socket.key, default: 0] < frames.count {
-                    let frame = frames[sender.carried[socket.key, default: 0]]
+                    let (frame, writtenAt) = frames[sender.carried[socket.key, default: 0]]
                     sender.carried[socket.key, default: 0] += 1
                     moved = true
                     if sender.framesToLose > 0 {
@@ -559,7 +569,7 @@ final class MessagingWorld {
                         continue
                     }
                     guard sender.reachable, !socket.down.value else { continue }
-                    if socket.role == .uplink, let deafUntil = sender.deafUntil, elapsed < deafUntil { continue }
+                    if socket.role == .uplink, let deafUntil = sender.deafUntil, writtenAt < deafUntil { continue }
                     for destination in destinations(of: socket, from: sender) {
                         destination.input.yield(.data(frame))
                     }
@@ -594,8 +604,23 @@ final class MessagingWorld {
         return moved
     }
 
-    private func drain() async {
-        for node in messengers { await node.store.skipReceivedActions(strict: false) }
+    /// Returns whether a host announced because an interface of its came up.
+    @discardableResult
+    private func drain() async -> Bool {
+        var announced = false
+        for node in messengers {
+            await node.store.skipReceivedActions(strict: false)
+            // The host's reaction to an interface coming up (AppFeature `.interfaceConnected`). The
+            // first connect, before delivery is registered, registers instead (`comeOnline`).
+            let connected = node.takeConnectedInterfaces()
+            guard node.announcesOnReconnect, node.port.online,
+                  node.store.state.deliveryDestinationHash != nil else { continue }
+            for id in connected {
+                await node.store.send(.announceDeliveryOnInterface(id))
+                announced = true
+            }
+        }
+        return announced
         for host in propagationHosts { await host.store.skipReceivedActions(strict: false) }
         for relay in relays { await relay.store.skipReceivedActions(strict: false) }
     }
@@ -610,8 +635,8 @@ final class MessagingWorld {
         var idle = 0
         while idle < 4 {
             await Task.megaYield()
-            let moved = await carry()
-            await drain()
+            var moved = await carry()
+            if await drain() { moved = true }
             if let stopWhen, stopWhen() { return }
             if moved {
                 idle = 0
@@ -710,6 +735,8 @@ final class Messenger {
         let receivedHashes = LockIsolated<[Data]>([])
         let lookedFor = LockIsolated<[Data]>([])
         let ratchetRing = LockIsolated<[Data]>([])
+        /// Interfaces that came up since the world last looked.
+        let connected = LockIsolated<[InterfaceID]>([])
 
         func record(_ action: LXMFNode.Action) {
             switch action {
@@ -721,6 +748,8 @@ final class Messenger {
                     lookedFor.withValue { $0.append(hash) }
                 }
                 if let event = MessagingEvent(delegate) { events.withValue { $0.append(event) } }
+            case let .endpoint(.transport(.interfaceConnected(id, _))):
+                connected.withValue { $0.append(id) }
             case let .endpoint(.delegate(.ratchetsChanged(_, ring))):
                 ratchetRing.setValue(ring)
             default:
@@ -735,14 +764,16 @@ final class Messenger {
     let port: NetworkPort
     fileprivate let ratchets: Bool
     fileprivate let reconnects: Bool
+    fileprivate let announcesOnReconnect: Bool
     fileprivate let configure: (inout LXMFNode.State) -> Void
     private let journal: Journal
     private unowned let world: MessagingWorld
 
     fileprivate init(name: String, identity: Identity, store: TestStoreOf<LXMFNode>, port: NetworkPort,
-                     journal: Journal, ratchets: Bool, reconnects: Bool,
+                     journal: Journal, ratchets: Bool, reconnects: Bool, announcesOnReconnect: Bool,
                      configure: @escaping (inout LXMFNode.State) -> Void, world: MessagingWorld) {
         self.reconnects = reconnects
+        self.announcesOnReconnect = announcesOnReconnect
         self.name = name
         self.identity = identity
         self.store = store
@@ -755,6 +786,13 @@ final class Messenger {
 
     /// This client's `lxmf.delivery` address.
     var address: Data { LXMessage.deliveryHash(identityHash: identity.hash) }
+
+    fileprivate func takeConnectedInterfaces() -> [InterfaceID] {
+        journal.connected.withValue { ids in
+            defer { ids = [] }
+            return ids
+        }
+    }
 
     // MARK: What the app was told
 
@@ -947,7 +985,8 @@ extension Messenger {
 extension MessagingWorld {
     /// For `seconds` of virtual time from now, everything `client` writes to the relay is lost while
     /// its socket stays open and it believes it is connected (rnsd drops every packet until its
-    /// transport identity has loaded). What the relay writes to it still arrives.
+    /// transport identity has loaded). What the relay writes to it still arrives. A frame is judged
+    /// by the virtual time it was written, not the time the world carried it.
     func hubIsDeaf(to client: NetworkPort, forSeconds seconds: Int) {
         client.deafUntil = elapsed + .seconds(seconds)
     }
@@ -961,7 +1000,7 @@ extension MessagingWorld {
         relay.port.online = false
         ports.removeAll { $0 === relay.port }
         relays.removeAll { $0 === relay }
-        for port in ports where !port.isRelay && port.media.contains(.uplink) { dropSocket(of: port) }
+        for port in ports where !port.isRelay && port.online && port.media.contains(.uplink) { dropSocket(of: port) }
         let fresh = makeRelay(relay.name, identity: relay.identity)
         await fresh.comeOnline()
         return fresh
@@ -971,14 +1010,17 @@ extension MessagingWorld {
 extension MessagingWorld {
     /// Two clients on `topology`, online and introduced; the relay is online for `.throughRelay`.
     func pair(on topology: Topology, ratchets: Bool = false,
-              reconnectingUplinks: Bool = false) async -> (alice: Messenger, bob: Messenger, relay: RelayHub?) {
+              reconnectingUplinks: Bool = false,
+              announcesOnReconnect: Bool = true) async -> (alice: Messenger, bob: Messenger, relay: RelayHub?) {
         let media: Set<Medium> = switch topology {
         case .sharedSegment: [.hub]
         case .throughRelay: [.uplink]
         case .lan: [.lan]
         }
-        let alice = messenger("alice", on: media, ratchets: ratchets, reconnectingUplinks: reconnectingUplinks)
-        let bob = messenger("bob", on: media, ratchets: ratchets, reconnectingUplinks: reconnectingUplinks)
+        let alice = messenger("alice", on: media, ratchets: ratchets, reconnectingUplinks: reconnectingUplinks,
+                              announcesOnReconnect: announcesOnReconnect)
+        let bob = messenger("bob", on: media, ratchets: ratchets, reconnectingUplinks: reconnectingUplinks,
+                            announcesOnReconnect: announcesOnReconnect)
         var hub: RelayHub?
         if topology == .throughRelay {
             let node = self.relay()
