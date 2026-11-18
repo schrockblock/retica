@@ -126,10 +126,8 @@ import ComposableArchitecture
 
         let outcomes = alice.outcomes(of: sent)
         let stored = node.storedCount
-        withKnownIssue("a propagated send fails for good when the node is away while its link is being opened (LXMFRouter giveUp; mechanism to be established)") {
-            #expect(outcomes == [.acceptedByPropagationNode(sent)])
-            #expect(stored == 1)
-        }
+        #expect(outcomes == [.acceptedByPropagationNode(sent)])
+        #expect(stored == 1)
 
         await world.advance(seconds: 90, step: 5)
         #expect(alice.outcomes(of: sent) == outcomes, "nothing more was reported")
@@ -160,12 +158,8 @@ import ComposableArchitecture
 
         let outcomes = alice.outcomes(of: sent)
         let stored = node.storedCount
-        withKnownIssue("a propagated upload that loses its node for longer than the retry budget (about 40 s) fails for good although the node comes back (LXMFRouter.swift:1416 retry ceiling; mechanism inferred from 20 s passing and 40 s failing)") {
-            #expect(outcomes == [.acceptedByPropagationNode(sent)])
-        }
-        withKnownIssue("a propagated upload that loses its node for longer than the retry budget is never stored (LXMFRouter.swift:1416)") {
-            #expect(stored == 1)
-        }
+        #expect(outcomes == [.acceptedByPropagationNode(sent)])
+        #expect(stored == 1)
 
         await world.advance(seconds: 90, step: 5)
         #expect(alice.outcomes(of: sent) == outcomes, "nothing more was reported")

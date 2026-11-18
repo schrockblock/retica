@@ -1,0 +1,273 @@
+import Testing
+import Foundation
+import ComposableArchitecture
+@testable import ReTiCANode
+@testable import ReTiCA
+@testable import ReTiCATransport
+
+// A propagated copy's link to the propagation node is retried as reference LXMF retries it: a closed
+// link is reopened only `DELIVERY_RETRY_WAIT` later (LXMRouter.py:3269-3272, 2016-2026), and the copy
+// is charged an attempt only for work that leaves the phone, never while its link is down and being
+// reopened (LXMRouter.py:3273-3284). So a node away for a minute is reached again, and a node that
+// never returns still ends the message once, when the node's establishment budget runs out.
+
+private let pn = Data(repeating: 0xBB, count: 16)
+private let pnLink = Data(repeating: 0xC0, count: 16)
+private let freshLink = Data(repeating: 0xC1, count: 16)
+private let recipient = Data(repeating: 0xD5, count: 16)
+private let large = Data(repeating: 0xAA, count: 432)        // > Link.mdu → Resource
+/// The establishment timeout the scenario harness sees; any value works, the router has no timer of
+/// its own for a link being established.
+private let linkTimeout = 15
+
+private func message(_ fill: String = "m") -> LXMessage {
+    LXMessage.create(source: Identity(), destinationHash: recipient, timestamp: 1700000000.5,
+                     title: Data(), content: Data(fill.utf8))
+}
+
+/// The router, with every delegate it emits recorded in order.
+@Reducer
+struct RecordedRouter {
+    @ObservableState
+    struct State: Equatable {
+        var router: LXMFRouter.State
+        var log: [LXMFRouter.Action.Delegate] = []
+    }
+    enum Action: Equatable { case router(LXMFRouter.Action) }
+    var body: some ReducerOf<Self> {
+        Scope(state: \.router, action: \.router) { LXMFRouter() }
+        Reduce { state, action in
+            if case let .router(.delegate(delegate)) = action { state.log.append(delegate) }
+            return .none
+        }
+    }
+}
+
+private typealias Recorded = TestStore<RecordedRouter.State, RecordedRouter.Action>
+
+@MainActor
+private func recordedStore(_ state: LXMFRouter.State, _ clock: TestClock<Duration>) -> Recorded {
+    let store = TestStore(initialState: RecordedRouter.State(router: state)) { RecordedRouter() }
+        withDependencies: { $0.continuousClock = clock }
+    store.exhaustivity = .off
+    return store
+}
+
+/// The state once every action the effects sent so far has been reduced. In `.off` mode the store's
+/// `state` catches up with received actions only when they are skipped or received.
+@MainActor
+private func settled(_ store: Recorded) async -> RecordedRouter.State {
+    await store.skipReceivedActions(strict: false)
+    return store.state
+}
+
+private func nodeKnown(linkActive: Bool = false) -> LXMFRouter.State {
+    var state = LXMFRouter.State()
+    state.outboundPropagationNode = pn
+    state.knownPaths.insert(pn)
+    if linkActive { state.directLinks[pn] = .active(linkID: pnLink) }
+    return state
+}
+
+extension RecordedRouter.State {
+    var linkRequests: Int { count(.requestLink(destinationHash: pn)) }
+    var pathRequests: Int { count(.requestPath(destinationHash: pn)) }
+    func count(_ delegate: LXMFRouter.Action.Delegate) -> Int { log.filter { $0 == delegate }.count }
+}
+
+/// The node's link times out as a path-shaped failure (`LXMFNode` routes `.establishmentTimedOut`
+/// through `.pathLostAndClosed`), and the hub, which still holds the node's path, answers in the same
+/// moment, as it does when asked for the path at once.
+@MainActor
+private func linkTimesOutAndHubAnswers(_ store: Recorded, _ clock: TestClock<Duration>) async {
+    await clock.advance(by: .seconds(linkTimeout))
+    await store.send(.router(.pathLostAndClosed(destinationHash: pn)))
+    await store.send(.router(.learnedPath(destinationHash: pn)))
+}
+
+/// One failed reopening of the node's link, as it runs with the retry wait: the link times out
+/// (path-shaped), the retry wait passes, the router asks for the node's path and the hub answers.
+@MainActor
+private func failedReopening(_ store: Recorded, _ clock: TestClock<Duration>) async {
+    await clock.advance(by: .seconds(linkTimeout))
+    await store.send(.router(.pathLostAndClosed(destinationHash: pn)))
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    await store.send(.router(.learnedPath(destinationHash: pn)))
+}
+
+/// Ten minutes in one-second steps, letting each timer that fires re-arm before the next step (one
+/// large `advance` can pass a timer re-armed by the action its predecessor sent).
+@MainActor
+private func quietTenMinutes(_ store: Recorded, _ clock: TestClock<Duration>) async {
+    for _ in 0..<600 {
+        await clock.advance(by: .seconds(1))
+        await store.skipReceivedActions(strict: false)
+    }
+}
+
+@Test @MainActor func aNodeLinkThatTimedOutIsReopenedOnlyAfterTheRetryWait() async {
+    let m = message()
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: large)))
+    var s = await settled(store)
+    #expect(s.linkRequests == 1)
+
+    await linkTimesOutAndHubAnswers(store, clock)
+    s = await settled(store)
+    #expect(s.linkRequests == 1, "not reopened in the moment the last one failed")
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds - 1))
+    s = await settled(store)
+    #expect(s.linkRequests == 1, "nor before the retry wait is up")
+    await clock.advance(by: .seconds(1))
+    s = await settled(store)
+    #expect(s.linkRequests == 2, "reopened once the retry wait is up")
+    #expect(s.router.establishAttempts[pn] == 2)
+}
+
+@Test @MainActor func aClosedNodeLinkWithAKnownPathIsAlsoReopenedAfterTheRetryWait() async {
+    let m = message()
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: large)))
+    await store.send(.router(.linkClosed(destinationHash: pn)))
+    var s = await settled(store)
+    #expect(s.linkRequests == 1)
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds - 1))
+    s = await settled(store)
+    #expect(s.linkRequests == 1)
+    await clock.advance(by: .seconds(1))
+    s = await settled(store)
+    #expect(s.linkRequests == 2)
+}
+
+/// Scope: only the propagation node's link waits. A recipient's link is reopened at once, as before.
+@Test @MainActor func aRecipientLinkIsStillReopenedAtOnce() async {
+    let m = LXMessage.create(source: Identity(), destinationHash: recipient, timestamp: 1700000000.5,
+                             title: Data(), content: Data(String(repeating: "r", count: 2000).utf8))
+    var state = nodeKnown()
+    state.knownPaths.insert(recipient)
+    let clock = TestClock()
+    let store = recordedStore(state, clock)
+    await store.send(.router(.send(message: m, desiredMethod: .direct)))
+    await store.send(.router(.linkClosed(destinationHash: recipient)))
+    let s = await settled(store)
+    #expect(s.count(.requestLink(destinationHash: recipient)) == 2)
+}
+
+/// Mid-upload: the transfer to the node fails and its link goes. While the link is being reopened
+/// the copy is charged nothing, however many of its retry waits pass; once a link is up it is sent
+/// again, as its second attempt, and is accepted.
+@Test @MainActor func aPropagatedCopyIsNotChargedWhileItsNodeLinkIsReopened() async {
+    let m = message()
+    let key = LXMFRouter.DeliveryKey.propagated(m.hash)
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(linkActive: true), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: large)))
+    var s = await settled(store)
+    #expect(s.router.pendingDeliveries[key]?.phase == .transferring)
+    await store.send(.router(.resourceFailedOnLink(linkID: pnLink, rejected: false)))
+    await store.send(.router(.linkClosed(destinationHash: pn)))
+    s = await settled(store)
+    #expect(s.router.pendingDeliveries[key]?.attempts == 1)
+
+    // Three reopenings that fail, 75 s in all: more than the copy's own five retry waits.
+    for _ in 0..<3 {
+        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+        await linkTimesOutAndHubAnswers(store, clock)
+    }
+    s = await settled(store)
+    #expect(s.linkRequests == 3)
+    #expect(s.router.pendingDeliveries[key]?.attempts == 1, "nothing left the phone, so nothing was charged")
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 0)
+
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    s = await settled(store)
+    #expect(s.linkRequests == 4)
+    await store.send(.router(.linkEstablished(destinationHash: pn, linkID: freshLink)))
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    s = await settled(store)
+    #expect(s.count(.sendPropagated(linkID: freshLink, propagationPacked: large)) == 1)
+    #expect(s.router.pendingDeliveries[key]?.attempts == 2)
+    await store.send(.router(.resourceDeliveredOnLink(linkID: freshLink)))
+    s = await settled(store)
+    #expect(s.count(.propagationAccepted(messageHash: m.hash)) == 1)
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 0)
+}
+
+/// The bound, for a copy queued behind the link: a node that never answers is tried exactly
+/// `maxAttempts` times, a retry wait apart, and the message fails once; nothing follows.
+@Test @MainActor func aNodeThatNeverReturnsFailsAQueuedCopyOnceAtTheBudget() async {
+    let m = message()
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: large)))
+    var waited = 0
+    var s = await settled(store)
+    while s.count(.deliveryFailed(messageHash: m.hash)) == 0, waited < 600 {
+        await failedReopening(store, clock)
+        waited += linkTimeout + LXMFDelivery.retryWaitSeconds
+        s = await settled(store)
+    }
+    #expect(s.linkRequests == LXMFDelivery.maxAttempts)
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 1)
+    #expect(waited == LXMFDelivery.maxAttempts * (linkTimeout + LXMFDelivery.retryWaitSeconds),
+            "failed when the path for the attempt after the last answered")
+
+    await quietTenMinutes(store, clock)
+    s = await settled(store)
+    #expect(s.linkRequests == LXMFDelivery.maxAttempts, "nothing more was tried")
+    #expect(s.pathRequests == LXMFDelivery.maxAttempts)
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 1, "and nothing more reported")
+    #expect(s.router.propagationQueue.isEmpty)
+    #expect(s.router.establishAttempts[pn] == nil)
+}
+
+/// The bound, for a copy whose transfer failed: it is failed with the node's budget, once, when the
+/// budget runs out, and its retry timer stops.
+@Test @MainActor func aNodeThatNeverReturnsFailsARetryingCopyOnceAtTheBudget() async {
+    let m = message()
+    let key = LXMFRouter.DeliveryKey.propagated(m.hash)
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(linkActive: true), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: large)))
+    await store.send(.router(.resourceFailedOnLink(linkID: pnLink, rejected: false)))
+    await store.send(.router(.linkClosed(destinationHash: pn)))
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    var s = await settled(store)
+    #expect(s.linkRequests == 1)
+    for _ in 0..<LXMFDelivery.maxAttempts {
+        s = await settled(store)
+        #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 0)
+        await failedReopening(store, clock)
+    }
+    s = await settled(store)
+    #expect(s.linkRequests == LXMFDelivery.maxAttempts)
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 1, "failed as the budget ran out")
+    #expect(s.router.pendingDeliveries[key] == nil)
+
+    await quietTenMinutes(store, clock)
+    s = await settled(store)
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 1, "nothing more reported")
+    #expect(s.linkRequests == LXMFDelivery.maxAttempts, "nothing more was tried")
+}
+
+/// A cancel while the node's link waits to be reopened: cancelled once, and the wait reopens nothing.
+@Test @MainActor func cancellingWhileTheNodeLinkWaitsReportsCancelledOnceAndReopensNothing() async {
+    let m = message()
+    let clock = TestClock()
+    let store = recordedStore(nodeKnown(), clock)
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: large)))
+    await linkTimesOutAndHubAnswers(store, clock)
+    await store.send(.router(.cancelOutbound(messageHash: m.hash)))
+    var s = await settled(store)
+    #expect(s.count(.deliveryCancelled(messageHash: m.hash)) == 1)
+    #expect(s.router.establishAttempts[pn] == nil, "the cancel ends the wait and its budget at once")
+
+    await quietTenMinutes(store, clock)
+    s = await settled(store)
+    #expect(s.linkRequests == 1, "the wait reopened nothing")
+    #expect(s.count(.deliveryCancelled(messageHash: m.hash)) == 1)
+    #expect(s.count(.deliveryFailed(messageHash: m.hash)) == 0)
+    #expect(s.router.establishAttempts[pn] == nil, "the next message gets a full budget")
+}

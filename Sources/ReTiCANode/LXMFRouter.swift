@@ -11,7 +11,9 @@ import ReTiCATransport
 @Reducer
 public struct LXMFRouter {
     @Dependency(\.continuousClock) var clock
-    private enum CancelID: Hashable { case retry(DeliveryKey); case idle(Data); case pathRequest(Data) }
+    private enum CancelID: Hashable {
+        case retry(DeliveryKey); case idle(Data); case pathRequest(Data); case linkRetryWait(Data)
+    }
 
     @ObservableState
     public struct State: Equatable {
@@ -130,7 +132,9 @@ public struct LXMFRouter {
         /// So the ordinary unreachable-peer timeline is: at most one link attempt, then the park
         /// spends the remainder at `pathRequestWaitSeconds` intervals, ending in `deliveryFailed`.
         /// A BLE stale binding skips the link delay entirely (`openLink` gates synchronously); a
-        /// silent peer pays one `LinkSession.establishmentTimeout` first.
+        /// silent peer pays one `LinkSession.establishmentTimeout` first. The outbound propagation
+        /// node, while a propagated copy needs it, is reopened only after a retry wait
+        /// (`propagationLinkRetryWaits`), so its attempts are spaced as reference spaces them.
         ///
         /// DELIBERATELY NOT STATED HERE: the wall-clock totals. This comment has been falsified
         /// three times by multiplying these constants out, because any change to `maxAttempts`,
@@ -159,6 +163,25 @@ public struct LXMFRouter {
         /// re-announce must not refresh the budget, and for the invariant tying this map to
         /// `knownPaths`.
         public var establishAttempts: [Data: Int] = [:]
+        /// Propagation nodes whose link closed while a propagated copy still needed it, waiting their
+        /// retry wait (`nextHopRetryWaits`, default `LXMFDelivery.retryWaitSeconds`) before the next
+        /// establishment, which `.linkRetryWaitElapsed` starts. Reference schedules the next attempt
+        /// `DELIVERY_RETRY_WAIT` after it finds the propagation link closed (LXMF 1.3.0
+        /// LXMRouter.py:3269-3272, `schedule_attempt` 2016-2026); reopening at once spent the whole
+        /// establishment budget within five establishment timeouts, so a node away for a minute was
+        /// given up although it came back.
+        ///
+        /// While a node is here, or its link is `.establishing` or `.awaitingPath`, its propagated
+        /// copies are charged no attempt by their retry timers (`.retryDue`): reference counts an
+        /// attempt only when it starts a link or a path request, never while one is pending
+        /// (LXMRouter.py:3273-3284). The establishment budget bounds that saga instead, and `giveUp`
+        /// fails those copies with it.
+        ///
+        /// Bounded: only `outboundPropagationNode` is inserted, at most once (a set), each entry with
+        /// one `CancelID.linkRetryWait` timer. An entry leaves when its timer fires, when `establish`
+        /// runs for the node, at `.linkEstablished`, at `giveUp`, and when a cancel leaves the node
+        /// with no work.
+        var propagationLinkRetryWaits: Set<Data> = []
         /// destinationHash → retry wait (seconds) for copies addressed there, for destinations whose
         /// next hop is slow enough to stretch it (`LXMFDelivery.retryWait(nextHopBitrate:)`).
         /// ABSENT means `LXMFDelivery.retryWaitSeconds`: fast paths are never stored, so on TCP/BLE
@@ -408,6 +431,10 @@ public struct LXMFRouter {
         case retryDue(messageHash: Data, leg: Leg)
         case idleDeadline(destinationHash: Data, linkID: Data)
         case pathRequestDeadline(destinationHash: Data)
+        /// The retry wait of a propagation node whose link closed with work left is over
+        /// (`State.propagationLinkRetryWaits`): establish again, if a link is still needed and none
+        /// is under way.
+        case linkRetryWaitElapsed(destinationHash: Data)
         /// Hold (`true`) or release outbound retries; see `State.held`. Releasing a hold fires `.retryDue`
         /// at once for every retrying copy, from its stored attempt count, and re-establishes every
         /// destination with work waiting on a link.
@@ -543,6 +570,14 @@ public struct LXMFRouter {
                     try await clock.sleep(for: .seconds(LXMFDelivery.linkMaxInactivitySeconds))
                     await send(.idleDeadline(destinationHash: dest, linkID: linkID))
                 }.cancellable(id: CancelID.idle(dest), cancelInFlight: true)
+            }
+            /// One `.linkRetryWaitElapsed` for `dest` after its retry wait; re-arming replaces it.
+            func linkRetryWaitTimer(_ state: State, _ dest: Data) -> Effect<Action> {
+                let wait = state.nextHopRetryWaits[dest] ?? LXMFDelivery.retryWaitSeconds
+                return .run { send in
+                    try await clock.sleep(for: .seconds(wait))
+                    await send(.linkRetryWaitElapsed(destinationHash: dest))
+                }.cancellable(id: CancelID.linkRetryWait(dest), cancelInFlight: true)
             }
             func pathRequestTimer(_ dest: Data) -> Effect<Action> {
                 .run { send in
@@ -789,9 +824,23 @@ public struct LXMFRouter {
                     state.pendingDownloadFromPN = false
                 }
                 var effects: [Effect<Action>] = [orphaned, .cancel(id: CancelID.pathRequest(dest))]
+                if state.propagationLinkRetryWaits.remove(dest) != nil {
+                    effects.append(.cancel(id: CancelID.linkRetryWait(dest)))
+                }
                 // `fail` hands off a fallback-eligible copy whose earlier trigger never fired.
                 for message in queued { effects.append(fail(&state, .delivery(message.hash))) }
                 for item in propQueued { effects.append(fail(&state, .propagated(item.messageHash))) }
+                // A propagated copy retrying for this node is charged nothing while its link is
+                // reopened (`.retryDue`), so the node's budget is its bound: it fails here, as
+                // reference fails the message when its link attempts run out (LXMRouter.py:3298-3300).
+                let stranded = state.pendingDeliveries
+                    .filter { $0.key.leg == .propagated && $0.value.phase == .retrying
+                              && $0.value.resend.destinationHash == dest }
+                    .keys.sorted { $0.messageHash.lexicographicallyPrecedes($1.messageHash) }
+                for key in stranded {
+                    effects.append(.cancel(id: CancelID.retry(key)))
+                    effects.append(fail(&state, key))
+                }
                 // Resource copies waiting for this destination's link have no timer of their own.
                 for key in state.resourceQueue.removeValue(forKey: dest) ?? [] where state.pendingDeliveries[key] != nil {
                     effects.append(fail(&state, key))
@@ -840,6 +889,9 @@ public struct LXMFRouter {
                 // Held: no link or path request, and no attempt counted. The release re-establishes
                 // every destination that still has work (`destinationsAwaitingLinks`).
                 guard !state.held else { return .none }
+                // Establishing now ends a retry wait (a new send or a sync may get here first);
+                // its timer then finds nothing to do.
+                state.propagationLinkRetryWaits.remove(dest)
                 if state.knownPaths.contains(dest) {
                     let attempts = (state.establishAttempts[dest] ?? 0) + 1
                     if attempts > LXMFDelivery.maxAttempts {
@@ -885,6 +937,12 @@ public struct LXMFRouter {
                 }
                 let orphaned = clearDirectLink(&state, dest)
                 if state.hasLinkWork(for: dest) {
+                    // The propagation node's link is reopened a retry wait later, as reference
+                    // does (`State.propagationLinkRetryWaits`). Held, `establish` defers it anyway.
+                    if !state.held, dest == state.outboundPropagationNode, state.hasPropagatedCopyWork(for: dest) {
+                        state.propagationLinkRetryWaits.insert(dest)
+                        return .merge(orphaned, linkRetryWaitTimer(state, dest))
+                    }
                     return .merge(orphaned, establish(&state, dest))
                 }
                 // No work left for this destination: the establishment saga is OVER, so its budget
@@ -1150,6 +1208,7 @@ public struct LXMFRouter {
                 }
                 state.directLinks[dest] = .active(linkID: linkID)
                 state.establishAttempts[dest] = nil
+                state.propagationLinkRetryWaits.remove(dest)   // its timer then finds nothing to do
                 // Defensive: if a link arrived while we were still parked in awaitingPath, cancel
                 // the park timer — the park is over.
                 let cancelPathTimer: Effect<Action> = .cancel(id: CancelID.pathRequest(dest))
@@ -1345,6 +1404,12 @@ public struct LXMFRouter {
                 }
                 for dest in Set(touched).sorted(by: { $0.lexicographicallyPrecedes($1) }) {
                     effects.append(abandonIfIdle(state, dest))
+                    // A node waiting to reopen its link for this message alone: the wait stops, and
+                    // its saga ends with its budget, as `closed` ends one with no work left.
+                    if !state.hasLinkWork(for: dest), state.propagationLinkRetryWaits.remove(dest) != nil {
+                        state.establishAttempts[dest] = nil
+                        effects.append(.cancel(id: CancelID.linkRetryWait(dest)))
+                    }
                 }
                 // A message one of whose copies already succeeded has had its terminal outcome
                 // (`deliveryConfirmed` / `propagationAccepted`): the remaining copy is torn down
@@ -1412,6 +1477,13 @@ public struct LXMFRouter {
                 // Held: wait again (at `deliveryRetryTimer`'s wait), counting and sending nothing.
                 // The release fires this at once if the copy can transmit.
                 guard !state.held else { return deliveryRetryTimer(state, key) }
+                // A propagated copy whose node link is being reopened sends nothing, so it is charged
+                // nothing: reference counts a propagated attempt only when it starts a link or a path
+                // request, and waits while one is pending (LXMRouter.py:3273-3284). The node's
+                // establishment budget bounds the wait; `giveUp` fails this copy when it runs out.
+                if leg == .propagated, state.isReopeningLink(to: pending.resend.destinationHash) {
+                    return deliveryRetryTimer(state, key)
+                }
                 pending.attempts += 1
                 if pending.attempts > LXMFDelivery.maxAttempts {
                     return fail(&state, key)
@@ -1446,6 +1518,21 @@ public struct LXMFRouter {
                 state.establishAttempts[dest] = attempts
                 return .merge(startFallbackForQueued(&state, dest, attempts: attempts),
                               .send(.delegate(.requestPath(destinationHash: dest))), pathRequestTimer(dest))
+
+            case let .linkRetryWaitElapsed(dest):
+                // Ended early (an establishment, a link, a give-up, a cancel): nothing to do.
+                guard state.propagationLinkRetryWaits.remove(dest) != nil, state.directLinks[dest] == nil
+                else { return .none }
+                // The work went while waiting (a copy settled or failed on another path): the saga
+                // ends with its budget, as in `closed`.
+                guard state.hasLinkWork(for: dest) else {
+                    state.establishAttempts[dest] = nil
+                    return .none
+                }
+                let reopened = establish(&state, dest)
+                // A sync waiting on this link reports how it is coming, as `closed` would have.
+                if dest == state.outboundPropagationNode, state.pendingDownloadFromPN { syncAwaitingLink(&state, dest) }
+                return reopened
 
             case let .setHold(held):
                 let wasHeld = state.held
@@ -1548,6 +1635,25 @@ extension LXMFRouter.State {
         // no timer. Bounded by `establish()`'s budget like any other destination.
         let hasPendingSync = dest == outboundPropagationNode && pendingDownloadFromPN
         return hasPending || hasQueued || hasPendingSync
+    }
+
+    /// Whether a propagated copy needs a link to `dest`: one pending for it in any phase, or one queued
+    /// behind that link. A sync alone is not such work.
+    func hasPropagatedCopyWork(for dest: Data) -> Bool {
+        !(propagationQueue[dest]?.isEmpty ?? true) || pendingDeliveries.contains {
+            if case let .propagated(d, _) = $0.value.resend { return d == dest }
+            return false
+        }
+    }
+
+    /// Whether a link to `dest` is on its way back: being established, parked awaiting a path, or
+    /// waiting out a propagation node's retry wait (`propagationLinkRetryWaits`).
+    func isReopeningLink(to dest: Data) -> Bool {
+        switch directLinks[dest] {
+        case .establishing, .awaitingPath: return true
+        case .active: return false
+        case nil: return propagationLinkRetryWaits.contains(dest)
+        }
     }
 
     /// Destinations with link work and no link under way (none, or parked awaiting a path): those a

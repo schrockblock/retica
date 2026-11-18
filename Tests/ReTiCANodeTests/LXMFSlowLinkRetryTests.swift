@@ -137,10 +137,14 @@ private func advance(_ store: TestStoreOf<LXMFRouter>, _ clock: TestClock<Durati
         await advance(store, clock, 79); #expect(store.state.pendingDeliveries[key]?.attempts == 1)
         await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 2)   // `.sendViaPropagation` arm
         await store.send(.linkClosed(destinationHash: pn))                           // the PN link drops
+        // The node's link is reopened the stretched wait later, and the copy's re-check is charged
+        // nothing while it is being reopened (`propagationLinkRetryWaits`).
+        await advance(store, clock, 79); #expect(store.state.directLinks[pn] == nil)
+        await advance(store, clock, 1);  #expect(store.state.directLinks[pn] == .awaitingPath)
+        #expect(store.state.pendingDeliveries[key]?.attempts == 2)
+        await store.send(.linkEstablished(destinationHash: pn, linkID: linkID))
         await advance(store, clock, 79); #expect(store.state.pendingDeliveries[key]?.attempts == 2)
-        await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 3)   // resend (armed with link up)
-        await advance(store, clock, 79); #expect(store.state.pendingDeliveries[key]?.attempts == 3)
-        await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 4)   // link-down re-check
+        await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 3)   // re-check re-armed at the stretched wait
     }
 
     @Test func aDestinationWithNoEntryKeepsTenSeconds() async {
