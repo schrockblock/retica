@@ -263,10 +263,20 @@ public struct LXMFRouter {
         ///  • Hold BEFORE closing the sockets. `refundIfHeld` and `establish`'s held guard read this
         ///    flag when the closure's `linkClosed` / `resourceFailedOnLink` arrive; set after them, the
         ///    killed transfer is charged and the link is re-requested at once.
-        ///  • Release on returning to the foreground as well as on an interface reconnecting. A hold
-        ///    left on while the app is open with no connectivity keeps every send "sending": nothing
-        ///    fails and nothing falls back to the propagation node.
+        ///  • Hold for any period in which nothing can carry a message, and release when something
+        ///    can. ReTiCAMsgr holds whenever no interface is connected, from launch, and releases
+        ///    when one connects. While held every send stays "sending": nothing fails and nothing
+        ///    falls back to the propagation node.
+        ///
+        /// A release spends no attempt that was not due: a copy whose retry came due while held
+        /// (`retriesDueWhileHeld`) or that was never sent retries at once; any other keeps its timer
+        /// from where it stood. So an interface that flaps costs at most the attempts the clock
+        /// alone would have spent.
         public var held = false
+        /// Copies whose retry came due while held (their timer re-armed without counting). Only
+        /// these, and copies never sent, retry at once at the release. Bound: a subset of
+        /// `pendingDeliveries`' keys, emptied at every release.
+        public var retriesDueWhileHeld: Set<DeliveryKey> = []
         public init() {}
     }
 
@@ -536,7 +546,8 @@ public struct LXMFRouter {
         /// is under way.
         case linkRetryWaitElapsed(destinationHash: Data)
         /// Hold (`true`) or release outbound retries; see `State.held`. Releasing a hold fires `.retryDue`
-        /// at once for every retrying copy, from its stored attempt count, and re-establishes every
+        /// at once, from its stored attempt count, for every retrying copy whose retry came due while
+        /// held or that was never sent (any other keeps its timer), and re-establishes every
         /// destination with work waiting on a link.
         case setHold(Bool)
         case delegate(Delegate)
@@ -1712,8 +1723,11 @@ public struct LXMFRouter {
                 // behind one) is decided by its transfer, so a stray retry must not count or resend.
                 guard pending.phase == .retrying else { return .none }
                 // Held: wait again (at `deliveryRetryTimer`'s wait), counting and sending nothing.
-                // The release fires this at once if the copy can transmit.
-                guard !state.held else { return deliveryRetryTimer(state, key) }
+                // It came due, so the release fires it at once if the copy can transmit.
+                guard !state.held else {
+                    state.retriesDueWhileHeld.insert(key)
+                    return deliveryRetryTimer(state, key)
+                }
                 // A propagated copy whose node link is being reopened sends nothing, so it is charged
                 // nothing: reference counts a propagated attempt only when it starts a link or a path
                 // request, and waits while one is pending (LXMRouter.py:3273-3284). The node's
@@ -1778,12 +1792,19 @@ public struct LXMFRouter {
                 // every retry then would resend early and spend an attempt each time.
                 guard wasHeld, !held else { return .none }
                 // Resume where the hold stopped: establishment the hold deferred, then a retry now
-                // for every copy that can transmit, from its stored attempt count (spec Amendment A3).
-                // A link copy whose link is gone is re-armed at its normal wait instead: firing it
-                // would count an attempt that `resend` cannot send, once per suspension.
+                // for every copy that can transmit, from its stored attempt count (spec Amendment A3),
+                // but only for a copy whose retry came due while held or that was never sent. Any
+                // other keeps its running timer, from where it stood: a host that holds and releases
+                // with no time passing (an interface that flaps) spends no attempt. A link copy whose
+                // link is gone is re-armed at its normal wait instead: firing it would count an
+                // attempt that `resend` cannot send, once per suspension.
                 var effects: [Effect<Action>] = []
                 for dest in state.destinationsAwaitingLinks { effects.append(establish(&state, dest)) }
-                let retrying = state.pendingDeliveries.filter { $0.value.phase == .retrying }
+                let dueWhileHeld = state.retriesDueWhileHeld
+                state.retriesDueWhileHeld = []
+                let retrying = state.pendingDeliveries.filter {
+                    $0.value.phase == .retrying && (dueWhileHeld.contains($0.key) || $0.value.attempts == 0)
+                }
                 let due = retrying.keys.sorted {
                     $0.messageHash == $1.messageHash
                         ? $0.leg == .delivery

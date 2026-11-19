@@ -181,6 +181,37 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    // MARK: A host that holds outbound while no interface is up
+
+    /// ReTiCAMsgr holds outbound while no interface is connected and releases when one connects. A
+    /// lone interface that flaps (a hub that accepts and closes, a BLE peer at the edge of range)
+    /// then holds and releases many times in a few seconds. Ten cycles with no time passing spend no
+    /// delivery attempt: a message to a recipient who is away is still sending afterwards, and fails
+    /// only when the clock alone would have failed it.
+    @Test func tenHoldReleaseCyclesWithNoTimePassingSpendNoDeliveryAttempt() async {
+        let world = MessagingWorld()
+        let (alice, bob, _) = await world.pair(on: .throughRelay)
+        await world.advance(seconds: 120, step: 5)
+        world.unplug(bob.port)
+        let sent = world.elapsed
+        let hash = await alice.send(alice.text(.tiny, to: bob), to: bob)
+        let key = LXMFRouter.DeliveryKey.delivery(hash)
+        #expect(alice.store.state.router.pendingDeliveries[key]?.attempts == 1)
+        for _ in 0..<10 {
+            await alice.store.send(.holdOutbound(true))
+            await alice.store.send(.holdOutbound(false))
+            await world.settle()
+        }
+        #expect(alice.store.state.router.pendingDeliveries[key]?.attempts == 1, "the cycles spent attempts")
+        #expect(alice.outcomes(of: hash).isEmpty)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: hash).isEmpty })
+        #expect(alice.outcomes(of: hash) == [.failed(hash)])
+        let took = (world.elapsed - sent).components.seconds
+        #expect(took >= Int64(LXMFDelivery.retryWaitSeconds * (LXMFDelivery.maxAttempts - 1)),
+                "failed after \(took) s: sooner than the retry waits alone")
+        await world.shutDown()
+    }
+
     // MARK: A hub deaf past both repairs
 
     /// The hub restarts and then loses everything the phones write for six minutes (a reference

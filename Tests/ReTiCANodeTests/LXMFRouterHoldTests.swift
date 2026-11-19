@@ -48,10 +48,17 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     let h = msg.hash
     let clock = TestClock()
     let store = await heldOpportunisticSend(msg, clock: clock)
-    for _ in 0..<12 {
+    for i in 0..<12 {
         await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
-        // Exhaustive: a `sendOpportunistic` or `deliveryFailed` would be unexpected.
-        await store.receive(.retryDue(messageHash: h, leg: .delivery))
+        // Exhaustive: a `sendOpportunistic` or `deliveryFailed` would be unexpected. The first one
+        // marks the retry as come due while held (the release fires it at once).
+        if i == 0 {
+            await store.receive(.retryDue(messageHash: h, leg: .delivery)) {
+                $0.retriesDueWhileHeld = [.delivery(h)]
+            }
+        } else {
+            await store.receive(.retryDue(messageHash: h, leg: .delivery))
+        }
     }
     #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1)
     store.exhaustivity = .off   // the held retry timer runs on by design
@@ -67,7 +74,10 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     await clock.advance(by: .seconds(60))
     await store.skipReceivedActions(strict: false)
     store.exhaustivity = .on
-    await store.send(.setHold(false)) { $0.held = false }
+    await store.send(.setHold(false)) {
+        $0.held = false
+        $0.retriesDueWhileHeld = []   // it came due while held: fired at once
+    }
     // No clock advance: the release itself fires the retry.
     await store.receive(.retryDue(messageHash: h, leg: .delivery)) {
         $0.pendingDeliveries[.delivery(h)]?.attempts = 2
@@ -108,6 +118,93 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
         await clock.advance(by: .seconds(LinkTiming.defaultEstablishmentTimeout))
     }
     #expect(store.state.establishAttempts[pn] == nil)
+}
+
+/// A lone interface that flaps: the host holds when it goes and releases when it comes back, with no
+/// time passing. A retry that has not come due is not spent by a release: ten cycles leave the
+/// attempt count where it was, the message still sending, and the next attempt at its original time.
+@Test @MainActor func holdReleaseCyclesWithNoTimePassingSpendNoAttempt() async {
+    let msg = makeMessage()
+    let h = msg.hash
+    let clock = TestClock()
+    let store = makeStore(pathTo(msg.destinationHash), clock: clock)
+    store.exhaustivity = .off
+    await store.send(.send(message: msg, desiredMethod: .opportunistic))   // attempt 1 at 0 s
+    await store.skipReceivedActions(strict: false)
+    for _ in 0..<10 {
+        await store.send(.setHold(true))
+        await store.send(.setHold(false))
+        await store.skipReceivedActions(strict: false)
+    }
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1, "no attempt spent by the cycles")
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds - 1))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1)
+    await clock.advance(by: .seconds(1))                    // the original due time
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 2)
+}
+
+/// Released before the retry came due: the timer goes on from where it stood, the attempt at the
+/// original due time, not at the release and not a full wait after it.
+@Test @MainActor func aReleaseBeforeTheDueTimeRetriesAtTheOriginalDueTime() async {
+    let msg = makeMessage()
+    let h = msg.hash
+    let clock = TestClock()
+    let store = makeStore(pathTo(msg.destinationHash), clock: clock)
+    store.exhaustivity = .off
+    await store.send(.send(message: msg, desiredMethod: .opportunistic))   // due at 10 s
+    await store.skipReceivedActions(strict: false)
+    await clock.advance(by: .seconds(4))
+    await store.send(.setHold(true))
+    await clock.advance(by: .seconds(2))
+    await store.send(.setHold(false))                        // 6 s
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1, "not at the release")
+    await clock.advance(by: .seconds(3))                     // 9 s
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1)
+    await clock.advance(by: .seconds(1))                     // 10 s
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 2, "at the original due time")
+}
+
+/// Released after the retry came due while held: one attempt at once, and only one.
+@Test @MainActor func aReleaseAfterTheDueTimeRetriesOnceAtOnce() async {
+    let msg = makeMessage()
+    let h = msg.hash
+    let clock = TestClock()
+    let store = makeStore(pathTo(msg.destinationHash), clock: clock)
+    store.exhaustivity = .off
+    await store.send(.send(message: msg, desiredMethod: .opportunistic))
+    await store.skipReceivedActions(strict: false)
+    await store.send(.setHold(true))
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds + 3))   // came due while held
+    await store.skipReceivedActions(strict: false)
+    await store.send(.setHold(false))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 2, "at once")
+    await store.send(.setHold(true))
+    await store.send(.setHold(false))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 2, "a second release spends nothing")
+}
+
+/// A copy armed while held has never been sent: the release sends it at once (its first attempt).
+@Test @MainActor func aCopyArmedWhileHeldGoesOutAtTheRelease() async {
+    let msg = makeMessage()
+    let h = msg.hash
+    var state = pathTo(msg.destinationHash)
+    state.held = true
+    let clock = TestClock()
+    let store = makeStore(state, clock: clock)
+    store.exhaustivity = .off
+    await store.send(.send(message: msg, desiredMethod: .opportunistic))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 0)
+    await store.send(.setHold(false))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1)
 }
 
 /// A release with nothing pending has nothing to resume.

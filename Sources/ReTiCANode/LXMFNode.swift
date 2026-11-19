@@ -512,17 +512,20 @@ public struct LXMFNode {
         case cancelOutbound(messageHash: Data)
         /// Internal: a path-request interval has passed for sends in `waitingForPeerCost`.
         case peerCostWaitElapsed(destinationHash: Data, requestsLeft: Int)
-        /// Hold (`true`) outbound retries when the app is suspended and its sockets close, and release
-        /// them (`false`) when an interface reconnects. While held no attempt is counted and nothing
-        /// is sent, so no message fails or falls back; the release resumes each from where it stood.
-        /// Packing a propagated copy goes on regardless. Spec Amendment A3; see `LXMFRouter.State.held`.
+        /// Hold (`true`) outbound retries for any period in which nothing can carry a message, and
+        /// release them (`false`) when something can. ReTiCAMsgr holds whenever no interface is
+        /// connected, from launch, and releases when one connects. While held no attempt is counted
+        /// and nothing is sent, so no message fails or falls back; the release resumes each from
+        /// where it stood: a retry that came due while held goes at once, any other at its original
+        /// time, so holds and releases with no time passing spend no attempt. Packing a propagated
+        /// copy goes on regardless. Spec Amendment A3; see `LXMFRouter.State.held`.
         ///
         /// **Order matters.** Send `holdOutbound(true)` BEFORE closing the sockets: the hold refunds a
         /// transfer the closure kills, and defers re-establishing its link, only if it is already in
         /// place when the resulting `linkClosed` / `resourceFailedOnLink` reach the router.
         ///
-        /// **Release on foreground too**, not only when an interface reconnects. Otherwise, with the
-        /// app open and no connectivity, the hold stays on and no send ever fails or falls back.
+        /// While held every send stays "sending": nothing fails and nothing falls back to the
+        /// propagation node, so release as soon as anything can carry a message.
         case holdOutbound(Bool)
         /// Internal: the running stamp search `serial` ended. `outcome` is nil when it returned no
         /// stamp without being cancelled (a cancelled search sends nothing: TCA drops sends from a
