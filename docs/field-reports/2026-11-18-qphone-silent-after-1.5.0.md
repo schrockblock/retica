@@ -221,3 +221,43 @@ Conclusions:
 What would have decided it from this one file: a timestamped dial history (time, node, reason,
 outcome, and the network type at the time: Wi-Fi, cellular or none) that survives relaunches and is
 in the export. Added to the plan's Task 3.
+
+## The once-a-minute reconnect (Task 6, 2026-11-18)
+
+The app scenarios do not reproduce it. AppWorld's stores keep every timer running while
+"backgrounded", which errs towards exposing a leftover timer. Even so, a push wake to a locked
+phone dials the hub once, for a packet push and for a bare "propagated" wake alike, and nothing more
+in the hour after. A locked hour with nothing sent dials nothing (`AppDialScenarioTests`, app
+`a19676b`). The cause needs a diagnostic file from a phone that shows it, read through its DIALS
+lines (time, reason, outcome, network).
+
+What the DIALS lines can and cannot show: every dial is recorded, and a dial the app did not issue
+itself (the library's reconnect, or anything unknown) reads `reason=reconnect`. A dial that connects
+ends `online(...)`; `failed(...)` appears only for a dial that never connected. A later drop of a
+connected socket, and a foreground or background, leave no line of their own. A foreground shows
+only as a `reason=foreground` dial, and only when a node was down.
+
+Check there, in order:
+
+1. One `reason=pushWake` dial, then `reason=reconnect` dials about a minute apart, each
+   `online(...)`, with no `reason=foreground` dial between them. That is "the socket dropped and the
+   library redialed", and these lines cannot tell why it dropped: iOS reclaiming a suspended app's
+   socket (the phone's resets 2-10 s after each bind would fit), or a keepalive failure while iOS
+   kept the process alive. A probe (not committed) showed the app half: after a push wake the app
+   keeps its hub socket open in the background (no `.backgrounded` follows a wake), and a drop of
+   that socket while backgrounded makes the library redial 5 s later, and the new socket stays open
+   too. After `.backgrounded`, a drop dials nothing. Not shown: what gives the suspended app CPU
+   time each minute. If BLE (or a Meshtastic radio over BLE) was enabled on that phone, BLE events
+   could; the file shows whether BLE was enabled. A live bound socket would also explain why the hub
+   pushed nothing more.
+2. `reason=pushWake` dials each minute: push wakes the hub did not log.
+3. `reason=launch` dials: relaunches in the background (a cold push wake launches the app).
+4. A debugger or `devicectl` session holding the app awake after an install (the 01:10 run followed
+   the overnight install): the process is never suspended, so any reconnect fires at once.
+
+Related, already open in the app's backlog (`docs/superpowers/backlog-retica-followups.md`, "after a
+content-available background wake the re-dialled socket is left open"): nothing closes the wake's
+hub socket when the 20 s hold ends. The connection is bound at the hub, so until iOS or the network
+tears it down the hub writes into a socket the suspended app does not read, and sends no push. Mostly
+a delayed message and a missed notification; loss only for a sender with no propagation-node
+fallback. Task 6's probe is further evidence for it. Not fixed in this plan.

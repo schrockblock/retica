@@ -120,6 +120,15 @@ the harness by `LXMFNodeAnnounceGovernorTests.aReconnectInTheSameSecondStillEnds
 | A relaunch 60 s after the last flood registers with a quiet announce (the saved memory), and a peer's line reaches the phone directly; a relaunch 31 minutes later floods | `AppAnnounceRateScenarioTests.aRelaunchInsideTheIntervalDoesNotFlood` |
 | A radio goes down after the phone registered with a hub without `binds_path_responses`: the re-announce over TCP is full, not quiet | `MeshtasticWholeSliceProbeTests.meshSliceARadioGoingDownAfterAPushRegistrationReannouncesFullOverTCP` |
 
+## A locked phone does not redial (simulated, announce rate limiting plan Task 6)
+
+`AppDialScenarioTests` (app `a19676b`) on AppWorld, Bob registered for push with the hub as deployed. The 2026-11-18 hub log shows a locked phone reconnecting once a minute after one push. These tests do not reproduce it; they guard against the app arming a repeating dial by itself (they fail when the app redials every minute while locked or after a wake). They never drop the wake's socket, so the library's reconnect after such a drop is not exercised here (see the Qphone field report, Task 6 section).
+
+| Scenario | Test |
+|---|---|
+| A locked phone gets one push (a message packet; or the "propagated" bare wake with the message on the node): the wake dials once (`reason=pushWake`), takes the message in, and the phone, still locked, dials nothing more in the next hour | `AppDialScenarioTests.aPushWakeToALockedPhoneDialsOnceAndThenStaysQuiet` (2 cases) |
+| A phone locked on Wi-Fi for an hour with nothing sent to it dials nothing; one push then gives one dial in the hour after | `AppDialScenarioTests.aLockedPhoneOnWiFiDoesNotDialEveryMinute` |
+
 ## Known issues and documented limits
 
 The scenario suites carry no `withKnownIssue`: every defect they found is fixed (above). What is
