@@ -123,7 +123,8 @@ import ComposableArchitecture
     }
 
     /// The app asks for mail twice in quick succession, the second time while the node is already
-    /// sending a long message. The message is downloaded once.
+    /// sending a long message. The message is downloaded once; the second request runs as one more
+    /// sync after the first, which finds nothing new.
     @Test func twoSyncRequestsInQuickSuccessionDownloadALongMessageOnce() async {
         let world = MessagingWorld()
         let net = await productionPastTheProbe(world)
@@ -148,7 +149,8 @@ import ComposableArchitecture
 
         #expect(bob.inbox == [Received(content: text, from: alice.address, validated: true, method: .propagated)])
         #expect(node.servedCount == 1, "the node sent the message once")
-        #expect(bob.syncReports.filter { $0.state == .complete } == [.init(state: .complete, lastResult: 1)])
+        #expect(bob.syncReports.filter { $0.state == .complete }
+                == [.init(state: .complete, lastResult: 1), .init(state: .complete, lastResult: 0)])
         #expect(!bob.syncReports.contains { $0.state == .transferFailed })
         #expect(bob.openLinks(to: node.address) == 0)
         await world.shutDown()
@@ -193,6 +195,118 @@ import ComposableArchitecture
                 == [.init(state: .complete, lastResult: 1), .init(state: .complete, lastResult: 1)])
         let closed = await world.advance(upTo: 5, until: { bob.openLinks(to: node.address) == 0 })
         #expect(closed)
+        await world.shutDown()
+    }
+
+    /// Bob is back after an outage with one message waiting; his sync is running when a second one is
+    /// stored for him, and his app asks again (one sync request per push). Both are collected, each
+    /// once, within seconds of each other and with no periodic sync: the second request is
+    /// remembered and runs on the same link when the first sync ends, and the link closes after.
+    @Test(arguments: [false, true])
+    func aSyncRequestDuringARunningSyncIsRunWhenItEnds(duringDownload: Bool) async {
+        let phase: LXMFNode.SyncPhase = duringDownload ? .awaitingMessages : .awaitingList
+        let world = MessagingWorld()
+        let net = await productionPastTheProbe(world)
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        await world.advance(seconds: 300, step: 10)
+        #expect(alice.hasActiveLink(to: node.address), "alice's link to the node is still up")
+
+        world.plug(bob.port)
+        let started = world.elapsed
+        await bob.store.send(.syncFromPropagationNode)
+        let running = await world.run(until: { bob.store.state.syncPhase.values.contains(phase) }, promptly: true)
+        #expect(running)
+        await world.advanceHoldingOutput(of: node.port, seconds: 3) {
+            await world.settle()   // bob's request reaches the node; its answer is held
+            await alice.store.send(.sendViaPropagation(destinationHash: bob.address, title: Data(),
+                                                       content: Data("second".utf8)))
+            await world.run(until: { node.storedCount == 2 })
+            await bob.sync()
+        }
+        let both = await world.advance(upTo: 20, until: { bob.inbox.count == 2 })
+        #expect(both, "collected within seconds, with no periodic sync")
+        #expect((world.elapsed - started) < .seconds(30))
+        #expect(bob.inbox.map(\.content).sorted() == ["first", "second"])
+        #expect(node.servedCount == 2, "each message served once")
+        let closed = await world.advance(upTo: 5, until: { bob.openLinks(to: node.address) == 0 })
+        #expect(closed)
+        #expect(bob.store.state.router.syncWanted == false)
+        await world.advance(seconds: 60, step: 10)
+        #expect(bob.inbox.count == 2)
+        await world.shutDown()
+    }
+
+    /// Bob's link to the node carries his own short message for it, whose proof is lost, when he
+    /// syncs, and the node is slow to answer the sync. The lost proof's receipt timeout closes the
+    /// link under the sync (`transferFailed`); because our own close cut it off, the sync runs again
+    /// once on the link reopened for his message, and collects his mail.
+    @Test func aSyncCutOffByOurOwnReceiptTimeoutCloseRunsAgainAndCollects() async {
+        let world = MessagingWorld()
+        let net = await productionPastTheProbe(world)
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.acceptedByPropagationNode(first)])
+        await world.advance(seconds: 300, step: 10)
+
+        world.plug(bob.port)
+        world.loseNextPacketProofs(from: node.port, 1)
+        await bob.store.send(.sendViaPropagation(destinationHash: alice.address, title: Data(),
+                                                 content: Data("reply".utf8)))
+        let handedOver = await world.run(until: {
+            bob.store.state.router.pendingDeliveries.keys.contains { $0.leg == .propagated }
+        })
+        #expect(handedOver)
+        #expect(bob.hasActiveLink(to: node.address), "the reply went out on the node link; its proof is lost")
+        guard let reply = bob.store.state.router.pendingDeliveries.keys.first(where: { $0.leg == .propagated })?.messageHash
+        else { return }
+        await world.advance(seconds: 5, step: 1)
+        // The sync's request reaches the node at 5 s; its answer is held past the receipt timeout.
+        await world.advanceHoldingOutput(of: node.port, seconds: 10) { await bob.sync() }
+        #expect(bob.syncReports.contains { $0.state == .transferFailed }, "\(bob.syncReports)")
+
+        await world.advance(upTo: 60, until: { !bob.inbox.isEmpty && !bob.outcomes(of: reply).isEmpty })
+        #expect(bob.inbox.map(\.content) == ["first"], "the sync ran again and collected the mail")
+        #expect(bob.outcomes(of: reply) == [.acceptedByPropagationNode(reply)])
+        #expect(bob.syncReports.last?.state == .complete)
+        #expect(bob.store.state.router.syncWanted == false)
+        await world.advance(seconds: 60, step: 10)
+        #expect(bob.inbox.count == 1)
+        await world.shutDown()
+    }
+
+    /// A caller that asks continuously gets at most one more sync after the running one: twenty
+    /// requests during one sync make exactly one follow-up, and nothing runs after it.
+    @Test func manyRequestsDuringOneSyncMakeOneMore() async {
+        let world = MessagingWorld()
+        let net = await productionPastTheProbe(world)
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let first = await alice.send("first", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: first).isEmpty })
+        await world.advance(seconds: 300, step: 10)
+        world.plug(bob.port)
+
+        await bob.store.send(.syncFromPropagationNode)
+        let running = await world.run(until: { bob.store.state.syncPhase.values.contains(.awaitingList) }, promptly: true)
+        #expect(running)
+        await world.advanceHoldingOutput(of: node.port, seconds: 3) {
+            for _ in 0..<20 { await bob.store.send(.syncFromPropagationNode) }
+            await world.settle()
+        }
+        await world.advance(seconds: 30, step: 5)
+        #expect(bob.inbox.map(\.content) == ["first"])
+        #expect(bob.syncReports.filter { $0.state == .requestSent }.count == 2, "\(bob.syncReports)")
+        #expect(bob.syncReports.filter { $0.state == .complete }.count == 2)
+        #expect(bob.openLinks(to: node.address) == 0)
         await world.shutDown()
     }
 

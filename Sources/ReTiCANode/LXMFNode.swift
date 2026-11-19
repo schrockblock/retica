@@ -104,10 +104,6 @@ public struct LXMFNode {
         /// `requestSent`). A response or failure carrying another id is not the sync's and is
         /// ignored, so nothing else on the link can be read as a sync answer.
         public var syncRequestIDs: [Data: Data] = [:]
-        /// The link whose purge was outstanding when the app asked for another sync. That sync is
-        /// made once the purge is answered (on the same link) or that link closes; a node switch
-        /// drops it.
-        public var syncRequestedDuringPurge: Data? = nil
         /// linkID → the destination hash that link terminates on. For an inbound (responder) link this is
         /// OUR local destination; for an outbound link it is the remote one.
         public var linkDestinations: [Data: Data] = [:]
@@ -1243,7 +1239,6 @@ public struct LXMFNode {
                 // having never reached the node (the photo of 2026-10-21). Every stamp in flight
                 // was sized to THIS node's cost, so there is nothing to stop or redo.
                 guard destinationHash != state.router.outboundPropagationNode else { return .none }
-                state.syncRequestedDuringPurge = nil   // that sync was for the old node
                 let strandedSends = forgetPropagationStamping(&state)
                 // Every in-flight stamp was sized to the PREVIOUS node's advertised cost, and a stamp
                 // below a node's enforced minimum is dropped by its ingest — so finishing that search
@@ -1322,11 +1317,12 @@ public struct LXMFNode {
             case .syncFromPropagationNode:
                 // During the purge the router already reads the sync as `complete`, so it would start a
                 // new one on the same link, and the purge's answer could be read as the new list's.
-                // The request waits for the purge instead, and is made when it is answered or the link
-                // goes (`syncRequestedDuringPurge`): messages the node received meanwhile are fetched.
+                // The request is remembered as the router remembers one during a running sync
+                // (`LXMFRouter.State.syncWanted`) and runs when the purge is answered (`.syncFinished`)
+                // or after its link closes: messages the node received meanwhile are fetched.
                 if let pn = state.router.outboundPropagationNode,
                    case let .active(link) = state.router.directLinks[pn], state.syncPhase[link] == .awaitingPurge {
-                    state.syncRequestedDuringPurge = link
+                    state.router.syncWanted = true
                     return .none
                 }
                 return .send(.router(.syncFromPropagationNode))
@@ -1489,13 +1485,14 @@ public struct LXMFNode {
                 // The answer is data on the link too (see `requestSent`). Sent before the answer is
                 // acted on, so a close the answer leads to comes after it.
                 let activity = Effect<Action>.send(.router(.linkActivity(linkID: linkID)))
-                // The sync has nothing more to ask on this link: the router may close it. Not while a
-                // propagated copy is in its stamp search here: an explicit `.sendViaPropagation` is not
-                // in the router's `pendingPropagatedCopies` until it is handed over, and closing would
-                // only cost it a new link.
+                // The sync has nothing more to ask on this link: the router runs a sync wanted meanwhile
+                // on it, or else may close it. It is told whether a propagated copy is in its stamp
+                // search here: an explicit `.sendViaPropagation` is not in the router's
+                // `pendingPropagatedCopies` until it is handed over, and closing would only cost it a
+                // new link.
                 let stampingForNode = (state.stampQueue + [state.runningStampJob].compactMap { $0 })
                     .contains { !$0.isDelivery }
-                let finished: Effect<Action> = stampingForNode ? .none : .send(.router(.syncFinished(linkID: linkID)))
+                let finished = Effect<Action>.send(.router(.syncFinished(linkID: linkID, stampingForNode: stampingForNode)))
                 // Whether this is the current node's active link. After a node switch the old node's
                 // link keeps its phase, and its late answer must not drive the sync with the new node:
                 // the router's `.offeredMessageList` and `.messagesDownloaded` act on the current node
@@ -1592,10 +1589,8 @@ public struct LXMFNode {
                     // Whatever it says (a reference node answers `[]`), the sync asked its last question.
                     state.syncPhase[linkID] = nil
                     state.syncRequestIDs[linkID] = nil
-                    // A sync the app asked for meanwhile starts now, on this link.
-                    guard state.syncRequestedDuringPurge == linkID else { return .concatenate(activity, finished) }
-                    state.syncRequestedDuringPurge = nil
-                    return .concatenate(activity, .send(.router(.syncFromPropagationNode)))
+                    // A sync wanted meanwhile runs from here, on this link (`.syncFinished`).
+                    return .concatenate(activity, finished)
                 }
 
             // A sync request that failed (timed out) tears its link down, as reference
@@ -2053,17 +2048,11 @@ public struct LXMFNode {
                 state.linkDestinations[linkID] = nil
                 state.outboundTransfers[linkID] = nil
                 state.inboundProgress[linkID] = nil
-                // A sync the app asked for during this link's purge is made after the close.
-                var deferredSync: Effect<Action> = .none
-                if state.syncRequestedDuringPurge == linkID {
-                    state.syncRequestedDuringPurge = nil
-                    deferredSync = .send(.router(.syncFromPropagationNode))
-                }
                 state.syncPhase[linkID] = nil   // Minor-2: clear leak from a mid-phase sync death
                 state.syncRequestIDs[linkID] = nil
-                guard let dest = state.directLinks.first(where: { $0.value == linkID })?.key else { return deferredSync }
+                guard let dest = state.directLinks.first(where: { $0.value == linkID })?.key else { return .none }
                 state.directLinks[dest] = nil
-                return .concatenate(.send(.router(.linkClosed(destinationHash: dest))), deferredSync)
+                return .send(.router(.linkClosed(destinationHash: dest)))
 
             case let .endpoint(.delegate(.linkFailed(dest, reason))):
                 state.directLinks[dest] = nil

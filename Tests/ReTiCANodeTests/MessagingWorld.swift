@@ -224,6 +224,9 @@ final class NetworkPort {
     fileprivate var dropsPathResponseAnnounces = false
     /// While set, nothing this node writes is carried yet (`MessagingWorld.advanceHoldingOutput`).
     fileprivate var outputHeld = false
+    /// The next this-many link-packet proofs (`PROOF` packets with no context) this node writes are
+    /// lost on the way (`MessagingWorld.loseNextPacketProofs`).
+    fileprivate var packetProofsToLose = 0
 
     fileprivate init(name: String, media: Set<Medium>, uplinkTo: String, isRelay: Bool, wiring: Wiring) {
         self.name = name
@@ -569,6 +572,10 @@ final class MessagingWorld {
     /// The next `count` frames this node writes to a TCP connection are lost on the way.
     func loseNextFrames(from port: NetworkPort, _ count: Int) { port.framesToLose += count }
 
+    /// The next `count` link-packet proofs this node writes (the proof of one link packet, not a
+    /// link-request or Resource proof) are lost on the way; everything else arrives.
+    func loseNextPacketProofs(from port: NetworkPort, _ count: Int) { port.packetProofsToLose += count }
+
     // MARK: Running
 
     /// Where a frame written to `socket` by `sender` arrives.
@@ -612,6 +619,17 @@ final class MessagingWorld {
                         continue
                     }
                     guard sender.reachable, !socket.down.value else { continue }
+                    if sender.packetProofsToLose > 0 {
+                        var deframer = HDLCDeframer()
+                        let isPacketProof = deframer.ingest(frame).contains {
+                            guard let packet = Packet(raw: $0) else { return false }
+                            return packet.packetType == .proof && packet.context == .none
+                        }
+                        if isPacketProof {
+                            sender.packetProofsToLose -= 1
+                            continue
+                        }
+                    }
                     if socket.role == .uplink, let deafUntil = sender.deafUntil, writtenAt < deafUntil { continue }
                     if socket.role == .uplink,
                        ports.contains(where: { $0.isRelay && $0.name == socket.host && $0.dropsPathResponseAnnounces }),

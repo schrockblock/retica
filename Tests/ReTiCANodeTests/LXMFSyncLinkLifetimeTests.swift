@@ -66,7 +66,7 @@ enum NodeWork: CaseIterable, Sendable, CustomTestStringConvertible {
         var state = routerState(.complete)
         state.propagationTransferLastResult = 2
         let store = routerStore(state)
-        await store.send(.syncFinished(linkID: syncLink))
+        await store.send(.syncFinished(linkID: syncLink, stampingForNode: false))
         await store.receive(.delegate(.closeLink(destinationHash: pn)))
         #expect(store.state.directLinks[pn] == nil)
 
@@ -84,7 +84,7 @@ enum NodeWork: CaseIterable, Sendable, CustomTestStringConvertible {
         var state = routerState(.complete)
         state.propagationTransferLastResult = 1
         let store = routerStore(state)
-        await store.send(.syncFinished(linkID: syncLink))
+        await store.send(.syncFinished(linkID: syncLink, stampingForNode: false))
         await store.send(.linkClosed(destinationHash: pn))
         #expect(store.state.propagationTransferState == .complete)
         switch next {
@@ -122,7 +122,7 @@ enum NodeWork: CaseIterable, Sendable, CustomTestStringConvertible {
         var state = routerState(.complete)
         state.propagationTransferLastResult = 1
         let store = routerStore(state)
-        await store.send(.syncFinished(linkID: syncLink))
+        await store.send(.syncFinished(linkID: syncLink, stampingForNode: false))
         let later = Data(repeating: 0xC4, count: 16)
         await store.send(.linkEstablished(destinationHash: pn, linkID: later))
         await store.send(.linkClosed(destinationHash: pn))
@@ -152,7 +152,7 @@ enum NodeWork: CaseIterable, Sendable, CustomTestStringConvertible {
         }
         let store = routerStore(state)
         store.exhaustivity = .on
-        await store.send(.syncFinished(linkID: syncLink))
+        await store.send(.syncFinished(linkID: syncLink, stampingForNode: false))
         #expect(store.state.directLinks[pn] == .active(linkID: syncLink))
     }
 
@@ -161,13 +161,13 @@ enum NodeWork: CaseIterable, Sendable, CustomTestStringConvertible {
         let other = Data(repeating: 0xB2, count: 16)
         let wrongLink = routerStore(routerState(.complete))
         wrongLink.exhaustivity = .on
-        await wrongLink.send(.syncFinished(linkID: other))
+        await wrongLink.send(.syncFinished(linkID: other, stampingForNode: false))
         #expect(wrongLink.state.directLinks[pn] == .active(linkID: syncLink))
 
         for transfer in [LXMFRouter.PropagationTransferState.requestSent, .idle, .noAccess, .transferFailed] {
             let store = routerStore(routerState(transfer))
             store.exhaustivity = .on
-            await store.send(.syncFinished(linkID: syncLink))
+            await store.send(.syncFinished(linkID: syncLink, stampingForNode: false))
             #expect(store.state.directLinks[pn] == .active(linkID: syncLink), "\(transfer)")
         }
     }
@@ -181,13 +181,13 @@ enum NodeWork: CaseIterable, Sendable, CustomTestStringConvertible {
         var state = routerState(.complete)
         state.pendingDeliveries[key] = .init(resend: .propagated(destinationHash: pn, data: small), attempts: 1)
         let store = routerStore(state)
-        await store.send(.syncFinished(linkID: syncLink))
+        await store.send(.syncFinished(linkID: syncLink, stampingForNode: false))
         #expect(store.state.directLinks[pn] == .active(linkID: syncLink))
 
         await store.send(.propagatedPacketTimedOut(messageHash: hash))
         await store.receive(.delegate(.closeLink(destinationHash: pn)))
         store.exhaustivity = .on
-        await store.send(.syncFinished(linkID: syncLink))
+        await store.send(.syncFinished(linkID: syncLink, stampingForNode: false))
         #expect(store.state.pendingDeliveries[key]?.attempts == 1)
         #expect(store.state.pendingDeliveries[key]?.phase == .retrying)
         store.exhaustivity = .off
@@ -196,15 +196,132 @@ enum NodeWork: CaseIterable, Sendable, CustomTestStringConvertible {
         #expect(store.state.propagationTransferState == .idle)
     }
 
-    /// Item 3: while a sync is in progress, a new request sends nothing and changes nothing.
+    /// Item 3: while a sync is in progress, a new request sends nothing and restarts nothing; it is
+    /// remembered (`syncWanted`). Exhaustive: the only change is the flag.
     @Test(arguments: [LXMFRouter.PropagationTransferState.pathRequested, .linkEstablishing, .linkEstablished,
                       .requestSent, .receiving, .responseReceived])
-    func aSyncRequestWhileOneIsInProgressIsANoOp(_ transfer: LXMFRouter.PropagationTransferState) async {
+    func aSyncRequestWhileOneIsInProgressIsRememberedNotStarted(_ transfer: LXMFRouter.PropagationTransferState) async {
         #expect(transfer.isInProgress)
         let store = routerStore(routerState(transfer))
         store.exhaustivity = .on
-        await store.send(.syncFromPropagationNode)
+        await store.send(.syncFromPropagationNode) { $0.syncWanted = true }
+        await store.send(.syncFromPropagationNode)   // one slot: a second request changes nothing more
         #expect(store.state.propagationTransferState == transfer)
+    }
+
+    /// The wanted sync runs when the running one completes, once, on the same link and instead of
+    /// the close; when that one completes with nothing more wanted, the link closes.
+    @Test func aWantedSyncRunsOnTheSameLinkWhenTheRunningOneCompletes() async {
+        var state = routerState(.complete)
+        state.propagationTransferLastResult = 1
+        state.syncWanted = true
+        let store = routerStore(state)
+        await store.send(.syncFinished(linkID: syncLink, stampingForNode: false))
+        await store.receive(.delegate(.requestMessageList(linkID: syncLink)))
+        await store.skipReceivedActions()
+        #expect(store.state.directLinks[pn] == .active(linkID: syncLink), "not closed and reopened")
+        #expect(store.state.propagationTransferState == .requestSent)
+        #expect(store.state.syncWanted == false)
+
+        await store.send(.offeredMessageList(transientIds: []))
+        await store.send(.syncFinished(linkID: syncLink, stampingForNode: false))
+        await store.receive(.delegate(.closeLink(destinationHash: pn)))
+    }
+
+    /// The running sync ends `transferFailed` (its link went): the wanted sync runs once, on a new
+    /// link a retry wait later. Held meanwhile, it waits for the release.
+    @Test(arguments: [false, true])
+    func aWantedSyncRunsOnceOnANewLinkAfterTransferFailed(held: Bool) async {
+        let clock = TestClock()
+        var state = routerState(.requestSent)
+        state.syncWanted = true
+        state.held = held
+        let store = routerStore(state, clock: clock)
+        await store.send(.linkClosed(destinationHash: pn))
+        #expect(store.state.propagationTransferState == .transferFailed)
+        #expect(store.state.syncWanted == false)
+        #expect(store.state.pendingDownloadFromPN)
+        if held {
+            #expect(store.state.directLinks[pn] == nil, "nothing opened while held")
+            await store.send(.setHold(false))
+            await store.receive(.delegate(.requestLink(destinationHash: pn)))
+        } else {
+            #expect(store.state.propagationLinkRetryWaits.contains(pn))
+            await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+            await store.receive(.delegate(.requestLink(destinationHash: pn)))
+        }
+        await store.skipReceivedActions(strict: false)
+        await store.send(.linkEstablished(destinationHash: pn, linkID: Data(repeating: 0xC4, count: 16)))
+        await store.receive(.delegate(.requestMessageList(linkID: Data(repeating: 0xC4, count: 16))))
+        #expect(store.state.propagationTransferState == .requestSent)
+    }
+
+    /// Outcomes a retry cannot change drop the wanted sync, and a later request starts normally.
+    @Test(arguments: [LXMFRouter.PropagationTransferState.noAccess, .noIdentityReceived])
+    func aWantedSyncIsDroppedAfterARefusal(_ refusal: LXMFRouter.PropagationTransferState) async {
+        var state = routerState(refusal)
+        state.syncWanted = true
+        let store = routerStore(state)
+        await store.send(.linkClosed(destinationHash: pn))
+        #expect(store.state.propagationTransferState == refusal)
+        #expect(store.state.syncWanted == false)
+        #expect(store.state.pendingDownloadFromPN == false)
+        #expect(store.state.directLinks[pn] == nil, "nothing reopened")
+        await store.send(.syncFromPropagationNode)
+        #expect(store.state.propagationTransferState == .linkEstablishing)
+    }
+
+    /// The give-up (`noPath`) drops the wanted sync; a later request starts normally.
+    @Test func theGiveUpDropsAWantedSync() async {
+        let clock = TestClock()
+        var state = LXMFRouter.State()
+        state.outboundPropagationNode = pn
+        let store = routerStore(state, clock: clock)
+        await store.send(.syncFromPropagationNode)
+        await store.send(.syncFromPropagationNode)
+        #expect(store.state.syncWanted)
+        for _ in 0...LXMFDelivery.maxAttempts {
+            await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
+            await store.skipReceivedActions()
+        }
+        #expect(store.state.propagationTransferState == .noPath)
+        #expect(store.state.syncWanted == false)
+        await store.send(.syncFromPropagationNode)
+        #expect(store.state.propagationTransferState == .pathRequested)
+        #expect(store.state.syncWanted == false)
+    }
+
+    /// A node switch drops a wanted sync.
+    @Test func aNodeSwitchDropsAWantedSync() async {
+        var state = routerState(.requestSent)
+        state.syncWanted = true
+        let store = routerStore(state)
+        await store.send(.setOutboundPropagationNode(Data(repeating: 0x6F, count: 16)))
+        #expect(store.state.syncWanted == false)
+    }
+
+    /// Our own close of the node link for a lost proof cuts off a sync running on it: that sync is
+    /// wanted again and runs once on the link reopened for the copy.
+    @Test func aSyncCutOffByOurReceiptTimeoutCloseRunsAgainOnTheReopenedLink() async {
+        let clock = TestClock()
+        let hash = makeMessage().hash
+        var state = routerState(.requestSent)
+        state.pendingDeliveries[.propagated(hash)] = .init(resend: .propagated(destinationHash: pn, data: small),
+                                                           attempts: 1)
+        let store = routerStore(state, clock: clock)
+        await store.send(.propagatedPacketTimedOut(messageHash: hash))
+        await store.receive(.delegate(.closeLink(destinationHash: pn)))
+        #expect(store.state.syncWanted)
+        await store.send(.linkClosed(destinationHash: pn))
+        #expect(store.state.propagationTransferState == .transferFailed)
+        #expect(store.state.pendingDownloadFromPN)
+        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+        await store.skipReceivedActions()
+        let reopened = Data(repeating: 0xC5, count: 16)
+        await store.send(.linkEstablished(destinationHash: pn, linkID: reopened))
+        await store.receive(.delegate(.requestMessageList(linkID: reopened)))
+        #expect(store.state.propagationTransferState == .requestSent)
+        #expect(store.state.syncWanted == false)
     }
 
     /// Item 3: every outcome lets a new sync start.
@@ -292,6 +409,7 @@ private enum Seen: Equatable, Sendable {
     case request(Data)
     case activity(Data)
     case finished(Data)
+    case finishedStamping(Data)
     case syncRequest
 }
 
@@ -306,7 +424,7 @@ private struct Recorded: Reducer {
             case let .endpoint(.closeLink(linkID)): seen = .closeLink(linkID)
             case let .endpoint(.sendRequestOverLink(_, "/get", data)): seen = .request(data)
             case let .router(.linkActivity(linkID)): seen = .activity(linkID)
-            case let .router(.syncFinished(linkID)): seen = .finished(linkID)
+            case let .router(.syncFinished(linkID, stamping)): seen = stamping ? .finishedStamping(linkID) : .finished(linkID)
             case .router(.syncFromPropagationNode): seen = .syncRequest
             default: seen = nil
             }
@@ -504,38 +622,46 @@ private func closed(_ log: LockIsolated<[Seen]>) -> Bool { log.value.contains(.c
         #expect(store.state.syncPhase[syncLink] == .awaitingPurge)
         #expect(store.state.router.propagationTransferState == .complete)
 
+        let requests = log.value.filter { if case .request = $0 { return true }; return false }.count
         await store.send(.syncFromPropagationNode)
         await settle(store)
         #expect(!log.value.contains(.syncRequest), "nothing is asked while the purge is out")
+        #expect(log.value.filter { if case .request = $0 { return true }; return false }.count == requests)
+        #expect(store.state.router.syncWanted)
         #expect(store.state.syncPhase[syncLink] == .awaitingPurge)
 
         await respond(store, purgeID, MsgPack.encode(.array([])))
-        #expect(log.value.contains(.syncRequest), "the waiting sync is made now")
-        #expect(!log.value.contains(.finished(syncLink)))
+        #expect(log.value.contains(.finished(syncLink)))
         #expect(!closed(log))
+        #expect(store.state.router.syncWanted == false)
         #expect(store.state.syncPhase[syncLink] == .awaitingList, "a new list request on the same link")
         #expect(log.value.last == .request(MsgPack.encode(.array([.null, .null]))))
     }
 
-    /// A sync request made during the purge is made after the link closes, when the purge fails.
-    @Test func aSyncRequestDuringAFailedPurgeIsMadeAfterTheClose() async throws {
+    /// A sync request made during the purge runs on a new link a retry wait after the link closes,
+    /// when the purge fails.
+    @Test func aSyncRequestDuringAFailedPurgeRunsAfterTheClose() async throws {
         let log = LockIsolated<[Seen]>([])
-        let store = nodeStore(log: log, clock: TestClock(), phase: .awaitingMessages, transfer: .requestSent)
+        let clock = TestClock()
+        let store = nodeStore(log: log, clock: clock, phase: .awaitingMessages, transfer: .requestSent)
         await linkUp(store)
         let blob = try #require(SyncStateFixtures.hex(SyncStateFixtures.json["blob"]))
         await respond(store, getID, MsgPack.encode(.array([.bin(blob)])))
         await requestSent(store, purgeID)
         await store.send(.syncFromPropagationNode)
         await settle(store)
-        #expect(!log.value.contains(.syncRequest))
+        #expect(store.state.router.syncWanted)
 
         await store.send(.endpoint(.delegate(.requestFailed(linkID: syncLink, requestID: purgeID))))
         await settle(store)
         #expect(closed(log))
-        #expect(!log.value.contains(.syncRequest), "not before the link is gone")
         await store.send(.endpoint(.delegate(.linkClosed(linkID: syncLink, reason: .destinationClosed))))
         await settle(store)
-        #expect(log.value.contains(.syncRequest))
+        #expect(store.state.router.syncWanted == false, "consumed")
+        #expect(store.state.router.pendingDownloadFromPN, "the sync waits for a new link")
+        #expect(store.state.router.propagationLinkRetryWaits.contains(pn), "a retry wait later")
+        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+        await settle(store)
         #expect(store.state.router.propagationTransferState.isInProgress, "a new sync, on a new link")
     }
 
@@ -590,7 +716,7 @@ private func closed(_ log: LockIsolated<[Seen]>) -> Bool { log.value.contains(.c
         await linkUp(store)
         await respond(store, listID, MsgPack.encode(.array([])))
         #expect(store.state.router.propagationTransferState == .complete)
-        #expect(!log.value.contains(.finished(syncLink)))
+        #expect(log.value.contains(.finishedStamping(syncLink)))
         #expect(!closed(log))
         #expect(store.state.router.directLinks[pn] == .active(linkID: syncLink))
     }
