@@ -212,6 +212,40 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    /// A client whose only uplink drops every 8 s for two minutes (redialed 5 s later, so up 3 s in
+    /// every 8), its host holding outbound while it is down, as ReTiCAMsgr does. A long message
+    /// (a Resource over a link) is waiting when the flapping starts, with fallback on. It is never
+    /// failed by the flapping, and is delivered or handed to the node: within two minutes of the
+    /// uplink staying up.
+    @Test func aMessageWaitingOnAnUplinkThatFlapsForTwoMinutesIsNeverStuckOrFailedByIt() async {
+        let world = MessagingWorld()
+        let alice = world.messenger("alice", on: [.uplink], ratchets: true, reconnectingUplinks: true)
+        alice.holdsOutboundWhileDisconnected = true
+        let bob = world.messenger("bob", on: [.uplink], ratchets: true)
+        let node = world.propagationHost("node", on: [.uplink])
+        let relay = world.relay()
+        await relay.comeOnline()
+        await world.bringOnline(alice, bob)
+        await node.comeOnline()
+        await world.advance(seconds: 5)
+        await alice.usePropagationNode(node)
+        await bob.usePropagationNode(node)
+        await world.quiet()
+
+        world.unplug(bob.port)                                    // so it has to wait
+        let text = alice.text(.resource, to: bob)
+        let hash = await alice.send(text, to: bob, fallbackToPropagation: true)
+        for _ in 0..<15 {
+            world.dropSocket(of: alice.port)
+            await world.advance(seconds: 8, step: 1)
+            #expect(!alice.outcomes(of: hash).contains(.failed(hash)), "failed by the flapping")
+        }
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: hash).isEmpty })
+        #expect(alice.outcomes(of: hash) == [.acceptedByPropagationNode(hash)],
+                "outcome \(alice.outcomes(of: hash))")
+        await world.shutDown()
+    }
+
     // MARK: A hub deaf past both repairs
 
     /// The hub restarts and then loses everything the phones write for six minutes (a reference

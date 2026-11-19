@@ -332,7 +332,12 @@ private func confirmOnce(_ store: TestStore<LXMFRouter.State, LXMFRouter.Action>
     await store.skipReceivedActions(strict: false)
     #expect(store.state.pendingDeliveries[.propagated(h)]?.attempts == 0)
     await confirmOnce(store, h) { $0.pendingDeliveries[.propagated(h)] = nil }
-    await store.send(.setHold(false)) { $0.held = false }
+    // The copy armed while held was due at the release (`setHold`'s rule); the release empties
+    // that record and, the copy gone, sends nothing.
+    await store.send(.setHold(false)) {
+        $0.held = false
+        $0.retriesDueWhileHeld = []
+    }
     await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds * LXMFDelivery.maxAttempts))
     await store.send(probe)
     store.exhaustivity = .off   // the PN link's idle timer runs on by design

@@ -275,10 +275,12 @@ private func teardown(_ store: TestStore<LXMFNode.State, LXMFNode.Action>) async
             "must be parked in awaitingPath — no live interface to open a link on")
     #expect(!store.state.router.knownPaths.contains(bDeliveryHash),
             "pathLostAndClosed must have cleared the stale route belief")
-    // Exactly ONE attempt: charged by the establish() that emitted the requestLink the gate then
-    // rejected. The park that followed is free. Pre-fix, this bounce consumed the whole budget.
-    #expect(store.state.router.establishAttempts[bDeliveryHash] == 1,
-            "a stale binding must cost exactly one attempt, not the budget")
+    // NO attempt: the establish() that emitted the requestLink counted one, but the gate rejected it
+    // with `.pathStale` before any request left the node and with no clock behind it, so it is
+    // refunded (`LXMFNode.chargeUnsentLinkSearch`, review N3). The park that followed is on the clock.
+    // Pre-fix (before the gate), this bounce consumed the whole budget; before the refund, one.
+    #expect(store.state.router.establishAttempts[bDeliveryHash] == nil,
+            "a stale binding sends nothing and must cost no attempt")
     // Corroborating assertion: no bytes reached the driver during Phase 3.
     //
     // The gate short-circuits openLink before any packet is emitted. Without the gate, openLink

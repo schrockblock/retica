@@ -249,11 +249,12 @@ public struct LXMFRouter {
         /// ABSENT means `LXMFDelivery.retryWaitSeconds`: fast paths are never stored, so on TCP/BLE
         /// this map stays empty. Written by `LXMFNode`, which can read Transport; the router only reads it.
         public var nextHopRetryWaits: [Data: Int] = [:]
-        /// Outbound retries are held (`setHold`): the app is suspended and its sockets are closed
-        /// (spec Amendment A3). Retry and park timers re-arm without counting an attempt or sending,
-        /// new copies are armed but not sent, and establishment is deferred. So nothing fails, and no
-        /// fallback hands off, while held. A held retry re-arms at `deliveryRetryTimer`'s wait, even
-        /// one first armed at the path-request wait: the release decides when it next runs.
+        /// Outbound retries are held (`setHold`): nothing can carry a message (spec Amendment A3).
+        /// A retry or park deadline that runs out while held counts nothing and sends nothing: it is
+        /// recorded (`retriesDueWhileHeld`, `parksDueWhileHeld`) and acted on once, at the release.
+        /// New copies are armed but not sent (due at once), and establishment is deferred. So nothing
+        /// fails, and no fallback hands off, while held. The one rule for every timer is at
+        /// `Action.setHold`.
         ///
         /// Paths that run only on live connectivity still transmit while held — `.linkEstablished`
         /// draining its queues, a sync over an active link, `startNextQueued` — and every attempt
@@ -268,15 +269,21 @@ public struct LXMFRouter {
         ///    when one connects. While held every send stays "sending": nothing fails and nothing
         ///    falls back to the propagation node.
         ///
-        /// A release spends no attempt that was not due: a copy whose retry came due while held
-        /// (`retriesDueWhileHeld`) or that was never sent retries at once; any other keeps its timer
-        /// from where it stood. So an interface that flaps costs at most the attempts the clock
-        /// alone would have spent.
         public var held = false
-        /// Copies whose retry came due while held (their timer re-armed without counting). Only
-        /// these, and copies never sent, retry at once at the release. Bound: a subset of
+        /// Copies whose retry is due while held: their timer ran out, or they were armed while held
+        /// and never sent. No timer runs for them; the release acts on them once. Bound: a subset of
         /// `pendingDeliveries`' keys, emptied at every release.
         public var retriesDueWhileHeld: Set<DeliveryKey> = []
+        /// Destinations whose path-request park deadline ran out while held. No park timer runs for
+        /// them; the release runs the deadline once. Bound: destinations parked `.awaitingPath`,
+        /// emptied at every release.
+        public var parksDueWhileHeld: Set<Data> = []
+        /// Link copies (direct or propagated) whose retry was due at a release while their link was
+        /// not up. Each has its ordinary retry timer running (started at that release, the only
+        /// timer it has); `.linkEstablished` for its destination sends it at once instead of waiting
+        /// for that timer. Bound: a subset of `pendingDeliveries`' keys; an entry leaves when the copy
+        /// retries or settles.
+        public var dueAwaitingLink: Set<DeliveryKey> = []
         public init() {}
     }
 
@@ -470,6 +477,10 @@ public struct LXMFRouter {
         case linkEstablished(destinationHash: Data, linkID: Data)
         case linkClosed(destinationHash: Data)
         case learnedPath(destinationHash: Data)
+        /// The link the last establishment attempt for this destination asked for never sent its
+        /// request (`LXMFNode`: a `.pathStale` failure with little clock behind it): that attempt is
+        /// not counted. Sent just before the `.pathLostAndClosed` it explains.
+        case refundEstablishment(destinationHash: Data)
         /// `linkClosed`, preceded by the inverse of `learnedPath`: forget that a usable route to
         /// `dest` exists, THEN close. Sent when a link failure was PATH-shaped — the route is
         /// falsified, so re-establishing against it is wasted budget. `establish` consequently
@@ -545,10 +556,25 @@ public struct LXMFRouter {
         /// (`State.propagationLinkRetryWaits`): establish again, if a link is still needed and none
         /// is under way.
         case linkRetryWaitElapsed(destinationHash: Data)
-        /// Hold (`true`) or release outbound retries; see `State.held`. Releasing a hold fires `.retryDue`
-        /// at once, from its stored attempt count, for every retrying copy whose retry came due while
-        /// held or that was never sent (any other keeps its timer), and re-establishes every
-        /// destination with work waiting on a link.
+        /// Hold (`true`) or release outbound retries; see `State.held`.
+        ///
+        /// **The one rule for every timer across a hold.** Held time counts toward every wait (retry,
+        /// path-request park, a propagation node's retry wait): timers keep running while held. A
+        /// deadline that runs out while held counts nothing and sends nothing; it is recorded and
+        /// acted on ONCE, at the release, as the clock alone would have acted on it. A release never
+        /// starts a full wait over and never restarts a timer that is running: a wait that has not
+        /// run out goes on from where it stood. Hence (A) no starvation: a waiting copy reaches its
+        /// next attempt, fallback or failure no later than the clock alone would, plus at most one
+        /// retry period (a due link copy whose link is down at the release waits for its link or
+        /// its ordinary wait, `dueAwaitingLink`); and (B) no spend: holds and releases with no clock
+        /// time between them count no attempt and fail nothing.
+        ///
+        /// At the release: every copy due while held retries (`.retryDue`) when it can transmit; a
+        /// due link copy whose link is down gets its ordinary wait, and goes at once when its link
+        /// comes up; every park due while held runs its deadline; every other parked destination
+        /// asks for its path again without its deadline moving; and a destination whose
+        /// establishment the hold deferred (no link under way, not in a node's retry wait) is
+        /// established.
         case setHold(Bool)
         case delegate(Delegate)
 
@@ -717,11 +743,13 @@ public struct LXMFRouter {
             func arm(_ state: inout State, _ key: DeliveryKey, _ resend: ResendInfo) {
                 state.pendingDeliveries[key] = PendingDelivery(resend: resend, attempts: 1)
             }
-            /// `arm` while held: nothing is sent, so no attempt is counted. The retry timer re-arms
-            /// until the release fires it, and that `.retryDue` counts and sends the first attempt.
+            /// `arm` while held: nothing is sent, so no attempt is counted. The first send is due now,
+            /// as it would be without the hold, so the copy is due at the release (`setHold`'s rule):
+            /// no timer, and that release's `.retryDue` counts and sends the first attempt.
             func armHeld(_ state: inout State, _ key: DeliveryKey, _ resend: ResendInfo) -> Effect<Action> {
                 state.pendingDeliveries[key] = PendingDelivery(resend: resend, attempts: 0)
-                return deliveryRetryTimer(state, key)
+                state.retriesDueWhileHeld.insert(key)
+                return .cancel(id: CancelID.retry(key))
             }
             /// A propagated copy that is a link packet still awaiting its receipt: armed, retrying (a
             /// Resource copy is `.transferring` or `.queued`), and small enough to go as a packet.
@@ -814,6 +842,7 @@ public struct LXMFRouter {
             /// longer pending is ignored. A confirmed delivery copy also drops the propagated copy
             /// if it has not gone out yet (`dropUnsentPropagatedCopy`).
             func succeed(_ state: inout State, _ key: DeliveryKey) -> Effect<Action> {
+                state.dueAwaitingLink.remove(key)
                 guard let settled = state.pendingDeliveries.removeValue(forKey: key) else { return .none }
                 state.succeededMessages.insert(key.messageHash)
                 var dropped: Effect<Action> = .none
@@ -873,6 +902,7 @@ public struct LXMFRouter {
             /// other copy can still succeed and none already did (spec §3). Every router failure path
             /// goes through here, `LXMFNode`'s `.cancelDeliveryStamps` included (`.deliveryCopyAbandoned`).
             func fail(_ state: inout State, _ key: DeliveryKey, reason: FailureReason = .exhausted) -> Effect<Action> {
+                state.dueAwaitingLink.remove(key)
                 let dest = state.pendingDeliveries.removeValue(forKey: key)?.resend.destinationHash
                 if key.leg == .propagated { state.pendingPropagatedCopies.remove(key.messageHash) }
                 let abandoned = dest.map { abandonIfIdle(state, $0) } ?? .none
@@ -1429,9 +1459,19 @@ public struct LXMFRouter {
                 // below is armed `.retrying` and sent there, and selecting it too sent it twice and
                 // charged it twice. A copy transferring or queued on this link, or still in its
                 // stamp search (not in `pendingDeliveries`), is left alone.
+                //
+                // A delivery copy that was due at a hold's release while this link was down
+                // (`dueAwaitingLink`, `setHold`'s rule) goes out now the same way, rather than at the
+                // end of its ordinary wait: a link that is up for short windows would otherwise
+                // never see it (review N1).
+                state.dueAwaitingLink = state.dueAwaitingLink.filter { state.pendingDeliveries[$0] != nil }
+                let dueHere = state.dueAwaitingLink.filter {
+                    state.pendingDeliveries[$0]?.resend.destinationHash == dest
+                }
+                state.dueAwaitingLink.subtract(dueHere)
                 let waiting = state.pendingDeliveries
-                    .filter { $0.key.leg == .propagated && $0.value.phase == .retrying
-                              && $0.value.resend.destinationHash == dest }
+                    .filter { $0.value.phase == .retrying && $0.value.resend.destinationHash == dest
+                              && ($0.key.leg == .propagated || dueHere.contains($0.key)) }
                     .keys.sorted { $0.messageHash.lexicographicallyPrecedes($1.messageHash) }
                 let queued = state.outboundQueue[dest] ?? []
                 state.outboundQueue[dest] = nil
@@ -1482,6 +1522,11 @@ public struct LXMFRouter {
 
             case let .linkClosed(dest):
                 return closed(&state, dest)
+
+            case let .refundEstablishment(dest):
+                guard let attempts = state.establishAttempts[dest], attempts > 0 else { return .none }
+                state.establishAttempts[dest] = attempts > 1 ? attempts - 1 : nil
+                return .none
 
             case let .pathLostAndClosed(dest):
                 // ONE reduction: forget the falsified route, then run the ordinary close. Because
@@ -1722,12 +1767,14 @@ public struct LXMFRouter {
                 // Only a `.retrying` copy has a timer. One whose Resource is in flight (or queued
                 // behind one) is decided by its transfer, so a stray retry must not count or resend.
                 guard pending.phase == .retrying else { return .none }
-                // Held: wait again (at `deliveryRetryTimer`'s wait), counting and sending nothing.
-                // It came due, so the release fires it at once if the copy can transmit.
+                // Held (`setHold`'s rule): the wait ran out, so the copy is due; it counts and sends
+                // nothing now, and no timer is armed. The release acts on it once.
                 guard !state.held else {
                     state.retriesDueWhileHeld.insert(key)
-                    return deliveryRetryTimer(state, key)
+                    state.dueAwaitingLink.remove(key)
+                    return .none
                 }
+                state.dueAwaitingLink.remove(key)
                 // A propagated copy whose node link is being reopened sends nothing, so it is charged
                 // nothing: reference counts a propagated attempt only when it starts a link or a path
                 // request, and waits while one is pending (LXMRouter.py:3273-3284). The node's
@@ -1760,8 +1807,12 @@ public struct LXMFRouter {
                 // establishment saga, so the destination cannot get a fresh budget by alternating
                 // between the requestLink branch and the awaitingPath branch.
                 guard state.directLinks[dest] == .awaitingPath else { return .none }
-                // Held: park again, counting and requesting nothing. The release re-establishes.
-                guard !state.held else { return pathRequestTimer(dest) }
+                // Held (`setHold`'s rule): the park ran out, so it is due; nothing is counted or
+                // requested now and no timer is armed. The release runs this deadline once.
+                guard !state.held else {
+                    state.parksDueWhileHeld.insert(dest)
+                    return .none
+                }
                 let attempts = (state.establishAttempts[dest] ?? 0) + 1
                 if attempts > LXMFDelivery.maxAttempts {
                     return giveUp(&state, dest, syncFailure: .noPath)
@@ -1791,19 +1842,29 @@ public struct LXMFRouter {
                 // Only a release ends a hold. The app may release on every reconnect, and firing
                 // every retry then would resend early and spend an attempt each time.
                 guard wasHeld, !held else { return .none }
-                // Resume where the hold stopped: establishment the hold deferred, then a retry now
-                // for every copy that can transmit, from its stored attempt count (spec Amendment A3),
-                // but only for a copy whose retry came due while held or that was never sent. Any
-                // other keeps its running timer, from where it stood: a host that holds and releases
-                // with no time passing (an interface that flaps) spends no attempt. A link copy whose
-                // link is gone is re-armed at its normal wait instead: firing it would count an
-                // attempt that `resend` cannot send, once per suspension.
+                // The rule is at `Action.setHold`: act ONCE on what came due while held; leave every
+                // running timer alone (spec Amendment A3, "resume where it stood").
                 var effects: [Effect<Action>] = []
-                for dest in state.destinationsAwaitingLinks { effects.append(establish(&state, dest)) }
+                let dueParks = state.parksDueWhileHeld
+                state.parksDueWhileHeld = []
+                for dest in state.destinationsAwaitingLinks {
+                    if state.directLinks[dest] == .awaitingPath {
+                        // A park that ran out while held runs its deadline now (counted, as the clock
+                        // alone would); any other asks again, its deadline unmoved (a request sent
+                        // before the hold may have died with the socket).
+                        effects.append(dueParks.contains(dest)
+                            ? .send(.pathRequestDeadline(destinationHash: dest))
+                            : .send(.delegate(.requestPath(destinationHash: dest))))
+                    } else if !state.propagationLinkRetryWaits.contains(dest) {
+                        // Establishment the hold deferred. A node still in its retry wait is left
+                        // to its timer (`.linkRetryWaitElapsed`).
+                        effects.append(establish(&state, dest))
+                    }
+                }
                 let dueWhileHeld = state.retriesDueWhileHeld
                 state.retriesDueWhileHeld = []
                 let retrying = state.pendingDeliveries.filter {
-                    $0.value.phase == .retrying && (dueWhileHeld.contains($0.key) || $0.value.attempts == 0)
+                    $0.value.phase == .retrying && dueWhileHeld.contains($0.key)
                 }
                 let due = retrying.keys.sorted {
                     $0.messageHash == $1.messageHash
@@ -1819,6 +1880,10 @@ public struct LXMFRouter {
                         effects.append(.concatenate(.cancel(id: CancelID.retry(key)),
                                                     .send(.retryDue(messageHash: key.messageHash, leg: key.leg))))
                     } else {
+                        // Its link is down: counting now would charge an attempt `resend` cannot
+                        // send. It goes at once when its link comes up (`.linkEstablished`), or after
+                        // its ordinary wait, the only timer it has (the held deadline left none).
+                        state.dueAwaitingLink.insert(key)
                         effects.append(deliveryRetryTimer(state, key))
                     }
                 }

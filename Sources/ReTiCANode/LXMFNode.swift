@@ -139,6 +139,14 @@ public struct LXMFNode {
         /// TCP slot keeps its id across reconnects). Bound: one entry per interface id that was
         /// ever probed, i.e. per TCP client slot the host configured.
         public internal(set) var echoingHubs: Set<InterfaceID> = []
+        /// When the router last asked for a link to each destination (`.requestLink`), until the
+        /// link is established or fails. Bound: one entry per destination with a link being opened.
+        var linkRequestedAt: [Data: Date] = [:]
+        /// Per destination, the age of link key searches that ended `.pathStale` with nothing sent,
+        /// carried over until it reaches one retry wait (`chargeUnsentLinkSearch`). Bound: one entry
+        /// per destination, each at most `LXMFDelivery.retryWaitSeconds`; cleared when a link to it
+        /// is established.
+        var unsentLinkSearchTime: [Data: TimeInterval] = [:]
 
         // --- The announce governor (see `LXMFNode.fullAnnounceMinInterval`) ---
 
@@ -1001,6 +1009,16 @@ public struct LXMFNode {
     /// How long the hub has to answer. Reference's own path request timeout (`PATH_REQUEST_TIMEOUT`,
     /// RNS 1.6 Transport.py:177); a hub answers in about 2 s (see `AnnounceProbe`).
     static let announceEchoWindow: Duration = .seconds(15)
+    /// Whether a link search that ended with nothing sent, after `age` seconds, keeps the
+    /// establishment attempt the router counted for it: the ages of a destination's unsent searches
+    /// add up (`carried`), and each full `LXMFDelivery.retryWaitSeconds` of them keeps one attempt;
+    /// the rest are refunded. Returns the time carried to the next one (at most one wait).
+    static func chargeUnsentLinkSearch(carried: TimeInterval, age: TimeInterval) -> (counts: Bool, carried: TimeInterval) {
+        let total = max(0, carried) + max(0, age)
+        let wait = TimeInterval(LXMFDelivery.retryWaitSeconds)
+        return total >= wait ? (true, min(total - wait, wait)) : (false, total)
+    }
+
     static func seconds(_ d: Duration) -> TimeInterval {
         Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
     }
@@ -2094,6 +2112,7 @@ public struct LXMFNode {
 
             // --- Direct-over-link: router delegates → endpoint actions ---
             case let .router(.delegate(.requestLink(dest))):
+                state.linkRequestedAt[dest] = date.now
                 return .send(.endpoint(.openLink(destinationHash: dest)))
 
             case let .router(.delegate(.requestPath(dest))):
@@ -2194,6 +2213,8 @@ public struct LXMFNode {
             // --- Direct-over-link: endpoint delegates → router actions ---
             case let .endpoint(.delegate(.linkEstablished(linkID, dest))):
                 state.failedRoutes[dest] = nil
+                state.linkRequestedAt[dest] = nil
+                state.unsentLinkSearchTime[dest] = nil
                 state.directLinks[dest] = linkID
                 state.linkDestinations[linkID] = dest
                 return .send(.router(.linkEstablished(destinationHash: dest, linkID: linkID)))
@@ -2214,6 +2235,7 @@ public struct LXMFNode {
 
             case let .endpoint(.delegate(.linkFailed(dest, reason))):
                 state.directLinks[dest] = nil
+                let asked = state.linkRequestedAt.removeValue(forKey: dest)
                 switch reason {
                 case .noPath, .pathStale, .establishmentTimedOut:
                     // Remember the route this failure argues against, so `.requestPath` does not hand
@@ -2235,7 +2257,24 @@ public struct LXMFNode {
                     // entry just removed, so the close re-establishes against the stale route after
                     // all. A `.run` with two `await send`s opens exactly that window at its
                     // MainActor suspension point. `.pathLostAndClosed` does both in one reduction.
-                    return .send(.router(.pathLostAndClosed(destinationHash: dest)))
+                    //
+                    // `.pathStale` means no LINKREQUEST left this node (a key search the interface's
+                    // disconnect ended, or no reachable route at the open). The router counted an
+                    // establishment attempt when it asked for the link; that attempt is refunded
+                    // unless the clock has run: the unsent searches' ages add up per destination,
+                    // and each full `LXMFDelivery.retryWaitSeconds` of them keeps one attempt.
+                    // So disconnects with no time between them (a flapping interface, a hold and
+                    // release) spend nothing (review N3), and a search the network keeps killing
+                    // still costs one attempt per retry wait of clock, as it would without them.
+                    var refund: Effect<Action> = .none
+                    if reason == .pathStale, let asked {
+                        let charge = LXMFNode.chargeUnsentLinkSearch(
+                            carried: state.unsentLinkSearchTime[dest] ?? 0,
+                            age: date.now.timeIntervalSince(asked))
+                        state.unsentLinkSearchTime[dest] = charge.carried
+                        if !charge.counts { refund = .send(.router(.refundEstablishment(destinationHash: dest))) }
+                    }
+                    return .concatenate(refund, .send(.router(.pathLostAndClosed(destinationHash: dest))))
                 case .handshakeRejected:
                     // PEER-shaped failure: the path demonstrably works (the peer replied), but
                     // the handshake proof failed to validate. Requesting a fresh path would not

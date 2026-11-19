@@ -701,6 +701,18 @@ final class MessagingWorld {
         var announced = false
         for node in messengers {
             await node.store.skipReceivedActions(strict: false)
+            // ReTiCAMsgr's outbound hold: on while no interface is connected, off when one is
+            // (AppFeature `applyOutboundHold`), in the order the interfaces went and came.
+            if node.holdsOutboundWhileDisconnected {
+                for (id, up) in node.takeInterfaceChanges() {
+                    let wasEmpty = node.upInterfaces.isEmpty
+                    if up { node.upInterfaces.insert(id) } else { node.upInterfaces.remove(id) }
+                    if node.upInterfaces.isEmpty != wasEmpty {
+                        await node.store.send(.holdOutbound(node.upInterfaces.isEmpty))
+                        await node.store.skipReceivedActions(strict: false)
+                    }
+                }
+            }
             // The host's reaction to an interface coming up (AppFeature `.interfaceConnected`). The
             // first connect, before delivery is registered, registers instead (`comeOnline`).
             let connected = node.takeConnectedInterfaces()
@@ -915,6 +927,8 @@ final class Messenger {
         let ratchetRing = LockIsolated<[Data]>([])
         /// Interfaces that came up since the world last looked.
         let connected = LockIsolated<[InterfaceID]>([])
+        /// Interfaces that came up (true) or went (false) since the world last looked, in order.
+        let interfaceChanges = LockIsolated<[(InterfaceID, Bool)]>([])
         /// Distinct announces (by random hash) with context NONE that reached this client, by
         /// destination: what the network flooded.
         let floodedHeard = LockIsolated<[Data: Set<Data>]>([:])
@@ -943,6 +957,9 @@ final class Messenger {
                 if let event = MessagingEvent(delegate) { events.withValue { $0.append(event) } }
             case let .endpoint(.transport(.interfaceConnected(id, _))):
                 connected.withValue { $0.append(id) }
+                interfaceChanges.withValue { $0.append((id, true)) }
+            case let .endpoint(.transport(.interfaceDisconnected(id))):
+                interfaceChanges.withValue { $0.append((id, false)) }
             case let .endpoint(.delegate(.ratchetsChanged(_, ring))):
                 ratchetRing.setValue(ring)
             default:
@@ -982,6 +999,18 @@ final class Messenger {
 
     /// This client's `lxmf.delivery` address.
     var address: Data { LXMessage.deliveryHash(identityHash: identity.hash) }
+
+    /// With this set, the host holds outbound while no interface is connected and releases when
+    /// one connects, as ReTiCAMsgr does (`holdOutbound`).
+    var holdsOutboundWhileDisconnected = false
+    fileprivate var upInterfaces: Set<InterfaceID> = []
+
+    fileprivate func takeInterfaceChanges() -> [(InterfaceID, Bool)] {
+        journal.interfaceChanges.withValue { changes in
+            defer { changes = [] }
+            return changes
+        }
+    }
 
     fileprivate func takeConnectedInterfaces() -> [InterfaceID] {
         journal.connected.withValue { ids in

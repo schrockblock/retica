@@ -41,27 +41,22 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     return store
 }
 
-/// Spec Amendment A3: while held, each retry re-arms for the same wait, counts nothing and sends
-/// nothing — two minutes is well past the five-attempt budget.
+/// Spec Amendment A3: while held, a retry that comes due counts nothing and sends nothing — two
+/// minutes is well past the five-attempt budget. It is recorded as due (the release acts on it once)
+/// and no timer is armed again, so nothing more happens however long the hold lasts.
 @Test @MainActor func holdStopsAttemptsCounting() async {
     let msg = makeMessage()
     let h = msg.hash
     let clock = TestClock()
     let store = await heldOpportunisticSend(msg, clock: clock)
-    for i in 0..<12 {
-        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
-        // Exhaustive: a `sendOpportunistic` or `deliveryFailed` would be unexpected. The first one
-        // marks the retry as come due while held (the release fires it at once).
-        if i == 0 {
-            await store.receive(.retryDue(messageHash: h, leg: .delivery)) {
-                $0.retriesDueWhileHeld = [.delivery(h)]
-            }
-        } else {
-            await store.receive(.retryDue(messageHash: h, leg: .delivery))
-        }
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    // Exhaustive: a `sendOpportunistic` or `deliveryFailed` would be unexpected.
+    await store.receive(.retryDue(messageHash: h, leg: .delivery)) {
+        $0.retriesDueWhileHeld = [.delivery(h)]
     }
+    // Exhaustive: no further `.retryDue` — no timer runs for a due copy while held.
+    await clock.advance(by: .seconds(11 * LXMFDelivery.retryWaitSeconds))
     #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1)
-    store.exhaustivity = .off   // the held retry timer runs on by design
 }
 
 /// The release retries at once, from the stored attempt count: the copy keeps its remaining four.
@@ -229,7 +224,8 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == 1)
 }
 
-/// A path-request park in progress when the hold starts re-arms instead of spending the budget.
+/// A path-request park in progress when the hold starts does not spend the budget: its deadline,
+/// run out while held, is recorded (the release runs it once) and no timer is armed again.
 @Test @MainActor func holdStopsThePathRequestPark() async {
     let msg = makeMessage()
     let dest = msg.destinationHash
@@ -240,13 +236,13 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     await store.receive(.delegate(.requestPath(destinationHash: dest)))
     store.exhaustivity = .on
     await store.send(.setHold(true)) { $0.held = true }
-    for _ in 0...LXMFDelivery.maxAttempts {
-        await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
-        // Exhaustive: a `requestPath`, a counted attempt or a `deliveryFailed` would be unexpected.
-        await store.receive(.pathRequestDeadline(destinationHash: dest))
+    await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
+    // Exhaustive: a `requestPath`, a counted attempt or a `deliveryFailed` would be unexpected.
+    await store.receive(.pathRequestDeadline(destinationHash: dest)) {
+        $0.parksDueWhileHeld = [dest]
     }
+    await clock.advance(by: .seconds(LXMFDelivery.maxAttempts * LXMFDelivery.pathRequestWaitSeconds))
     #expect(store.state.establishAttempts[dest] == nil)
-    store.exhaustivity = .off   // the held park timer runs on by design
 }
 
 /// The app's `holdOutbound` reaches the router.
@@ -290,9 +286,10 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == LXMFDelivery.maxAttempts - 1)
 }
 
-/// Each suspension closes the link. A link copy that transmitted once keeps one attempt through any
-/// number of hold/release cycles: with its link gone, the release re-arms it rather than counting a
-/// retry `resend` could not send.
+/// Each suspension closes the link. A link copy never counts a retry `resend` could not send: at
+/// the release its link is gone, so it is not counted there; it is sent, and counted, when its link
+/// is back. Held time counts toward its wait (`setHold`'s rule), so a suspension longer than the
+/// wait costs one attempt, sent on the new link; three 60 s suspensions cost three.
 @Test @MainActor func holdCyclesDoNotGrowALinkCopysAttempts() async {
     let msg = makeMessage()
     let h = msg.hash
@@ -304,16 +301,21 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     store.exhaustivity = .off
     await store.send(.send(message: msg, desiredMethod: .direct))
     await store.receive(.delegate(.sendDirect(linkID: link, data: msg.packed, asResource: false)))
-    for _ in 0..<3 {
+    for cycle in 0..<3 {
         await store.send(.setHold(true))
         await store.send(.linkClosed(destinationHash: dest))      // the sockets close
         await clock.advance(by: .seconds(60))
         await store.send(.setHold(false))
         await store.receive(.delegate(.requestLink(destinationHash: dest)))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1 + cycle, "not counted at the release")
         await store.send(.linkEstablished(destinationHash: dest, linkID: link))
+        await store.receive(.retryDue(messageHash: h, leg: .delivery))
+        await store.receive(.delegate(.sendDirect(linkID: link, data: msg.packed, asResource: false)))
+        #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 2 + cycle, "counted when sent on the new link")
     }
     await store.skipReceivedActions(strict: false)
-    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 4)
 }
 
 /// A link copy whose link survived the hold can transmit, so the release retries it at once.

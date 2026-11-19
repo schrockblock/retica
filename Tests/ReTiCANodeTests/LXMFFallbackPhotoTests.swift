@@ -63,7 +63,9 @@ private func photoNode(stampCost: Double, pnLinkUp: Bool, clock: TestClock<Durat
 }
 
 /// Send the photo and let its delivery copy stall until the router asks for the propagated copy:
-/// the first link request fails at once, then every path-request park charges one attempt.
+/// the first link request fails at once with nothing sent (`.pathStale`, no clock behind it), so it
+/// is not counted (review N3); then every path-request park charges one attempt, and the third
+/// hands off.
 @MainActor
 private func sendAndStall(_ store: TestStore<LXMFNode.State, LXMFNode.Action>,
                           _ clock: TestClock<Duration>, _ m: LXMessage) async {
@@ -71,7 +73,7 @@ private func sendAndStall(_ store: TestStore<LXMFNode.State, LXMFNode.Action>,
     await store.send(.sendMessage(message: m, fallbackToPropagation: true))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.router.fallbackEligible == [m.hash])                 // H3: eligibility is marked
-    for _ in 0..<(LXMFDelivery.propagationFallbackAfterAttempts - 1) {
+    for _ in 0..<LXMFDelivery.propagationFallbackAfterAttempts {
         await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
     }
     await store.receive(.router(.delegate(.propagationFallbackDue(messageHash: m.hash))))
