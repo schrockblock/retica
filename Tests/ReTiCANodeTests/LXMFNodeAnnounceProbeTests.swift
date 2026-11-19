@@ -216,11 +216,12 @@ private final class Node {
         await node.store.send(.endpoint(.stop))
     }
 
-    /// The announce accounting with a hub that has never answered: one announce at connect, then
-    /// two repairs, then no more announces, whatever the time, with no host action. The probe goes
+    /// The announce accounting with a hub that has never answered: one announce at connect, two
+    /// early repairs, two later ones (ruling R52: later repairs on any hub until two in a row go
+    /// unanswered), then no more announces, whatever the time, with no host action. The probe goes
     /// on asking: 5, 10 and 20 minutes after each unanswered one, then every 30 minutes (each wait
     /// counted from the end of the 15 s window).
-    @Test func withoutAnEchoEverTheNodeReannouncesTwiceThenOnlyAsksAtTheBackoff() async {
+    @Test func withoutAnEchoEverTheNodeReannouncesFourTimesThenOnlyAsksAtTheBackoff() async {
         let node = Node()
         await node.connect(hub)
         await node.register()
@@ -241,13 +242,17 @@ private final class Node {
         #expect(node.probes(on: hub).count == 2)
         await node.advance(1)
         #expect(node.probes(on: hub).count == 3, "5 minutes after the second unanswered probe")
+        await node.advance(15)                                   // 495 s
+        #expect(node.announces(on: hub).count == 4, "a later repair")
         // 10 minutes after its window (495 s): 1095 s.
-        await node.advance(614)
+        await node.advance(599)
         #expect(node.probes(on: hub).count == 3)
         await node.advance(1)
         #expect(node.probes(on: hub).count == 4, "then 10 minutes")
+        await node.advance(15)                                   // 1110 s
+        #expect(node.announces(on: hub).count == 5, "the second later repair")
         // 20 minutes after 1110 s: 2310 s.
-        await node.advance(1214)
+        await node.advance(1199)
         #expect(node.probes(on: hub).count == 4)
         await node.advance(1)
         #expect(node.probes(on: hub).count == 5, "then 20 minutes")
@@ -259,9 +264,9 @@ private final class Node {
         await node.advance(1815)
         #expect(node.probes(on: hub).count == 7, "and again 30 minutes later")
         await node.advance(36_000)
-        #expect(node.announces(on: hub).count == 3, "never a third repair: this hub never answered")
-        #expect(node.store.state.announceProbes[hub]?.repairs == 2)
-        #expect(node.store.state.echoingHubs.isEmpty)
+        #expect(node.announces(on: hub).count == 5, "never a fifth repair: two later ones went unanswered")
+        #expect(node.store.state.announceProbes[hub]?.repairs == 4)
+        #expect(node.store.state.unansweredLaterRepairs[hub] == 2)
     }
 
     /// The echo to the second probe ends the repairs as well: one repair, then the steady state.
@@ -299,18 +304,17 @@ private final class Node {
         await node.advance(1)                                    // 175 s: the new connection's probe
         #expect(node.probes(on: hub).count == 2)
         await node.advance(3600)
-        #expect(node.announces(on: hub).count == 4, "one repair before, two on the new connection")
+        #expect(node.announces(on: hub).count == 5, "one repair before; on the new connection one early (the budget allows two per 30 minutes), then two later ones (R52)")
         // The old connection's one, then the new one's at 175, 265, 580, 1195 and 2410 s.
         #expect(node.probes(on: hub).count == 6)
-        #expect(node.store.state.announceProbes[hub]?.repairs == 2)
+        #expect(node.store.state.announceProbes[hub]?.repairs == 3)
     }
 
     /// A `.connect` on a slot that is already online redials without an `interfaceDisconnected`
     /// (`TransportEndpoint` reports a disconnect only for `.disconnect` and a dropped socket), so a
     /// second `interfaceConnected` arrives for the same id. It is a new connection to the hub: it is
-    /// probed, even though the old connection's probe had finished. The hub answered the old
-    /// connection's probe, so on the new one a probe it leaves unanswered after the two early repairs
-    /// is repaired too (`State.echoingHubs`, kept across reconnects).
+    /// probed, even though the old connection's probe had finished. On the new one a probe left
+    /// unanswered after the two early repairs is repaired too (the later rule, any hub, ruling R52).
     @Test func aSecondConnectWithoutADisconnectStillProbesTheNewConnection() async {
         let node = Node()
         await node.connect(hub)
@@ -325,9 +329,9 @@ private final class Node {
         #expect(node.probes(on: hub).count == 1)
         await node.advance(1)                                    // 152 s
         #expect(node.probes(on: hub).count == 2, "the new connection is checked")
-        #expect(node.store.state.echoingHubs == [hub])
+        #expect(node.store.state.unansweredLaterRepairs[hub] == nil, "the answer left nothing unanswered")
         // Repairs at 167 and 257 s; the next probe 5 minutes after 257 s (557 s), unanswered at
-        // 572 s, is repaired too: this hub has answered before.
+        // 572 s, is repaired too: the later rule.
         await node.advance(420)                                  // 572 s
         #expect(node.probes(on: hub).count == 4)
         #expect(node.announces(on: hub).count == 4, "registration + three repairs on the new connection")
@@ -351,10 +355,10 @@ private final class Node {
         await node.advance(1)                                    // 175 s: the new connection's probe
         #expect(node.probes(on: hub).count == 2)
         await node.advance(3600)
-        #expect(node.announces(on: hub).count == 4, "one repair before, two on the new connection")
+        #expect(node.announces(on: hub).count == 5, "one repair before; on the new connection one early (the budget allows two per 30 minutes), then two later ones (R52)")
         // The old connection's one, then the new one's at 175, 265, 580, 1195 and 2410 s.
         #expect(node.probes(on: hub).count == 6)
-        #expect(node.store.state.announceProbes[hub]?.repairs == 2)
+        #expect(node.store.state.announceProbes[hub]?.repairs == 3)
         #expect(node.store.state.announceProbes[hub]?.silentProbes == 5)
         #expect(node.store.state.announceProbes[hub]?.phase == .waiting)
     }
@@ -373,7 +377,7 @@ private final class Node {
         await node.advance(1)
         #expect(node.probes(on: hub).count == 1, "one probe, not one per connect")
         await node.advance(3600)
-        #expect(node.announces(on: hub).count == 3)
+        #expect(node.announces(on: hub).count == 5, "two early and two later repairs (R52)")
         #expect(node.probes(on: hub).count == 5, "75, 165, 480, 1095 and 2310 s: one connection's schedule")
     }
 
@@ -584,7 +588,7 @@ private final class Node {
         await node.advance(15)
         #expect(node.announces(on: hub).count == 4, "host announce + second (last) repair")
         await node.advance(3600)                              // 3840 s
-        #expect(node.announces(on: hub).count == 4)
+        #expect(node.announces(on: hub).count == 6, "then two later repairs (R52), at 555 and 1170 s")
         #expect(node.probes(on: hub).count == 5, "then the backoff: 540, 1155 and 2370 s")
     }
 
@@ -631,7 +635,7 @@ private final class Node {
         await node.store.send(.endpoint(.transport(.interfaceDisconnected(hub))))
         await node.advance(36_000)
         #expect(node.probes(on: hub).count == 3)
-        #expect(node.announces(on: hub).count == 3)
+        #expect(node.announces(on: hub).count == 4, "two early repairs and one later (R52), at 495 s; none after the disconnect")
         #expect(node.store.state.announceProbes.isEmpty)
     }
 
@@ -647,7 +651,7 @@ private final class Node {
         await node.register()
         await node.advance(3600)
         #expect(node.probes(on: hub).count == 5)
-        #expect(node.announces(on: hub).count == 3)
+        #expect(node.announces(on: hub).count == 5, "two early and two later repairs (R52)")
         for id in [lan, InterfaceID("ble:peer"), InterfaceID("tcp-server:accepted")] {
             #expect(node.probes(on: id).isEmpty)
             #expect(node.announces(on: id).count == 1, "only the registration announce")

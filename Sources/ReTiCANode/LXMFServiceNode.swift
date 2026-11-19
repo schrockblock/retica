@@ -93,6 +93,9 @@ public struct LXMFServiceNode {
         /// reconnects. Bound: one entry per probed interface id, each at most 2 dates, pruned at
         /// every read.
         public internal(set) var nodeRepairsAt: [InterfaceID: [Date]] = [:]
+        /// The node probe's later repairs that went unanswered in a row on each interface, since its
+        /// hub last answered (ruling R52; see `NodeProbe`). Bound: one entry per probed interface id.
+        public internal(set) var nodeUnansweredLaterRepairs: [InterfaceID: Int] = [:]
         /// Stamped propagation entries addressed to us whose PN stamp validated, which `deliverOwn`
         /// delivered (or tried to) and never stored. The packet path's stamp pre-scan treats a
         /// byte-identical replay of one as it treats a stored entry: already validated, so no
@@ -205,26 +208,34 @@ public struct LXMFServiceNode {
     static func seconds(_ d: Duration) -> TimeInterval { LXMFNode.seconds(d) }
 
     /// Verify, then repair, for the propagation destination: whether the hub on one outbound TCP
-    /// client interface knows this node. As the delivery destination's first phase
-    /// (`LXMFNode.AnnounceProbe`): `LXMFNode.announceProbeDelay` (75 s) after the interface
-    /// connects in node mode, a path request for our own propagation destination on that interface;
-    /// a hub that holds a path answers with its cached announce (RNS 1.6 Transport.py:3809-3871,
-    /// reported as `ownAnnounceEchoed`) and the probe is done for the connection; no answer within
-    /// `LXMFNode.announceEchoWindow` (15 s): announce there (full); the first repair is checked 75 s
-    /// later, the second is not. Repairs are budgeted per interface id across reconnects: at most
-    /// `LXMFNode.maxRepairAnnounces` (2) in any 30 minutes (`State.nodeRepairsAt`); a silent probe
-    /// with no budget ends the probe for the connection. No later backoff phase and no quiet
-    /// refresh for the node destination (they are the delivery probe's, not shared code); the
-    /// six-hour announce (`nodeAnnounceInterval`) and the next connect's announce (once 30 minutes
-    /// have passed) are its backstops.
+    /// client interface knows this node, by the delivery probe's rules until the hub answers
+    /// (`LXMFNode.AnnounceProbe`). `LXMFNode.announceProbeDelay` (75 s) after the interface connects
+    /// in node mode, a path request for our own propagation destination on that interface; a hub that
+    /// holds a path answers with its cached announce (RNS 1.6 Transport.py:3809-3871, reported as
+    /// `ownAnnounceEchoed`) and the probe is done for the connection. No answer within
+    /// `LXMFNode.announceEchoWindow` (15 s): a repair (a full announce there) when allowed, and the
+    /// next probe after `LXMFNode.nextProbeDelay` (75 s after an early repair, then 5, 10, 20 and
+    /// every 30 minutes). Early repairs: the first 2 of a connection, budgeted to 2 in any 30
+    /// minutes per interface (`State.nodeRepairsAt`, review N4). Later repairs (ruling R52): on any
+    /// hub, at least `LXMFNode.minRepairInterval` apart, until `LXMFNode.maxUnansweredLaterRepairs`
+    /// (2) in a row went unanswered (`State.nodeUnansweredLaterRepairs`, per interface, across
+    /// reconnects; an answer re-arms them). No steady state after an answer and no quiet refresh for
+    /// the node destination; the six-hour announce (`nodeAnnounceInterval`) and the next connect's
+    /// announce (once 30 minutes have passed) are its backstops.
     ///
     /// Bounds: one entry and one timer (`CancelID.nodeProbe`) per connected TCP client interface,
-    /// ended on disconnect, stop and node mode off; per connection at most 2 path requests and 2
-    /// repairs, and per interface at most 2 repairs in any 30 minutes.
+    /// ended on disconnect, stop and node mode off; path requests at least 5 minutes apart after the
+    /// first two of a connection; repairs at most 2 early per 30 minutes per interface, and 2 later
+    /// per interface until the hub answers.
     public struct NodeProbe: Equatable, Sendable {
         public enum Phase: Equatable, Sendable { case waiting, awaitingEcho, done }
         public internal(set) var phase: Phase
+        /// Repairs sent on this connection.
         public internal(set) var repairs: Int
+        /// Probes on this connection that went unanswered (`LXMFNode.nextProbeDelay`).
+        public internal(set) var silentProbes: Int = 0
+        /// When the last repair on this connection went out (`LXMFNode.minRepairInterval`).
+        public internal(set) var lastRepairAt: Date? = nil
     }
 
     /// How often a node in node mode announces its propagation destination again, on every
@@ -679,9 +690,9 @@ public struct LXMFServiceNode {
             }
 
             /// The one timer of an interface's `NodeProbe`: the wait before asking.
-            func nodeProbeTimer(_ id: InterfaceID) -> Effect<Action> {
+            func nodeProbeTimer(_ id: InterfaceID, after delay: Duration = LXMFNode.announceProbeDelay) -> Effect<Action> {
                 .run { send in
-                    try await clock.sleep(for: LXMFNode.announceProbeDelay)
+                    try await clock.sleep(for: delay)
                     await send(.nodeProbeDue(id))
                 }
                 .cancellable(id: CancelID.nodeProbe(id), cancelInFlight: true)
@@ -871,9 +882,10 @@ public struct LXMFServiceNode {
 
             case let .client(.endpoint(.transport(.delegate(.ownAnnounceEchoed(hash, id))))):
                 // The hub on `id` holds a path to our propagation destination: nothing more on
-                // this connection.
-                guard hash == state.client.propagationDestinationHash, var probe = state.nodeProbes[id],
-                      probe.phase != .done else { return .none }
+                // this connection, and later repairs on this interface are re-armed.
+                guard hash == state.client.propagationDestinationHash else { return .none }
+                state.nodeUnansweredLaterRepairs[id] = nil
+                guard var probe = state.nodeProbes[id], probe.phase != .done else { return .none }
                 probe.phase = .done
                 state.nodeProbes[id] = probe
                 return .cancel(id: CancelID.nodeProbe(id))
@@ -893,29 +905,37 @@ public struct LXMFServiceNode {
                     .cancellable(id: CancelID.nodeProbe(id), cancelInFlight: true))
 
             case let .nodeProbeWindowElapsed(id):
-                // No answer: announce there again, and check the first repair (75 s later) but not
-                // the second. Repairs are budgeted per interface across reconnects: at most
-                // `LXMFNode.maxRepairAnnounces` (2) in any 30 minutes (`nodeRepairsAt`), so an uplink
-                // that reconnects often to a hub that answers no path requests is not announced to
-                // twice per connection (review N4). Without budget: nothing more on this connection.
+                // No answer: the delivery probe's rules (`NodeProbe`). An early repair when the
+                // connection's two are not spent and the interface's budget allows (at most 2 in any
+                // 30 minutes, `nodeRepairsAt`, review N4); otherwise a later repair on any hub
+                // (ruling R52), at least `LXMFNode.minRepairInterval` after the last, until
+                // `LXMFNode.maxUnansweredLaterRepairs` in a row went unanswered
+                // (`nodeUnansweredLaterRepairs`, per interface, across reconnects). Then ask again
+                // after `LXMFNode.nextProbeDelay`, for as long as the interface stays connected.
                 guard var probe = state.nodeProbes[id], probe.phase == .awaitingEcho, state.nodeModeEnabled,
                       let hash = state.client.propagationDestinationHash else { return .none }
                 let now = date.now
+                probe.silentProbes += 1
                 let recent = LXMFNode.recentEarlyRepairs(state.nodeRepairsAt[id], now: now)
-                guard recent.count < LXMFNode.maxRepairAnnounces else {
-                    state.nodeRepairsAt[id] = recent
-                    probe.phase = .done
-                    state.nodeProbes[id] = probe
-                    return .none
+                let spaced = probe.lastRepairAt.map { abs(now.timeIntervalSince($0)) >= LXMFNode.minRepairInterval } ?? true
+                let early = probe.repairs < LXMFNode.maxRepairAnnounces && recent.count < LXMFNode.maxRepairAnnounces
+                let unanswered = state.nodeUnansweredLaterRepairs[id] ?? 0
+                let later = !early && spaced && unanswered < LXMFNode.maxUnansweredLaterRepairs
+                state.nodeRepairsAt[id] = early ? recent + [now] : recent
+                if later { state.nodeUnansweredLaterRepairs[id] = unanswered + 1 }
+                if early || later {
+                    probe.repairs += 1
+                    probe.lastRepairAt = now
                 }
-                state.nodeRepairsAt[id] = recent + [now]
-                probe.repairs += 1
-                probe.phase = probe.repairs < LXMFNode.maxRepairAnnounces ? .waiting : .done
+                probe.phase = .waiting
                 state.nodeProbes[id] = probe
-                let repair: Effect<Action> = .send(.client(.endpoint(.announceOn(
-                    interface: id, destinationHash: hash, appData: pnAnnounceAppData(state, nodeState: true)))))
-                guard probe.phase == .waiting else { return repair }
-                return .merge(repair, nodeProbeTimer(id))
+                let delay = LXMFNode.nextProbeDelay(after: LXMFNode.AnnounceProbe(
+                    phase: .waiting, repairs: probe.repairs, silentProbes: probe.silentProbes))
+                let next = nodeProbeTimer(id, after: delay)
+                guard early || later else { return next }
+                return .merge(.send(.client(.endpoint(.announceOn(
+                    interface: id, destinationHash: hash, appData: pnAnnounceAppData(state, nodeState: true))))),
+                    next)
 
             case .nodeAnnounceTick:
                 guard state.nodeModeEnabled, let hash = state.client.propagationDestinationHash else { return .none }

@@ -251,7 +251,9 @@ import ComposableArchitecture
     /// A client behind a hub that answers no path requests, its uplink reconnecting every 200 s for
     /// an hour (its host announces nothing on reconnect). The probe's early repairs are budgeted per
     /// interface: at most two in any 30 minutes, not two per connection (36 in the hour before).
-    @Test func aClientReconnectingEvery200sToAHubThatNeverAnswersSendsAtMostFourRepairsAnHour() async {
+    /// With the budget spent, the later phase (ruling R52) adds its two unanswered repairs, per
+    /// interface for the life of the process: 4 early + 2 later = 6 in the hour.
+    @Test func aClientReconnectingEvery200sToAHubThatNeverAnswersSendsSixRepairsAnHour() async {
         let world = MessagingWorld()
         let alice = world.messenger("alice", on: [.uplink], reconnectingUplinks: true, announcesOnReconnect: false)
         let relay = world.relay()
@@ -264,16 +266,17 @@ import ComposableArchitecture
             await world.advance(seconds: 200, step: 10)
         }
         let repairs = world.announcesSent(by: alice).full - before
-        #expect(repairs == 4, "\(repairs) full announces in the hour")
+        #expect(repairs == 6, "\(repairs) full announces in the hour")
         await world.shutDown()
     }
 
     /// The same for a propagation node: its uplink reconnects every 200 s for an hour behind a hub
     /// that answers no path requests (the review's probe wrote 37 full announces). Its connect
-    /// announces once per 30 minutes, its probe repairs at most twice per 30 minutes per interface
-    /// (bound 6 an hour). Here: the connect 30 minutes after launch (1) and the repairs of the first
-    /// connection and of the one 30 minutes later (4): 5.
-    @Test func aNodeReconnectingEvery200sToAHubThatNeverAnswersAnnouncesFiveTimesAnHour() async {
+    /// announces once per 30 minutes, its probe's early repairs at most twice per 30 minutes per
+    /// interface, and its later phase (ruling R52) twice per interface until an answer. Here: the
+    /// connect 30 minutes after launch (1), the early repairs of the first connection and of the one
+    /// 30 minutes later (4), and the two later repairs in between (2): 7.
+    @Test func aNodeReconnectingEvery200sToAHubThatNeverAnswersAnnouncesSevenTimesAnHour() async {
         let world = MessagingWorld()
         let node = world.propagationHost("node", on: [.uplink], reconnectingUplinks: true)
         let relay = world.relay()
@@ -286,7 +289,7 @@ import ComposableArchitecture
             await world.advance(seconds: 200, step: 10)
         }
         let written = world.announcesWritten(by: node.port, of: node.address, since: start)
-        #expect(written == 5, "\(written) full announces in the hour")
+        #expect(written == 7, "\(written) full announces in the hour")
         await world.shutDown()
     }
 
@@ -335,11 +338,12 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    /// The bound on that: a hub that has never answered a probe in this process (one that answers
-    /// no path requests at all) gets the connection's two repairs and no more, however long the
+    /// The bound on that: a hub that never answers a probe (one that answers no path requests at
+    /// all) gets the connection's two early repairs and two later ones (ruling R52: two later repairs
+    /// that go unanswered, per interface, then none until an answer), and no more, however long the
     /// phone stays connected. The probe itself keeps asking: 75 s after the announce, 75 s after the
     /// first repair, then 5, 10 and 20 minutes after each unanswered one, then every 30 minutes.
-    @Test func aHubThatNeverAnswersAProbeGetsExactlyTwoRepairsInThreeHours() async {
+    @Test func aHubThatNeverAnswersAProbeGetsExactlyFourRepairsInThreeHoursAndNoMoreInADay() async {
         let world = MessagingWorld()
         let alice = world.messenger("alice", on: [.uplink])
         let relay = world.relay()
@@ -349,10 +353,41 @@ import ComposableArchitecture
         let launch = world.announcesSent(by: alice).full
         #expect(launch == 1)
         await world.advance(seconds: 3 * 3600, step: 5)
-        #expect(world.announcesSent(by: alice).full == launch + 2, "exactly two repairs")
-        #expect(alice.store.state.announceProbes[alice.relaySlotID]?.repairs == 2)
+        // Repairs at 90 and 180 s (early), 495 and 1110 s (later).
+        #expect(world.announcesSent(by: alice).full == launch + 4, "two early and two later repairs")
+        #expect(alice.store.state.announceProbes[alice.relaySlotID]?.repairs == 4)
         // Probes at 75, 165, 480, 1095, 2310, 4125, 5940, 7755 and 9570 s.
         #expect(world.probesSent(by: alice) == 9, "the probe keeps asking")
+        await world.advance(seconds: 21 * 3600, step: 600)
+        #expect(world.announcesSent(by: alice).full == launch + 4, "and no more in a day")
+        await world.shutDown()
+    }
+
+    /// Ruling R52, from the app's integration run: the hub restarts 60 s after our launch, before it
+    /// ever answered a probe of ours, and is deaf for 200 s, past both early repairs. The later
+    /// phase repairs it although it has never answered (two later repairs per interface until an
+    /// answer): both phones are reachable within ten minutes of the hub hearing again, with no
+    /// further reconnect.
+    @Test func aHubThatRestartsBeforeItEverAnsweredAndStaysDeafIsStillRepairedByTheLaterPhase() async {
+        let world = MessagingWorld()
+        let (alice, bob, relay) = await world.pair(on: .throughRelay, reconnectingUplinks: true)
+        await world.advance(seconds: 55, step: 5)                 // 60 s after launch, before the probe
+        #expect(alice.store.state.announceProbes[alice.relaySlotID]?.echoed == false)
+        _ = await world.restartRelay(relay!)
+        world.hubIsDeaf(to: alice.port, forSeconds: 200)
+        world.hubIsDeaf(to: bob.port, forSeconds: 200)
+        await world.advance(seconds: 200, step: 5)
+        for phone in [alice, bob] {
+            #expect(world.hubPath(for: phone) == nil, "the hub heard \(phone.name) after all")
+        }
+        let back = await world.advance(upTo: 600, until: {
+            world.hubPath(for: alice) != nil && world.hubPath(for: bob) != nil
+        })
+        #expect(back, "not reachable within ten minutes of the hub hearing again")
+        let text = alice.text(.tiny, to: bob)
+        let hash = await alice.send(text, to: bob)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: hash).isEmpty })
+        #expect(alice.outcomes(of: hash) == [.confirmed(hash)])
         await world.shutDown()
     }
 
@@ -367,7 +402,7 @@ import ComposableArchitecture
         await relay.comeOnline()
         await alice.comeOnline()
         await world.advance(seconds: 240, step: 5)
-        #expect(alice.store.state.echoingHubs == [alice.relaySlotID])
+        #expect(alice.store.state.announceProbes[alice.relaySlotID]?.echoed == true)
         let before = world.announcesSent(by: alice).full
         world.hubAnswersNoPathRequests(relay)
         await world.advance(seconds: 24 * 3600, step: 600)
