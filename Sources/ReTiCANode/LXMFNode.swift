@@ -127,6 +127,32 @@ public struct LXMFNode {
         /// and when the delivery destination is deregistered.
         public internal(set) var announceProbes: [InterfaceID: AnnounceProbe] = [:]
 
+        // --- The announce governor (see `LXMFNode.fullAnnounceMinInterval`) ---
+
+        /// Interfaces on which the host allows QUIET delivery announces (`.setQuietAnnouncesAllowed`).
+        /// Empty by default: every announce is full. Kept across reconnects and `.endpoint(.stop)`;
+        /// the host sets it at launch, before `.registerDelivery`.
+        public internal(set) var quietAnnouncesAllowed: Set<InterfaceID> = []
+        /// When a FULL delivery announce last went out on each interface: read from the frames
+        /// Transport transmits, so it covers registration, `.announceDelivery`, a governed full
+        /// announce and a probe repair alike. Restorable (`.rehydrateLastFullAnnounces`): the host
+        /// persists it, keyed by `InterfaceID.rawValue`, so a relaunch does not re-flood. Entries
+        /// older than `fullAnnounceMinInterval` are pruned whenever one is written.
+        public internal(set) var lastFullAnnounce: [InterfaceID: Date] = [:]
+        /// The content (`LXMFNode.announceContentDigest`: display name, stamp cost and ratchet
+        /// public key) of the full announce in `lastFullAnnounce`, per interface. Persist and restore
+        /// it with `lastFullAnnounce`.
+        public internal(set) var lastFullAnnounceContent: [InterfaceID: Data] = [:]
+        /// The newest emission second (the announce's own timestamp, 1 s resolution) of any delivery
+        /// announce of ours this process put on the air or asked Transport for. A hub drops an
+        /// announce whose second is not newer than the one it holds, so a governed announce is never
+        /// sent in this second: it is deferred to the next.
+        var lastDeliveryAnnounceSecond: UInt64?
+        /// Governed announces waiting for the next second, by interface; `true` = a probe repair
+        /// (always full). One entry and one timer per interface; cleared at `.endpoint(.stop)` and
+        /// deregistration.
+        var deferredAnnounces: [InterfaceID: Bool] = [:]
+
         /// The route Transport held for a destination when a link to it last failed PATH-shaped
         /// (`.noPath`, `.pathStale`, `.establishmentTimedOut`). While Transport still holds exactly
         /// this route, the router's path requests are not answered from Transport's table (see the
@@ -399,7 +425,24 @@ public struct LXMFNode {
         /// (2026-10-16 Meshtastic spec, Contract 4), so a node joining a slow link does not
         /// re-broadcast on every other interface too. Same app data and same no-op rule as
         /// `.announceDelivery`; transmits nothing when that interface is not connected.
+        ///
+        /// **Governed** (see `LXMFNode.fullAnnounceMinInterval`): FULL or QUIET by the governor's
+        /// rule, and deferred to the next wall-clock second when a delivery announce of ours already
+        /// went out in this one.
         case announceDeliveryOnInterface(InterfaceID)
+        /// Allow (`true`) or forbid quiet delivery announces on one interface. Default: forbidden,
+        /// so every announce there is full. Allow it only for a hub that binds a client to the
+        /// socket a path-response announce arrived on (a reference RNS 1.6 hub; rns-push only when
+        /// its `/register` answer advertises `binds_path_responses`). State only.
+        case setQuietAnnouncesAllowed(InterfaceID, Bool)
+        /// Restore `lastFullAnnounce` and `lastFullAnnounceContent` from what the host saved, so a
+        /// relaunch inside `fullAnnounceMinInterval` does not flood again. Send it at launch BEFORE
+        /// `.registerDelivery` (whose announce is governed). An interface is restored only with both
+        /// a time and a content; a time that is not finite, is in the future, or is
+        /// `fullAnnounceMinInterval` or more old is dropped; a live entry at least as recent is kept.
+        case rehydrateLastFullAnnounces(at: [InterfaceID: Date], content: [InterfaceID: Data])
+        /// Internal: the second a governed announce on this interface was deferred to has come.
+        case deferredAnnounceDue(InterfaceID)
         /// Build and send a message. With `State.issueTickets` on it carries a stamp ticket for its
         /// recipient when reference `generate_ticket` would include one (so does `.sendViaPropagation`).
         case send(destinationHash: Data, title: Data, content: Data, method: LXMFRouter.DeliveryMethod)
@@ -734,6 +777,65 @@ public struct LXMFNode {
         /// The one timer of an interface's `AnnounceProbe`: the wait before the probe, or the window
         /// after it.
         case announceProbe(InterfaceID)
+        /// The wait of a governed announce deferred to the next second (`State.deferredAnnounces`).
+        case deferredAnnounce(InterfaceID)
+    }
+
+    /// The announce governor: whether an UNPROMPTED delivery announce on one interface is FULL
+    /// (an ordinary announce, which hubs flood network-wide) or QUIET (the same signed announce
+    /// with context PATH_RESPONSE, which only the hub on that interface uses: it re-points its path
+    /// at the socket it arrived on, and does not pass it on). A phone that reconnects often thus
+    /// floods at most one announce per interface per `fullAnnounceMinInterval`, while its hub
+    /// always knows which socket it is on.
+    ///
+    /// Unprompted: the registration announce, `.announceDeliveryOnInterface` (the host's reconnect
+    /// announce) and the probe's repair. `.announceDelivery` (the host's explicit announce: a tap,
+    /// a name change, the ten-hour ticker) is always full, on every interface. The rule, per
+    /// interface:
+    ///  0. FULL unless the host allowed quiet announces there (`.setQuietAnnouncesAllowed`).
+    ///  1. FULL when no full announce went out there (in this process, or restored by
+    ///     `.rehydrateLastFullAnnounces`), when the last one is `fullAnnounceMinInterval` or more
+    ///     old (or dated in the future), when the content (`announceContentDigest`) changed since
+    ///     it, or when ratchets are on and the ring is empty (a quiet announce would carry no
+    ///     ratchet: it never rotates).
+    ///  2. Otherwise QUIET.
+    ///  3. A probe repair is always FULL (the hub does not know us), and counts as that
+    ///     interface's last full announce, as every full announce does.
+    /// Keyed by `InterfaceID`. A TCP slot keeps its id across reconnects, and ReTiCAMsgr names a
+    /// slot `tcp:<host>:<port>` (`NodeEntry.interfaceID`), so a node re-pointed at another host is
+    /// a new interface and gets a full announce.
+    ///
+    /// Same second: an announce's emission time has one-second resolution, and a hub drops one not
+    /// newer than the one it holds (ReTiCA `Transport.shouldReplace`; RNS 1.6 likewise). A governed
+    /// announce asked for in a second in which one of ours already went out waits for the next.
+    public static let fullAnnounceMinInterval: Duration = .seconds(30 * 60)
+
+    /// The content of our delivery announce that peers act on: its app data (display name, stamp
+    /// cost) and the ratchet public key it carries, hashed. Nil before `registerDelivery`.
+    public static func announceContentDigest(_ state: State) -> Data? {
+        guard let hash = state.deliveryDestinationHash else { return nil }
+        let ratchet = state.endpoint.transport.ownRatchets[hash]
+        var bytes = LXMFAnnounceData.pack(displayName: state.displayName, stampCost: state.deliveryStampCost,
+                                          ratchet: ratchet != nil)
+        if let key = ratchet?.ring.first.flatMap({ Identity.ratchetPublicKey(privateKey: $0) }) {
+            bytes.append(0x01)
+            bytes.append(key)
+        } else {
+            bytes.append(0x00)
+        }
+        return Crypto.fullHash(bytes)
+    }
+
+    /// Whether the governor sends an unprompted delivery announce on `id` QUIET now (rules 0-2).
+    static func announcesQuietly(_ state: State, on id: InterfaceID, now: Date) -> Bool {
+        guard state.quietAnnouncesAllowed.contains(id),
+              let hash = state.deliveryDestinationHash,
+              let last = state.lastFullAnnounce[id],
+              let content = state.lastFullAnnounceContent[id] else { return false }
+        if let own = state.endpoint.transport.ownRatchets[hash], own.ring.isEmpty { return false }
+        let age = now.timeIntervalSince(last)
+        guard age >= 0, age < Double(fullAnnounceMinInterval.components.seconds) else { return false }
+        return content == announceContentDigest(state)
     }
 
     /// Verify, then repair: whether the hub on one outbound TCP client interface heard our delivery
@@ -977,11 +1079,12 @@ public struct LXMFNode {
                 // returns `msgpack.packb(peer_data)` for every registered delivery destination, even
                 // when display_name and stamp_cost are both None. The nil-checks on those fields
                 // control only the *contents* of the packed list, never whether to emit one.
-                let appData = deliveryAnnounceAppData(state)
                 // LXMF 1.3.0 announces a link cost of 3.25 on its delivery destination
                 // (LXMRouter.py:422); it is on the wire only when the host stamps announces.
-                return .merge(.send(.endpoint(.registerLocalDestination(d, linkCost: LXMFDelivery.deliveryLinkCost))),
-                              .send(.endpoint(.announce(destinationHash: d.hash, appData: appData))))
+                // The announce is governed per connected interface (`fullAnnounceMinInterval`): a
+                // relaunch inside the interval, with the governor's memory restored, is quiet.
+                return .concatenate(.send(.endpoint(.registerLocalDestination(d, linkCost: LXMFDelivery.deliveryLinkCost))),
+                                    governedRegistrationAnnounce(&state))
 
             case let .setDisplayName(name, stampCost):
                 // Setter only — see the action's declaration for why the broadcast is a separate
@@ -1037,15 +1140,39 @@ public struct LXMFNode {
                 // No-op when registerDelivery was never called (deliveryDestinationHash nil).
                 guard let hash = state.deliveryDestinationHash else { return .none }
                 let appData = deliveryAnnounceAppData(state)
+                // Explicit: always full, on every interface, at once (not governed).
+                noteDeliveryAnnounceSecond(&state, UInt64(max(0, transportDate.now.timeIntervalSince1970)))
                 // The probe checks the latest announce: its wait restarts, its repair count does not.
                 return .merge(.send(.endpoint(.announce(destinationHash: hash, appData: appData))),
                               armAnnounceProbes(&state, Array(state.endpoint.transport.interfaces.keys)))
 
             case let .announceDeliveryOnInterface(interfaceID):
-                guard let hash = state.deliveryDestinationHash else { return .none }
-                let appData = deliveryAnnounceAppData(state)
-                return .merge(.send(.endpoint(.announceOn(interface: interfaceID, destinationHash: hash, appData: appData))),
+                guard state.deliveryDestinationHash != nil else { return .none }
+                return .merge(governedAnnounce(&state, on: interfaceID, repair: false),
                               armAnnounceProbes(&state, [interfaceID]))
+
+            case let .setQuietAnnouncesAllowed(id, allowed):
+                if allowed { state.quietAnnouncesAllowed.insert(id) } else { state.quietAnnouncesAllowed.remove(id) }
+                return .none
+
+            case let .rehydrateLastFullAnnounces(at, content):
+                let now = transportDate.now
+                let interval = Double(LXMFNode.fullAnnounceMinInterval.components.seconds)
+                for (id, when) in at {
+                    guard let digest = content[id], when.timeIntervalSinceReferenceDate.isFinite,
+                          when <= now, now.timeIntervalSince(when) < interval else { continue }
+                    if let live = state.lastFullAnnounce[id], live >= when { continue }
+                    state.lastFullAnnounce[id] = when
+                    state.lastFullAnnounceContent[id] = digest
+                }
+                return .none
+
+            case let .deferredAnnounceDue(id):
+                // The next second has come: send without checking the second again (a clock that
+                // does not advance would otherwise defer it for ever).
+                guard let repair = state.deferredAnnounces.removeValue(forKey: id),
+                      state.deliveryDestinationHash != nil else { return .none }
+                return emitGovernedAnnounce(&state, on: id, repair: repair)
 
             case let .send(destinationHash, title, content, method):
                 // The ticket field is part of the hashed, signed payload, so it is chosen before the
@@ -1964,11 +2091,18 @@ public struct LXMFNode {
                 return endAnnounceProbes(&state, [id])
 
             case .endpoint(.stop):
-                return endAnnounceProbes(&state, Array(state.announceProbes.keys))
+                return .merge(endAnnounceProbes(&state, Array(state.announceProbes.keys)),
+                              endDeferredAnnounces(&state))
 
             case let .endpoint(.transport(.deregisterLocalDestination(hash))):
                 guard hash == state.deliveryDestinationHash else { return .none }
-                return endAnnounceProbes(&state, Array(state.announceProbes.keys))
+                return .merge(endAnnounceProbes(&state, Array(state.announceProbes.keys)),
+                              endDeferredAnnounces(&state))
+
+            // --- The governor's memory: what actually went on the air ---
+            case let .endpoint(.transport(.delegate(.transmit(id, raw)))):
+                recordTransmittedAnnounce(&state, on: id, raw)
+                return .none
 
             case let .announceProbeDue(id):
                 guard var probe = state.announceProbes[id], probe.phase == .waiting,
@@ -1996,7 +2130,7 @@ public struct LXMFNode {
                 // No answer: the hub does not know us. Announce again there, and check that one too,
                 // up to `maxRepairAnnounces` times; after the last, nothing more on this connection.
                 guard var probe = state.announceProbes[id], probe.phase == .awaitingEcho,
-                      let delivery = state.deliveryDestinationHash else { return .none }
+                      state.deliveryDestinationHash != nil else { return .none }
                 guard probe.repairs < LXMFNode.maxRepairAnnounces else {
                     probe.phase = .done
                     state.announceProbes[id] = probe
@@ -2004,8 +2138,9 @@ public struct LXMFNode {
                 }
                 probe.repairs += 1
                 state.announceProbes[id] = probe
-                let repair = Effect<Action>.send(.endpoint(.announceOn(interface: id, destinationHash: delivery,
-                                                                         appData: deliveryAnnounceAppData(state))))
+                // Always full (governor rule 3): the hub does not know us. Never in a second one of
+                // ours already went out in.
+                let repair = governedAnnounce(&state, on: id, repair: true)
                 guard probe.repairs < LXMFNode.maxRepairAnnounces else {
                     state.announceProbes[id]?.phase = .done
                     return repair
@@ -2045,6 +2180,93 @@ public struct LXMFNode {
         let ratchet = state.deliveryDestinationHash.map { state.endpoint.transport.ownRatchets[$0] != nil } ?? false
         return LXMFAnnounceData.pack(displayName: state.displayName, stampCost: state.deliveryStampCost,
                                      ratchet: ratchet)
+    }
+
+    // MARK: The announce governor (`fullAnnounceMinInterval`)
+
+    private func nowSecond() -> UInt64 { UInt64(max(0, transportDate.now.timeIntervalSince1970)) }
+
+    private func noteDeliveryAnnounceSecond(_ state: inout State, _ second: UInt64) {
+        state.lastDeliveryAnnounceSecond = max(state.lastDeliveryAnnounceSecond ?? 0, second)
+    }
+
+    /// One unprompted delivery announce on `id`: at once, or, when one of ours already went out in
+    /// this wall-clock second, at the start of the next (a hub would drop it otherwise). A second
+    /// request while one waits joins it (a repair makes it full).
+    private func governedAnnounce(_ state: inout State, on id: InterfaceID, repair: Bool) -> Effect<Action> {
+        let now = transportDate.now
+        if let pending = state.deferredAnnounces[id] {
+            state.deferredAnnounces[id] = pending || repair
+            return .none
+        }
+        guard let last = state.lastDeliveryAnnounceSecond, nowSecond() <= last else {
+            return emitGovernedAnnounce(&state, on: id, repair: repair)
+        }
+        // Until the next second begins; at most 1 s (a clock that went backwards cannot be waited out).
+        let wait = min(1, max(0.001, Double(last) + 1 - now.timeIntervalSince1970))
+        state.deferredAnnounces[id] = repair
+        return .run { [clock] send in
+            try await clock.sleep(for: .milliseconds(Int((wait * 1000).rounded(.up))))
+            await send(.deferredAnnounceDue(id))
+        }
+        .cancellable(id: CancelID.deferredAnnounce(id))
+    }
+
+    /// Send the governed announce on `id` now: full or quiet by the rule (`fullAnnounceMinInterval`).
+    private func emitGovernedAnnounce(_ state: inout State, on id: InterfaceID, repair: Bool) -> Effect<Action> {
+        guard let hash = state.deliveryDestinationHash else { return .none }
+        let quiet = !repair && LXMFNode.announcesQuietly(state, on: id, now: transportDate.now)
+        noteDeliveryAnnounceSecond(&state, nowSecond())
+        return .send(.endpoint(.announceOn(interface: id, destinationHash: hash,
+                                           appData: deliveryAnnounceAppData(state), quiet: quiet)))
+    }
+
+    /// The registration announce, governed on each connected interface. When every one of them gets
+    /// a full announce now, it is the one broadcast it always was; with no interface connected, too
+    /// (it sends nothing, but Transport records the app data and rotates the ratchet as before).
+    private func governedRegistrationAnnounce(_ state: inout State) -> Effect<Action> {
+        guard let hash = state.deliveryDestinationHash else { return .none }
+        let ids = state.endpoint.transport.interfaces.keys.sorted { $0.rawValue < $1.rawValue }
+        let now = transportDate.now
+        let sameSecond = state.lastDeliveryAnnounceSecond.map { nowSecond() <= $0 } ?? false
+        let allFull = !sameSecond && !ids.contains { LXMFNode.announcesQuietly(state, on: $0, now: now) }
+        guard !allFull, !ids.isEmpty else {
+            noteDeliveryAnnounceSecond(&state, nowSecond())
+            return .send(.endpoint(.announce(destinationHash: hash, appData: deliveryAnnounceAppData(state))))
+        }
+        // One batch: the same-second rule is about announces before it, not between its interfaces
+        // (the broadcast above puts one emission second on all of them too).
+        if sameSecond { return .merge(ids.map { governedAnnounce(&state, on: $0, repair: false) }) }
+        return .merge(ids.map { emitGovernedAnnounce(&state, on: $0, repair: false) })
+    }
+
+    private func endDeferredAnnounces(_ state: inout State) -> Effect<Action> {
+        let ids = Array(state.deferredAnnounces.keys)
+        state.deferredAnnounces = [:]
+        return .merge(ids.map { .cancel(id: CancelID.deferredAnnounce($0)) })
+    }
+
+    /// Note a delivery announce of ours that Transport hands an interface: its emission second, and,
+    /// for a full one (context NONE), that interface's `lastFullAnnounce` and content. Read from the
+    /// frame, so every source counts (registration, explicit, governed, repair, a stamped announce
+    /// released later); a local path response counts for the second only.
+    private func recordTransmittedAnnounce(_ state: inout State, on id: InterfaceID, _ raw: Data) {
+        guard let delivery = state.deliveryDestinationHash, let flags = raw.first,
+              flags & 0b11 == PacketType.announce.rawValue,
+              let packet = Packet(raw: raw), packet.packetType == .announce, packet.destinationHash == delivery,
+              packet.payload.count >= 84 else { return }
+        // Payload: public key (64), name hash (10), random hash (10: 5 random, then the emission
+        // time, big-endian seconds).
+        let emitted = packet.payload.dropFirst(79).prefix(5).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        noteDeliveryAnnounceSecond(&state, emitted)
+        guard packet.context != .pathResponse, let content = LXMFNode.announceContentDigest(state) else { return }
+        let now = transportDate.now
+        let interval = Double(LXMFNode.fullAnnounceMinInterval.components.seconds)
+        var at = state.lastFullAnnounce.filter { now.timeIntervalSince($0.value) < interval }
+        at[id] = now
+        state.lastFullAnnounceContent = state.lastFullAnnounceContent.filter { at[$0.key] != nil }
+        state.lastFullAnnounceContent[id] = content
+        state.lastFullAnnounce = at
     }
 
     /// Start, or restart, the wait before asking the hub on `id` whether it heard our delivery

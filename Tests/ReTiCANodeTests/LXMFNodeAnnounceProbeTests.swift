@@ -45,14 +45,21 @@ private final class Node {
     init() {
         let draws = LockIsolated<UInt64>(0)
         let clock = clock
+        let epoch = clock.now
         let sent = LockIsolated<[Recording.Sent]>([])
         self.sent = sent
+        // Wall time follows the test clock: the governor never sends an unprompted announce in the
+        // same wall-clock second as the previous one, so a frozen date would defer every repair.
+        let now = DateGenerator {
+            let d = epoch.duration(to: clock.now).components
+            return Date(timeIntervalSince1970: 1_700_000_000 + Double(d.seconds) + Double(d.attoseconds) / 1e18)
+        }
         store = TestStore(initialState: LXMFNode.State(identity: identity, endpoint: TransportEndpoint.State())) {
             Recording(sent: sent)
         } withDependencies: {
             $0.continuousClock = clock
-            $0.date = .constant(Date(timeIntervalSince1970: 1_700_000_000))
-            $0.transportDate = .constant(Date(timeIntervalSince1970: 1_700_000_000))
+            $0.date = now
+            $0.transportDate = now
             $0.uuid = .incrementing
             // A different byte string on every draw, so every path request carries its own tag.
             $0.randomBytes = RandomBytesGenerator { count in

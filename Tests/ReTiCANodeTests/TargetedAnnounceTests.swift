@@ -61,11 +61,15 @@ private func routerWithTwoInterfaces() async -> (TestStoreOf<Transport>, Destina
     }
 
     @Test func announceDeliveryOnInterfaceGoesOutOnlyThatInterface() async {
+        // The registration's announce and this one in different wall-clock seconds: a governed
+        // announce in the same second as the previous one waits for the next.
+        let wallClock = LockIsolated(Date(timeIntervalSince1970: 1700000000.5))
         let store = TestStore(initialState: LXMFNode.State(identity: Identity(), endpoint: TransportEndpoint.State())) {
             LXMFNode()
         } withDependencies: {
             $0.continuousClock = TestClock()
             $0.date = .constant(Date(timeIntervalSince1970: 1700000000.5))
+            $0.transportDate = DateGenerator { wallClock.value }
             $0.uuid = .incrementing
         }
         store.exhaustivity = .off
@@ -73,10 +77,17 @@ private func routerWithTwoInterfaces() async -> (TestStoreOf<Transport>, Destina
         await store.send(.endpoint(.transport(.interfaceConnected(i2, .tcp))))
         await store.send(.registerDelivery)                       // announces on both; skipped below
         await store.skipReceivedActions(strict: false)
+        wallClock.setValue(Date(timeIntervalSince1970: 1700000001.5))
         store.exhaustivity = .on
-        await store.send(.announceDeliveryOnInterface(i1))
+        await store.send(.announceDeliveryOnInterface(i1)) {
+            $0.lastDeliveryAnnounceSecond = 1700000001
+        }
         await store.receive { if case let .endpoint(.announceOn(id, _, _, _)) = $0 { return id == i1 }; return false }
         await store.receive { if case let .endpoint(.transport(.announce(_, _, id, _))) = $0 { return id == i1 }; return false }
-        await store.receive { if case let .endpoint(.transport(.delegate(.transmit(id, _)))) = $0 { return id == i1 }; return false }
+        // The governor's memory: a full announce went out on i1 (and only there) at this time.
+        await store.receive({ if case let .endpoint(.transport(.delegate(.transmit(id, _)))) = $0 { return id == i1 }; return false }) {
+            $0.lastFullAnnounce[i1] = Date(timeIntervalSince1970: 1700000001.5)
+            $0.lastFullAnnounceContent[i1] = LXMFNode.announceContentDigest($0)
+        }
     }
 }

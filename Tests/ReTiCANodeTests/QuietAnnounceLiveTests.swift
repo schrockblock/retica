@@ -160,14 +160,21 @@ private struct QuietHarness {
     enum Action { case node(LXMFNode.Action) }
     /// Plaintexts of single packets that reached our delivery destination.
     let received: LockIsolated<[String]>
+    /// A host like ReTiCAMsgr with quiet announces allowed on the uplink: it announces on every
+    /// reconnect, and the library's governor picks full or quiet.
+    var governed = false
 
     var body: some ReducerOf<Self> {
         Scope(state: \.node, action: \.node) { LXMFNode() }
         Reduce { state, action in
             guard case let .node(a) = action else { return .none }
-            if case .endpoint(.transport(.interfaceConnected)) = a, state.node.deliveryDestinationHash == nil {
-                return .concatenate(.send(.node(.setDisplayName("ReTiCA", stampCost: nil))),
-                                    .send(.node(.registerDelivery)))
+            if case let .endpoint(.transport(.interfaceConnected(id, _))) = a {
+                if state.node.deliveryDestinationHash == nil {
+                    return .concatenate(governed ? .send(.node(.setQuietAnnouncesAllowed(id, true))) : .none,
+                                        .send(.node(.setDisplayName("ReTiCA", stampCost: nil))),
+                                        .send(.node(.registerDelivery)))
+                }
+                if governed { return .send(.node(.announceDeliveryOnInterface(id))) }
             }
             if case let .endpoint(.delegate(.messageReceived(destination, plaintext, _, _))) = a,
                destination == state.node.deliveryDestinationHash {
@@ -254,6 +261,64 @@ private struct QuietHarness {
         #expect(heard?.distinct == 1, "the observer must hear our full announce only, not the quiet one. \(hub.diagnosis)")
         #expect(heard?.pathResponses == 0, "no PATH_RESPONSE frame reaches the observer. \(hub.diagnosis)")
         #expect(heard?.handlerCalls == 1, "the observer's path-response-receiving handler ran once. \(hub.diagnosis)")
+    }
+
+    /// The same claims through the library's announce governor (`LXMFNode.fullAnnounceMinInterval`):
+    /// the host allows quiet announces on the uplink and announces on every reconnect, as ReTiCAMsgr
+    /// does. Nothing is built by hand: the reconnect announce the governor sends is quiet, points the
+    /// hub's path at the new connection, is not flooded, and the observer's packet arrives.
+    @Test func theGovernorsReconnectAnnounceIsQuietRepointsTheHubAndIsNotFlooded() async throws {
+        let hub = try await QuietHub.start()
+        defer { hub.stop() }
+        let received = LockIsolated<[String]>([])
+        let store = Store(initialState: QuietHarness.State(node: LXMFNode.State(
+            identity: Identity(),
+            endpoint: TCPEndpoint.State(host: "127.0.0.1", port: UInt16(hub.port), reconnectOnDrop: true)))) {
+            QuietHarness(received: received, governed: true)
+        } withDependencies: { $0.context = .live }
+        let uplink = InterfaceID("tcp")
+        store.send(.node(.endpoint(.start)))
+        defer { store.send(.node(.endpoint(.stop))) }
+        let registered = await poll(seconds: 30) { store.state.node.deliveryDestinationHash }
+        let address = try #require(registered, "we never registered our delivery destination")
+
+        let firstPath = await poll(seconds: 20) { await hub.path(to: address) }
+        let first = try #require(firstPath, "the hub never learned our launch announce. \(hub.diagnosis)")
+        let heardFull = await poll(seconds: 20) { () -> Bool? in
+            await hub.observerHeard(address)?.distinct == 1 ? true : nil
+        }
+        try #require(heardFull == true, "the observer never heard our launch announce. \(hub.diagnosis)")
+        #expect(store.state.node.lastFullAnnounce[uplink] != nil, "the governor saw its full announce go out")
+
+        store.send(.node(.endpoint(.stop)))
+        let gone = await poll(seconds: 15) { () -> Bool? in
+            guard store.state.node.endpoint.transport.interfaces[uplink] == nil else { return nil }
+            let live = await hub.liveClients()
+            return live.contains(first.iface) ? nil : true
+        }
+        try #require(gone == true, "our first connection never went away. \(hub.diagnosis)")
+        store.send(.node(.endpoint(.start)))     // the host announces on the new connection itself
+
+        let repointed = await poll(seconds: 20) { () -> (iface: Int, online: Bool, hops: Int)? in
+            guard let path = await hub.path(to: address), path.iface != first.iface else { return nil }
+            return path
+        }
+        print("GOVERNED path: first=\(first) after-reconnect=\(String(describing: repointed))")
+        #expect(repointed?.online == true && repointed?.hops == 1,
+                "the governor's reconnect announce must point the hub's path at our new connection. \(hub.diagnosis)")
+
+        let sent = await hub.observerSend(to: address)
+        let arrived = await poll(seconds: 10) { () -> Bool? in
+            guard let sent else { return false }
+            return received.value.contains(sent) ? true : nil
+        }
+        #expect(sent != nil && arrived == true, "the observer's packet never reached us. \(hub.diagnosis)")
+
+        try await Task.sleep(for: .seconds(12))
+        let heard = await hub.observerHeard(address)
+        print("GOVERNED observer: \(String(describing: heard)) received=\(received.value)")
+        #expect(heard?.distinct == 1, "the reconnect announce must not be flooded. \(hub.diagnosis)")
+        #expect(heard?.pathResponses == 0, "no PATH_RESPONSE frame reaches the observer. \(hub.diagnosis)")
     }
 }
 
