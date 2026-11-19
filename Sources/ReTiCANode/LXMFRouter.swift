@@ -101,7 +101,10 @@ public struct LXMFRouter {
         /// Another sync is wanted once the running one ends: the app asked while a sync was in
         /// progress (or waiting for its link, or `LXMFNode` held it back during the purge), or our
         /// own close of the node link (a lost proof, a failed upload) cut a sync off. One slot: any
-        /// number of such requests make one sync. Consumed where the running sync ends:
+        /// number of such requests make one sync. Cleared whenever a sync sends its list request
+        /// (`startSync`): that sync answers every request made before it, including those made while
+        /// it waited for its link, so only a request made after the list request went out wants
+        /// another. Consumed where the running sync ends:
         /// `.syncFinished` runs it on the same link instead of closing it; a close that ends the
         /// sync `transferFailed`, or a completed sync's link closing early, runs it on a new link a
         /// retry wait later; any other outcome (`noIdentityReceived`, `noAccess`, the give-up's
@@ -373,7 +376,9 @@ public struct LXMFRouter {
 
         /// A sync is under way: from `pathRequested` up to `responseReceived`. Every other state
         /// (`idle`, `complete` and each failure) is an outcome, and a new sync request may start
-        /// from it. `.syncFromPropagationNode` is a no-op while this holds.
+        /// from it. While this holds (or the sync still waits for its link), `.syncFromPropagationNode`
+        /// does not start or restart a sync: it is remembered in `State.syncWanted` and run once
+        /// when the running sync ends.
         public var isInProgress: Bool {
             rawValue >= PropagationTransferState.pathRequested.rawValue
                 && rawValue < PropagationTransferState.complete.rawValue
@@ -640,6 +645,16 @@ public struct LXMFRouter {
                 } else {
                     acknowledgeSync(&state, failure: nil)
                 }
+            }
+            /// A sync starts on `linkID`: its list request goes out. Every request made before this
+            /// one is answered by it, so a sync wanted meanwhile (`syncWanted`) is satisfied here; only
+            /// a request made after the list request has gone out wants another. The one place a
+            /// list request is sent: a request on an open link, a link-up draining a waiting sync,
+            /// and a wanted sync run at `.syncFinished`.
+            func startSync(_ state: inout State, on linkID: Data) -> Effect<Action> {
+                state.syncWanted = false
+                state.propagationTransferState = .requestSent
+                return .send(.delegate(.requestMessageList(linkID: linkID)))
             }
             /// We are about to close `dest`'s link for a copy's sake (a lost proof, a failed upload). A
             /// sync running on it is cut off by that, through no fault of the node: it is wanted again,
@@ -1284,13 +1299,11 @@ public struct LXMFRouter {
                     return .none
                 }
                 state.syncClosedItsLink = false
-                state.syncWanted = false   // this sync covers it
                 // A new request overwrites any outcome, a sticky failure included
                 // (`request_messages_from_propagation_node`, LXMRouter.py:588-616).
-                if case let .active(linkID) = state.directLinks[pn] {
-                    state.propagationTransferState = .requestSent
-                    return .send(.delegate(.requestMessageList(linkID: linkID)))
-                }
+                if case let .active(linkID) = state.directLinks[pn] { return startSync(&state, on: linkID) }
+                // Waiting for its link, the sync has not asked yet: requests made meanwhile set
+                // `syncWanted` (above), and the link-up's `startSync` answers them all.
                 state.pendingDownloadFromPN = true
                 if state.directLinks[pn] == nil {
                     // Set before `establish`, which may give up at once (a spent budget): the give-up
@@ -1335,11 +1348,7 @@ public struct LXMFRouter {
                       state.propagationTransferState == .complete
                 else { return .none }
                 // A sync the app asked for while this one ran: once, here, on the open link.
-                if state.syncWanted {
-                    state.syncWanted = false
-                    state.propagationTransferState = .requestSent
-                    return .send(.delegate(.requestMessageList(linkID: linkID)))
-                }
+                if state.syncWanted { return startSync(&state, on: linkID) }
                 guard !stampingForNode, !state.hasLinkWork(for: pn), state.pendingPropagatedCopies.isEmpty
                 else { return .none }
                 // Nothing is in flight here (no pending copy), so the orphan effect is empty. The close
@@ -1452,10 +1461,10 @@ public struct LXMFRouter {
                 // left it with no timer while the prior link's stale timer lived on (F5.2). The
                 // cancelInFlight on CancelID.idle(dest) also cancels that stale timer here.
                 effects.append(idleTimer(dest, linkID))
+                // The waiting sync starts; it answers every request made while it waited.
                 if dest == state.outboundPropagationNode, state.pendingDownloadFromPN {
                     state.pendingDownloadFromPN = false
-                    state.propagationTransferState = .requestSent
-                    effects.append(.send(.delegate(.requestMessageList(linkID: linkID))))
+                    effects.append(startSync(&state, on: linkID))
                 }
                 effects.append(cancelPathTimer)
                 return .merge(effects)

@@ -104,6 +104,10 @@ public struct LXMFNode {
         /// `requestSent`). A response or failure carrying another id is not the sync's and is
         /// ignored, so nothing else on the link can be read as a sync answer.
         public var syncRequestIDs: [Data: Data] = [:]
+        /// Links a failed sync request (`.requestFailed`) is tearing down, until their close is
+        /// reported. A sync request in that gap is remembered (`LXMFRouter.State.syncWanted`) rather
+        /// than sent on the closing link, and runs after the close.
+        public var syncLinksClosing: Set<Data> = []
         /// linkID → the destination hash that link terminates on. For an inbound (responder) link this is
         /// OUR local destination; for an outbound link it is the remote one.
         public var linkDestinations: [Data: Data] = [:]
@@ -1319,9 +1323,14 @@ public struct LXMFNode {
                 // new one on the same link, and the purge's answer could be read as the new list's.
                 // The request is remembered as the router remembers one during a running sync
                 // (`LXMFRouter.State.syncWanted`) and runs when the purge is answered (`.syncFinished`)
-                // or after its link closes: messages the node received meanwhile are fetched.
+                // or after its link closes: messages the node received meanwhile are fetched. The same
+                // holds once a failed sync request has torn the link down and its close is not yet
+                // reported (`syncLinksClosing`): sent there, the list request would fail with the link
+                // and the sync end `transferFailed` with nothing to run again; remembered, it runs on
+                // a new link a retry wait after the close.
                 if let pn = state.router.outboundPropagationNode,
-                   case let .active(link) = state.router.directLinks[pn], state.syncPhase[link] == .awaitingPurge {
+                   case let .active(link) = state.router.directLinks[pn],
+                   state.syncPhase[link] == .awaitingPurge || state.syncLinksClosing.contains(link) {
                     state.router.syncWanted = true
                     return .none
                 }
@@ -1600,6 +1609,7 @@ public struct LXMFNode {
                 if let expected = state.syncRequestIDs[linkID], expected != requestID { return .none }
                 state.syncPhase[linkID] = nil
                 state.syncRequestIDs[linkID] = nil
+                state.syncLinksClosing.insert(linkID)
                 return .send(.endpoint(.closeLink(linkID: linkID)))
 
             case let .router(.delegate(.propagationTransferStateChanged(transferState, lastResult))):
@@ -2050,6 +2060,7 @@ public struct LXMFNode {
                 state.inboundProgress[linkID] = nil
                 state.syncPhase[linkID] = nil   // Minor-2: clear leak from a mid-phase sync death
                 state.syncRequestIDs[linkID] = nil
+                state.syncLinksClosing.remove(linkID)
                 guard let dest = state.directLinks.first(where: { $0.value == linkID })?.key else { return .none }
                 state.directLinks[dest] = nil
                 return .send(.router(.linkClosed(destinationHash: dest)))
