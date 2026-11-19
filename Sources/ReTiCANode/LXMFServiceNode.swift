@@ -81,6 +81,13 @@ public struct LXMFServiceNode {
         /// per interface; entries older than the window are dropped whenever it is read; emptied by
         /// `setNodeMode(false)`.
         public internal(set) var propagationAnnouncedAt: [InterfaceID: Date] = [:]
+        /// When a full announce of the propagation destination last went out on each interface
+        /// (read from the frames Transport transmits, and set when a connect decides to announce): a
+        /// connect announces only when this is `LXMFNode.fullAnnounceMinInterval` or more old.
+        /// Bound: one entry per interface; entries that old are dropped at every write.
+        public internal(set) var lastPropagationAnnounce: [InterfaceID: Date] = [:]
+        /// The propagation destination's probe on each connected TCP client interface (`NodeProbe`).
+        public internal(set) var nodeProbes: [InterfaceID: NodeProbe] = [:]
         /// Stamped propagation entries addressed to us whose PN stamp validated, which `deliverOwn`
         /// delivered (or tried to) and never stored. The packet path's stamp pre-scan treats a
         /// byte-identical replay of one as it treats a stored entry: already validated, so no
@@ -152,6 +159,11 @@ public struct LXMFServiceNode {
         /// `nodeAnnounceInterval` has passed: announce the propagation destination again (internal;
         /// sent by the timer `setNodeMode(true)` starts, ignored with node mode off).
         case nodeAnnounceTick
+        /// Internal: a `NodeProbe`'s wait is over; ask the hub on this interface for our own
+        /// propagation destination.
+        case nodeProbeDue(InterfaceID)
+        /// Internal: a `NodeProbe`'s answer window ran out.
+        case nodeProbeWindowElapsed(InterfaceID)
         /// A relaunch: the stored entries (each `lxmf_data ‖ stamp`, as `PropagationStore.Entry.lxmfData`
         /// holds it) and the persisted peers (`Delegate.peersChanged`), in ONE action so the order is
         /// fixed: the entries are ingested first, WITHOUT distribution to peers and without
@@ -179,7 +191,33 @@ public struct LXMFServiceNode {
         }
     }
 
-    enum CancelID: Hashable { case peerSyncJob, nodeAnnounceJob, peeringKey(Data), peerPathGrace(Data), peerLinkStall(Data) }
+    enum CancelID: Hashable {
+        case peerSyncJob, nodeAnnounceJob, peeringKey(Data), peerPathGrace(Data), peerLinkStall(Data)
+        /// The one timer of an interface's `NodeProbe`.
+        case nodeProbe(InterfaceID)
+    }
+
+    static func seconds(_ d: Duration) -> TimeInterval { LXMFNode.seconds(d) }
+
+    /// Verify, then repair, for the propagation destination: whether the hub on one outbound TCP
+    /// client interface knows this node. As the delivery destination's first phase
+    /// (`LXMFNode.AnnounceProbe`): `LXMFNode.announceProbeDelay` (75 s) after the interface
+    /// connects in node mode, a path request for our own propagation destination on that interface;
+    /// a hub that holds a path answers with its cached announce (RNS 1.6 Transport.py:3809-3871,
+    /// reported as `ownAnnounceEchoed`) and the probe is done for the connection; no answer within
+    /// `LXMFNode.announceEchoWindow` (15 s): announce there (full) and check again 75 s later, at
+    /// most `LXMFNode.maxRepairAnnounces` (2) times. No later backoff phase and no quiet refresh
+    /// for the node destination (they are the delivery probe's, not shared code); the six-hour
+    /// announce (`nodeAnnounceInterval`) stays its periodic backstop.
+    ///
+    /// Bounds: one entry and one timer (`CancelID.nodeProbe`) per connected TCP client interface,
+    /// ended on disconnect, stop and node mode off; per connection at most 3 path requests and 2
+    /// repairs.
+    public struct NodeProbe: Equatable, Sendable {
+        public enum Phase: Equatable, Sendable { case waiting, awaitingEcho, done }
+        public internal(set) var phase: Phase
+        public internal(set) var repairs: Int
+    }
 
     /// How often a node in node mode announces its propagation destination again, on every
     /// interface: lxmd's default `[propagation] announce_interval = 360` minutes (LXMF 1.3
@@ -632,6 +670,28 @@ public struct LXMFServiceNode {
                 return state.propagationAnnouncedAt
             }
 
+            /// The one timer of an interface's `NodeProbe`: the wait before asking.
+            func nodeProbeTimer(_ id: InterfaceID) -> Effect<Action> {
+                .run { send in
+                    try await clock.sleep(for: LXMFNode.announceProbeDelay)
+                    await send(.nodeProbeDue(id))
+                }
+                .cancellable(id: CancelID.nodeProbe(id), cancelInFlight: true)
+            }
+
+            /// Start a fresh `NodeProbe` on `id`, only for an outbound TCP client interface
+            /// (`wantsTunnel`), as the delivery probe (`LXMFNode.AnnounceProbe`).
+            func armNodeProbe(_ state: inout State, _ id: InterfaceID) -> Effect<Action> {
+                guard state.client.endpoint.transport.interfaces[id]?.wantsTunnel == true else { return .none }
+                state.nodeProbes[id] = NodeProbe(phase: .waiting, repairs: 0)
+                return nodeProbeTimer(id)
+            }
+
+            func endNodeProbes(_ state: inout State, _ ids: [InterfaceID]) -> Effect<Action> {
+                let ended = ids.filter { state.nodeProbes.removeValue(forKey: $0) != nil }
+                return .merge(ended.map { .cancel(id: CancelID.nodeProbe($0)) })
+            }
+
             func handle(_ state: inout State, _ action: Action) -> Effect<Action> {
             switch action {
             case let .setNodeMode(enabled):
@@ -703,7 +763,8 @@ public struct LXMFServiceNode {
                 state.nodeAnnounceJobRunning = false
                 state.propagationAnnouncedAt = [:]
                 var peering: [Effect<Action>] = [.cancel(id: CancelID.peerSyncJob),
-                                                 .cancel(id: CancelID.nodeAnnounceJob)]
+                                                 .cancel(id: CancelID.nodeAnnounceJob),
+                                                 endNodeProbes(&state, Array(state.nodeProbes.keys))]
                 for peer in state.peerPathWaits.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
                     peering.append(.cancel(id: CancelID.peerPathGrace(peer)))
                 }
@@ -760,13 +821,86 @@ public struct LXMFServiceNode {
             // lxmd.py:489-493, 509-511; RNS TCPClientInterface.reconnect announces nothing); this
             // node does, so a standalone node behind a restarted hub is relearned at once, not up
             // to six hours later. The peer-sync job is not touched.
+            //
+            // Governed and checked, as the delivery destination is (review I1, I2): the connect
+            // announces only when the last announce of the propagation destination there is
+            // `LXMFNode.fullAnnounceMinInterval` (30 min) or more old, so a flapping uplink floods at
+            // most one per 30 minutes; and it always starts a probe (`NodeProbe`), which catches a hub
+            // that was deaf at the connect (rnsd's first minute) or that restarted inside those 30
+            // minutes. The interface is marked either way, so a host enable in reaction to this
+            // connect leaves it out (`connectAnnounceWindow`).
             case let .client(.endpoint(.transport(.interfaceConnected(id, _)))):
                 guard state.nodeModeEnabled, let hash = state.client.propagationDestinationHash,
-                      state.client.endpoint.transport.localDestinations[hash] != nil,
-                      recentConnectAnnounces(&state)[id] == nil else { return .none }
-                state.propagationAnnouncedAt[id] = date.now
-                return .send(.client(.endpoint(.announceOn(interface: id, destinationHash: hash,
-                                                           appData: pnAnnounceAppData(state, nodeState: true)))))
+                      state.client.endpoint.transport.localDestinations[hash] != nil else { return .none }
+                let now = date.now
+                _ = recentConnectAnnounces(&state)
+                state.propagationAnnouncedAt[id] = now
+                let probe = Effect<Action>.concatenate(endNodeProbes(&state, [id]), armNodeProbe(&state, id))
+                let interval = LXMFServiceNode.seconds(LXMFNode.fullAnnounceMinInterval)
+                if let last = state.lastPropagationAnnounce[id], now.timeIntervalSince(last) >= 0,
+                   now.timeIntervalSince(last) < interval { return probe }
+                state.lastPropagationAnnounce[id] = now
+                return .merge(probe, .send(.client(.endpoint(.announceOn(
+                    interface: id, destinationHash: hash, appData: pnAnnounceAppData(state, nodeState: true))))))
+
+            case let .client(.endpoint(.transport(.interfaceDisconnected(id)))):
+                return endNodeProbes(&state, [id])
+
+            case .client(.endpoint(.stop)):
+                return endNodeProbes(&state, Array(state.nodeProbes.keys))
+
+            // What went on the air: the time of each full announce of the propagation destination,
+            // per interface (connect, enable, the six-hour announce, a probe repair alike).
+            case let .client(.endpoint(.transport(.delegate(.transmit(id, raw))))):
+                guard let hash = state.client.propagationDestinationHash, let packet = Packet(raw: raw),
+                      packet.packetType == .announce, packet.destinationHash == hash,
+                      packet.context != .pathResponse else { return .none }
+                let now = date.now
+                let interval = LXMFServiceNode.seconds(LXMFNode.fullAnnounceMinInterval)
+                state.lastPropagationAnnounce = state.lastPropagationAnnounce.filter { now.timeIntervalSince($0.value) < interval }
+                state.lastPropagationAnnounce[id] = now
+                return .none
+
+            case let .client(.endpoint(.transport(.delegate(.ownAnnounceEchoed(hash, id))))):
+                // The hub on `id` holds a path to our propagation destination: nothing more on
+                // this connection.
+                guard hash == state.client.propagationDestinationHash, var probe = state.nodeProbes[id],
+                      probe.phase != .done else { return .none }
+                probe.phase = .done
+                state.nodeProbes[id] = probe
+                return .cancel(id: CancelID.nodeProbe(id))
+
+            case let .nodeProbeDue(id):
+                guard var probe = state.nodeProbes[id], probe.phase == .waiting, state.nodeModeEnabled,
+                      let hash = state.client.propagationDestinationHash,
+                      state.client.endpoint.transport.interfaces[id] != nil else { return .none }
+                probe.phase = .awaitingEcho
+                state.nodeProbes[id] = probe
+                return .merge(
+                    .send(.client(.endpoint(.requestPathOn(interface: id, destinationHash: hash)))),
+                    .run { send in
+                        try await clock.sleep(for: LXMFNode.announceEchoWindow)
+                        await send(.nodeProbeWindowElapsed(id))
+                    }
+                    .cancellable(id: CancelID.nodeProbe(id), cancelInFlight: true))
+
+            case let .nodeProbeWindowElapsed(id):
+                // No answer: announce there again and check that one too, at most
+                // `LXMFNode.maxRepairAnnounces` (2) times per connection; then nothing more on it.
+                guard var probe = state.nodeProbes[id], probe.phase == .awaitingEcho, state.nodeModeEnabled,
+                      let hash = state.client.propagationDestinationHash else { return .none }
+                guard probe.repairs < LXMFNode.maxRepairAnnounces else {
+                    probe.phase = .done
+                    state.nodeProbes[id] = probe
+                    return .none
+                }
+                probe.repairs += 1
+                probe.phase = probe.repairs < LXMFNode.maxRepairAnnounces ? .waiting : .done
+                state.nodeProbes[id] = probe
+                let repair: Effect<Action> = .send(.client(.endpoint(.announceOn(
+                    interface: id, destinationHash: hash, appData: pnAnnounceAppData(state, nodeState: true)))))
+                guard probe.phase == .waiting else { return repair }
+                return .merge(repair, nodeProbeTimer(id))
 
             case .nodeAnnounceTick:
                 guard state.nodeModeEnabled, let hash = state.client.propagationDestinationHash else { return .none }

@@ -372,17 +372,19 @@ import ComposableArchitecture
     }
 
     /// The hub restarts and forgets every route. The phones' hosts announce on their reconnect; the
-    /// node's host (a standalone `LXMFServiceNode`) does not. The library announces the node's
-    /// propagation destination when its interface connects, so the hub relearns the node, and a
-    /// message to a phone that is off is stored there and collected once.
+    /// node's host (a standalone `LXMFServiceNode`) does not. The node announced under 30 minutes
+    /// ago, so its reconnect sends nothing at once; 75 s after it the library asks the hub for a
+    /// path to the node's propagation destination, gets no answer, and announces it there. The hub
+    /// relearns the node within two minutes, and a message to a phone that is off is stored there
+    /// and collected once.
     @Test func afterTheHubRestartsAStandaloneNodeIsRelearnedAndStoresAMessageToAPhoneThatIsOff() async {
         let world = MessagingWorld()
         let (alice, bob, node, relay) = await aStandaloneNodeBehindTheHub(world)
         #expect(world.hubHoldsPath(to: node.address))
 
         _ = await world.restartRelay(relay)
-        await world.advance(seconds: 30, step: 5)
-        #expect(world.hubHoldsPath(to: node.address), "the new hub has not relearned the node")
+        let relearned = await world.advance(upTo: 120, until: { world.hubHoldsPath(to: node.address) })
+        #expect(relearned, "the new hub has not relearned the node")
 
         world.unplug(bob.port)
         let hash = await alice.send("for later", to: bob, fallbackToPropagation: true)
@@ -400,16 +402,79 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    /// Review I1: rnsd drops everything for its first minute after a restart, so an announce at the
+    /// reconnect would be lost. The node's probe (75 s after the connect) and its repair are not:
+    /// the hub knows the node again within five minutes.
+    @Test func aStandaloneNodeIsRelearnedWithinFiveMinutesWhenTheRestartedHubIsDeafForItsFirstMinute() async {
+        let world = MessagingWorld()
+        let (_, _, node, relay) = await aStandaloneNodeBehindTheHub(world)
+        _ = await world.restartRelay(relay)
+        world.hubIsDeaf(to: node.port, forSeconds: 60)
+        let relearned = await world.advance(upTo: 300, until: { world.hubHoldsPath(to: node.address) })
+        #expect(relearned, "the hub did not relearn the node within five minutes")
+        await world.shutDown()
+    }
+
+    /// A node that last announced over 30 minutes ago announces at once when its interface
+    /// connects: the hub knows it again well before the probe would have gone (75 s).
+    @Test func aStandaloneNodeAnnouncesAtOnceOnAConnectThirtyMinutesAfterItsLastAnnounce() async {
+        let world = MessagingWorld()
+        let (_, _, node, relay) = await aStandaloneNodeBehindTheHub(world)
+        await world.advance(seconds: 31 * 60, step: 60)
+        let restartedAt = world.elapsed
+        _ = await world.restartRelay(relay)
+        await world.advance(seconds: 10, step: 5)
+        #expect(world.hubHoldsPath(to: node.address), "no connect announce")
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: restartedAt) == 1)
+        await world.shutDown()
+    }
+
+    /// Review I2: a node whose uplink reconnects every 30 s for ten minutes. A connect announces
+    /// only when the last announce there is 30 minutes old, and a connection this short never
+    /// reaches its probe: the first reconnect (31 minutes after launch) announces, the other 19 send
+    /// nothing. Bound: one connect announce per interface per 30 minutes, plus at most two probe
+    /// repairs per connection.
+    @Test func aNodeWhoseUplinkReconnectsTwentyTimesInTenMinutesAnnouncesOnce() async {
+        let world = MessagingWorld()
+        let (_, _, node, _) = await aStandaloneNodeBehindTheHub(world)
+        await world.advance(seconds: 31 * 60, step: 60)
+        let start = world.elapsed
+        for _ in 0..<20 {
+            world.dropSocket(of: node.port)
+            await world.advance(seconds: 30, step: 5)
+        }
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: start) == 1)
+        #expect(world.hubHoldsPath(to: node.address))
+        await world.shutDown()
+    }
+
     /// The node's host also enables node mode again on every reconnect, as ReTiCAMsgr does for its
-    /// own node mode: the library's connect announce and the host's enable make ONE announce of the
-    /// propagation destination on the new connection, not two.
+    /// own node mode. Over 30 minutes after the last announce: the library's connect announce goes
+    /// out and the host's enable adds none on that interface, ONE announce, not two.
     @Test func aNodeWhoseHostAlsoEnablesNodeModeOnReconnectAnnouncesOncePerConnection() async {
+        let world = MessagingWorld()
+        let (_, _, node, relay) = await aStandaloneNodeBehindTheHub(world, nodeHostReenables: true)
+        await world.advance(seconds: 31 * 60, step: 60)
+        let restartedAt = world.elapsed
+        _ = await world.restartRelay(relay)
+        await world.advance(seconds: 60, step: 5)
+        #expect(world.hubHoldsPath(to: node.address))
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: restartedAt) == 1)
+        await world.shutDown()
+    }
+
+    /// The same host, reconnecting within 30 minutes of the last announce: neither the connect nor
+    /// the host's enable announces on that interface; the probe's repair re-teaches the restarted
+    /// hub, one announce in all.
+    @Test func aNodeWhoseHostAlsoEnablesNodeModeSendsNothingAtAConnectWithinThirtyMinutes() async {
         let world = MessagingWorld()
         let (_, _, node, relay) = await aStandaloneNodeBehindTheHub(world, nodeHostReenables: true)
         let restartedAt = world.elapsed
         _ = await world.restartRelay(relay)
         await world.advance(seconds: 60, step: 5)
-        #expect(world.hubHoldsPath(to: node.address))
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: restartedAt) == 0)
+        let relearned = await world.advance(upTo: 120, until: { world.hubHoldsPath(to: node.address) })
+        #expect(relearned)
         #expect(world.announcesWritten(by: node.port, of: node.address, since: restartedAt) == 1)
         await world.shutDown()
     }

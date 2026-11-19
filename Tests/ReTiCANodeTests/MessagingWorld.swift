@@ -1264,8 +1264,8 @@ extension MessagingWorld {
         relays.first(where: { $0.name == name })?.store.state.learned[destination] != nil
     }
 
-    /// Announces of `destination` (any context) that the node behind `port` wrote to its TCP
-    /// connections, lost frames included, at or after `since`.
+    /// Full announces (context NONE, not path responses) of `destination` that the node behind
+    /// `port` wrote to its TCP connections, lost frames included, at or after `since`.
     func announcesWritten(by port: NetworkPort, of destination: Data, since: Duration = .zero) -> Int {
         var count = 0
         for socket in port.wiring.sockets.values {
@@ -1273,6 +1273,7 @@ extension MessagingWorld {
                 var deframer = HDLCDeframer()
                 for raw in deframer.ingest(frame) {
                     if let packet = Packet(raw: raw), packet.packetType == .announce,
+                       packet.context != .pathResponse,
                        packet.destinationHash == destination { count += 1 }
                 }
             }
