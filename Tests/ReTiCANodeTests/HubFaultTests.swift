@@ -181,6 +181,97 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    // MARK: A standalone propagation node behind a restarted hub
+
+    /// Two phones and a propagation node behind one hub, every uplink redialing after a drop; the
+    /// phones' hosts announce on reconnect, the node's host never sends anything after launch.
+    private func aStandaloneNodeBehindTheHub(_ world: MessagingWorld, nodeHostReenables: Bool = false)
+        async -> (alice: Messenger, bob: Messenger, node: PropagationHost, relay: RelayHub) {
+        let alice = world.messenger("alice", on: [.uplink], ratchets: true, reconnectingUplinks: true)
+        let bob = world.messenger("bob", on: [.uplink], ratchets: true, reconnectingUplinks: true)
+        let node = world.propagationHost("node", on: [.uplink], reconnectingUplinks: true,
+                                         reenablesNodeModeOnReconnect: nodeHostReenables)
+        let relay = world.relay()
+        await relay.comeOnline()
+        await world.bringOnline(alice, bob)
+        await node.comeOnline()
+        await world.advance(seconds: 5)
+        await alice.usePropagationNode(node)
+        await bob.usePropagationNode(node)
+        await world.quiet()
+        return (alice, bob, node, relay)
+    }
+
+    /// The hub restarts and forgets every route. The phones' hosts announce on their reconnect; the
+    /// node's host (a standalone `LXMFServiceNode`) does not. The library announces the node's
+    /// propagation destination when its interface connects, so the hub relearns the node, and a
+    /// message to a phone that is off is stored there and collected once.
+    @Test func afterTheHubRestartsAStandaloneNodeIsRelearnedAndStoresAMessageToAPhoneThatIsOff() async {
+        let world = MessagingWorld()
+        let (alice, bob, node, relay) = await aStandaloneNodeBehindTheHub(world)
+        #expect(world.hubHoldsPath(to: node.address))
+
+        _ = await world.restartRelay(relay)
+        await world.advance(seconds: 30, step: 5)
+        #expect(world.hubHoldsPath(to: node.address), "the new hub has not relearned the node")
+
+        world.unplug(bob.port)
+        let hash = await alice.send("for later", to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 600, until: { !alice.outcomes(of: hash).isEmpty })
+        #expect(alice.outcomes(of: hash) == [.acceptedByPropagationNode(hash)])
+        #expect(node.storedCount == 1)
+
+        world.plug(bob.port)
+        await bob.sync()
+        await world.advance(upTo: 120, until: { !bob.inbox.isEmpty })
+        #expect(bob.inbox.map(\.content) == ["for later"])
+        #expect(bob.inbox.allSatisfy { $0.method == .propagated && $0.validated })
+        await world.advance(seconds: 90, step: 5)
+        #expect(bob.inbox.count == 1)
+        await world.shutDown()
+    }
+
+    /// The node's host also enables node mode again on every reconnect, as ReTiCAMsgr does for its
+    /// own node mode: the library's connect announce and the host's enable make ONE announce of the
+    /// propagation destination on the new connection, not two.
+    @Test func aNodeWhoseHostAlsoEnablesNodeModeOnReconnectAnnouncesOncePerConnection() async {
+        let world = MessagingWorld()
+        let (_, _, node, relay) = await aStandaloneNodeBehindTheHub(world, nodeHostReenables: true)
+        let restartedAt = world.elapsed
+        _ = await world.restartRelay(relay)
+        await world.advance(seconds: 60, step: 5)
+        #expect(world.hubHoldsPath(to: node.address))
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: restartedAt) == 1)
+        await world.shutDown()
+    }
+
+    /// With node mode on and no reconnect, the library re-announces the propagation destination
+    /// every six hours, as lxmd does with its default configuration (`[propagation]
+    /// announce_interval = 360`, lxmd.py:986-989, run by its job loop, :489-493): a hub that lost
+    /// the node without the node's socket dropping relearns it within six hours. Node mode off
+    /// stops it.
+    @Test func aNodeReannouncesEverySixHours() async {
+        let world = MessagingWorld()
+        let node = world.propagationHost("node", on: [.uplink])
+        let relay = world.relay()
+        await relay.comeOnline()
+        await node.comeOnline()
+        let launched = world.elapsed
+        await world.advance(seconds: 6 * 3600 - 60, step: 600)
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: launched) == 1)
+        await world.advance(seconds: 120, step: 5)
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: launched) == 2)
+        await world.advance(seconds: 6 * 3600, step: 600)
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: launched) == 3)
+        // Node mode off: the unpeer announce, then nothing periodic.
+        await node.store.send(.setNodeMode(false))
+        await world.settle()
+        let off = world.elapsed
+        await world.advance(seconds: 7 * 3600, step: 600)
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: off) == 1)
+        await world.shutDown()
+    }
+
     /// The hub swallows everything alice writes for over a minute while her socket and her link to
     /// the node stay up. A short message (one link packet to the node) loses every proof in that
     /// time. Each lost proof is charged once: the link packet's receipt timeout closes the node link

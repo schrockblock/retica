@@ -71,6 +71,16 @@ public struct LXMFServiceNode {
         /// The 24 s peer-sync job is running: set when `setNodeMode(true)` starts it, cleared when
         /// `setNodeMode(false)` cancels it. A redundant enable leaves a running job alone.
         public var peerSyncJobRunning: Bool = false
+        /// The periodic re-announce of the propagation destination (`nodeAnnounceInterval`) is
+        /// running: set when `setNodeMode(true)` starts it, cleared when `setNodeMode(false)` cancels
+        /// it. A redundant enable leaves a running one alone.
+        public var nodeAnnounceJobRunning: Bool = false
+        /// The connect announces of the propagation destination (an interface connecting in node
+        /// mode), by interface: within `connectAnnounceWindow` of one, neither another connect nor an
+        /// enable announces on that interface again (an enable consumes the mark). Bound: one entry
+        /// per interface; entries older than the window are dropped whenever it is read; emptied by
+        /// `setNodeMode(false)`.
+        public internal(set) var propagationAnnouncedAt: [InterfaceID: Date] = [:]
         /// Stamped propagation entries addressed to us whose PN stamp validated, which `deliverOwn`
         /// delivered (or tried to) and never stored. The packet path's stamp pre-scan treats a
         /// byte-identical replay of one as it treats a stored entry: already validated, so no
@@ -139,6 +149,9 @@ public struct LXMFServiceNode {
         case peerPathRequestGraceElapsed(peer: Data)
         /// A sync link saw no sync activity for `peerLinkStallTimeout` (internal).
         case peerLinkStalled(linkID: Data)
+        /// `nodeAnnounceInterval` has passed: announce the propagation destination again (internal;
+        /// sent by the timer `setNodeMode(true)` starts, ignored with node mode off).
+        case nodeAnnounceTick
         /// A relaunch: the stored entries (each `lxmf_data ‖ stamp`, as `PropagationStore.Entry.lxmfData`
         /// holds it) and the persisted peers (`Delegate.peersChanged`), in ONE action so the order is
         /// fixed: the entries are ingested first, WITHOUT distribution to peers and without
@@ -166,7 +179,23 @@ public struct LXMFServiceNode {
         }
     }
 
-    enum CancelID: Hashable { case peerSyncJob, peeringKey(Data), peerPathGrace(Data), peerLinkStall(Data) }
+    enum CancelID: Hashable { case peerSyncJob, nodeAnnounceJob, peeringKey(Data), peerPathGrace(Data), peerLinkStall(Data) }
+
+    /// How often a node in node mode announces its propagation destination again, on every
+    /// interface: lxmd's default `[propagation] announce_interval = 360` minutes (LXMF 1.3
+    /// Utilities/lxmd.py:986-989, the config it writes), sent by its job loop
+    /// (`announce_propagation_node()`, lxmd.py:489-493). `LXMRouter` itself has no periodic node
+    /// announce; lxmd, the daemon a node runs as, does.
+    public static let nodeAnnounceInterval: Duration = .seconds(6 * 3600)
+
+    /// After this node announces its propagation destination on an interface because the interface
+    /// connected, neither another connect nor an enable announces it there again for this long (an
+    /// enable otherwise always re-announces, as reference's does). A host that enables node mode on
+    /// every `interfaceConnected` (ReTiCAMsgr) does so in the same turn as the library's connect
+    /// announce, so one announce goes out per connection, not two. The hub's same-second rule (an announce whose emission second is not newer than the
+    /// one it holds is not adopted) does not cover it alone: the host's enable can fall in the next
+    /// second, and then the second announce is adopted and flooded too.
+    public static let connectAnnounceWindow: TimeInterval = 10
 
     /// How long a sync link may go without sync activity (establishment, the `/offer` going out, its
     /// answer, sender progress on the transfer) before this node closes it: RNS's `Link.STALE_TIME`,
@@ -583,6 +612,26 @@ public struct LXMFServiceNode {
                 }.cancellable(id: CancelID.peerSyncJob, cancelInFlight: true)
             }
 
+            /// The periodic node announce (`nodeAnnounceInterval`).
+            func nodeAnnounceJob() -> Effect<Action> {
+                .run { send in
+                    for await _ in clock.timer(interval: LXMFServiceNode.nodeAnnounceInterval) {
+                        await send(.nodeAnnounceTick)
+                    }
+                }.cancellable(id: CancelID.nodeAnnounceJob, cancelInFlight: true)
+            }
+
+            /// The connect announces made within `connectAnnounceWindow`; older entries are dropped.
+            func recentConnectAnnounces(_ state: inout State) -> [InterfaceID: Date] {
+                let now = date.now
+                let window = LXMFServiceNode.connectAnnounceWindow
+                state.propagationAnnouncedAt = state.propagationAnnouncedAt.filter {
+                    let age = now.timeIntervalSince($0.value)
+                    return age >= 0 && age < window
+                }
+                return state.propagationAnnouncedAt
+            }
+
             func handle(_ state: inout State, _ action: Action) -> Effect<Action> {
             switch action {
             case let .setNodeMode(enabled):
@@ -605,11 +654,16 @@ public struct LXMFServiceNode {
                 // in a crowd, a flapping hub) meant `.peerSyncTick` never fired and nothing was
                 // forwarded to peers. Reference's sync job is its job loop, which enabling never
                 // touches.
+                //
+                // The periodic node announce (`nodeAnnounceInterval`) is started the same way: only
+                // when not already running, so a host enabling on every connect does not push it back.
                 if enabled {
                     state.nodeModeEnabled = true
                     let job: Effect<Action> = state.peerSyncJobRunning ? .none : peerSyncJob()
                     state.peerSyncJobRunning = true
-                    return .merge(.send(.registerPropagation), job,
+                    let announceJob: Effect<Action> = state.nodeAnnounceJobRunning ? .none : nodeAnnounceJob()
+                    state.nodeAnnounceJobRunning = true
+                    return .merge(.send(.registerPropagation), job, announceJob,
                                   run(activateStaticPeers(&state), &state))
                 }
                 // Disabling is idempotent. Without this guard N calls with the mode already off
@@ -646,7 +700,10 @@ public struct LXMFServiceNode {
                 // the table is told here; a link still establishing stays counted in `peerLinkOpens`,
                 // and the table closes it if it establishes later.
                 state.peerSyncJobRunning = false
-                var peering: [Effect<Action>] = [.cancel(id: CancelID.peerSyncJob)]
+                state.nodeAnnounceJobRunning = false
+                state.propagationAnnouncedAt = [:]
+                var peering: [Effect<Action>] = [.cancel(id: CancelID.peerSyncJob),
+                                                 .cancel(id: CancelID.nodeAnnounceJob)]
                 for peer in state.peerPathWaits.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
                     peering.append(.cancel(id: CancelID.peerPathGrace(peer)))
                 }
@@ -676,12 +733,45 @@ public struct LXMFServiceNode {
                                           aspects: ["propagation"], identity: state.client.identity)
                 else { return .none }
                 state.client.propagationDestinationHash = d.hash
-                return .merge(
-                    // LXMF 1.3.0's propagation link cost (LXMRouter.py:634), on the wire when stamping.
-                    .send(.client(.endpoint(.registerLocalDestination(d, linkCost: LXMFPropagation.propagationLinkCost)))),
-                    .send(.client(.endpoint(.announce(
-                        destinationHash: d.hash,
-                        appData: pnAnnounceAppData(state, nodeState: true))))))
+                // LXMF 1.3.0's propagation link cost (LXMRouter.py:634), on the wire when stamping.
+                let register: Effect<Action> = .send(.client(.endpoint(.registerLocalDestination(
+                    d, linkCost: LXMFPropagation.propagationLinkCost))))
+                let appData = pnAnnounceAppData(state, nodeState: true)
+                // One broadcast as always (every enable re-announces, as reference's
+                // `enable_propagation` does, LXMRouter.py:780), except on an interface whose connect
+                // announce went out within `connectAnnounceWindow` (the host enabling in reaction to
+                // that connect): that one is left out, once — its mark is consumed.
+                let connected = Array(state.client.endpoint.transport.interfaces.keys)
+                let marked = recentConnectAnnounces(&state)
+                let fresh = connected.filter { marked[$0] == nil }.sorted { $0.rawValue < $1.rawValue }
+                for id in connected { state.propagationAnnouncedAt[id] = nil }
+                if fresh.count == connected.count {
+                    return .merge(register, .send(.client(.endpoint(.announce(destinationHash: d.hash,
+                                                                              appData: appData)))))
+                }
+                return .merge([register] + fresh.map {
+                    .send(.client(.endpoint(.announceOn(interface: $0, destinationHash: d.hash, appData: appData))))
+                })
+
+            // A connect while in node mode: the hub on that interface may not know this node (it
+            // restarted, or this is a new hub). Announce the propagation destination there, unless
+            // it was announced there within `connectAnnounceWindow`. Reference LXMF/lxmd do not
+            // announce on a reconnect (lxmd announces at start and every `announce_interval`,
+            // lxmd.py:489-493, 509-511; RNS TCPClientInterface.reconnect announces nothing); this
+            // node does, so a standalone node behind a restarted hub is relearned at once, not up
+            // to six hours later. The peer-sync job is not touched.
+            case let .client(.endpoint(.transport(.interfaceConnected(id, _)))):
+                guard state.nodeModeEnabled, let hash = state.client.propagationDestinationHash,
+                      state.client.endpoint.transport.localDestinations[hash] != nil,
+                      recentConnectAnnounces(&state)[id] == nil else { return .none }
+                state.propagationAnnouncedAt[id] = date.now
+                return .send(.client(.endpoint(.announceOn(interface: id, destinationHash: hash,
+                                                           appData: pnAnnounceAppData(state, nodeState: true)))))
+
+            case .nodeAnnounceTick:
+                guard state.nodeModeEnabled, let hash = state.client.propagationDestinationHash else { return .none }
+                return .send(.client(.endpoint(.announce(destinationHash: hash,
+                                                         appData: pnAnnounceAppData(state, nodeState: true)))))
 
             // --- Inbound offers (only on the link to the destination we serve) ---
             case let .client(.endpoint(.delegate(.resourceReceived(linkID, data)))):

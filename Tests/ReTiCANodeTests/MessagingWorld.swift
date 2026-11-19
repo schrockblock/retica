@@ -431,19 +431,29 @@ final class MessagingWorld {
     }
 
     /// A node that is also an LXMF propagation node, not yet online. Its stamp cost is low so the
-    /// real proof-of-work for a propagated copy takes no time worth noticing.
-    func propagationHost(_ name: String, on media: Set<Medium> = [.hub]) -> PropagationHost {
-        let port = makePort(name, media, linkLocal: newLinkLocal())
+    /// real proof-of-work for a propagated copy takes no time worth noticing. With
+    /// `reconnectingUplinks`, its sockets redial after a drop (see `dropSocket(of:)`); its host never
+    /// sends anything on a reconnect (a standalone node: node mode is enabled once, at launch).
+    ///
+    /// With `reenablesNodeModeOnReconnect`, the host sends `setNodeMode(true)` on every interface
+    /// that comes up after the first enable, as ReTiCAMsgr does for its own node mode.
+    func propagationHost(_ name: String, on media: Set<Medium> = [.hub],
+                         reconnectingUplinks: Bool = false,
+                         reenablesNodeModeOnReconnect: Bool = false) -> PropagationHost {
+        let port = makePort(name, media, linkLocal: newLinkLocal(), reconnectOnDrop: reconnectingUplinks)
         let identity = Identity()
         let state = LXMFServiceNode.State(identity: identity, endpoint: endpoint(port), targetStampCost: 1)
         let stored = LockIsolated(0)
         let served = LockIsolated(0)
+        let connected = LockIsolated<[InterfaceID]>([])
         let wiring = port.wiring
         let store = TestStore(initialState: state) {
             Tapped(base: LXMFServiceNode()) { action in
                 switch action {
                 case let .delegate(.messagesStored(entries)): stored.withValue { $0 += entries.count }
-                case let .pn(.delegate(.deliverMessages(_, entries))): served.withValue { $0 += entries.count }                default: break
+                case let .pn(.delegate(.deliverMessages(_, entries))): served.withValue { $0 += entries.count }
+                case let .client(.endpoint(.transport(.interfaceConnected(id, _)))): connected.withValue { $0.append(id) }
+                default: break
                 }
             }
         } withDependencies: {
@@ -451,7 +461,8 @@ final class MessagingWorld {
         }
         store.exhaustivity = .off
         let host = PropagationHost(name: name, identity: identity, store: store, port: port,
-                                   stored: stored, served: served, world: self)
+                                   stored: stored, served: served, connected: connected,
+                                   reenablesNodeModeOnReconnect: reenablesNodeModeOnReconnect, world: self)
         propagationHosts.append(host)
         return host
     }
@@ -689,7 +700,18 @@ final class MessagingWorld {
                 announced = true
             }
         }
-        for host in propagationHosts { await host.store.skipReceivedActions(strict: false) }
+        for host in propagationHosts {
+            await host.store.skipReceivedActions(strict: false)
+            // The app's reaction to an interface coming up while its node mode is on.
+            let connected = host.connected.withValue { ids in
+                defer { ids = [] }
+                return ids
+            }
+            guard host.reenablesNodeModeOnReconnect, host.port.online,
+                  host.store.state.nodeModeEnabled, !connected.isEmpty else { continue }
+            await host.store.send(.setNodeMode(true))
+            announced = true
+        }
         for relay in relays { await relay.store.skipReceivedActions(strict: false) }
         return announced
     }
@@ -1207,6 +1229,27 @@ extension MessagingWorld {
 
     func hubPathInterface(for node: Messenger) -> InterfaceID? { hubPath(for: node)?.interface }
 
+    /// Whether the relay named `relay` holds a path to `destination`.
+    func hubHoldsPath(to destination: Data, relay name: String = "relay") -> Bool {
+        relays.first(where: { $0.name == name })?.store.state.learned[destination] != nil
+    }
+
+    /// Announces of `destination` (any context) that the node behind `port` wrote to its TCP
+    /// connections, lost frames included, at or after `since`.
+    func announcesWritten(by port: NetworkPort, of destination: Data, since: Duration = .zero) -> Int {
+        var count = 0
+        for socket in port.wiring.sockets.values {
+            for (frame, at) in socket.out.value where at >= since {
+                var deframer = HDLCDeframer()
+                for raw in deframer.ingest(frame) {
+                    if let packet = Packet(raw: raw), packet.packetType == .announce,
+                       packet.destinationHash == destination { count += 1 }
+                }
+            }
+        }
+        return count
+    }
+
     /// Wall-clock seconds now, as an announce stamps its emission time.
     var nowSecond: UInt64 { UInt64(now.timeIntervalSince1970) }
 
@@ -1297,16 +1340,22 @@ final class PropagationHost {
     let port: NetworkPort
     private let stored: LockIsolated<Int>
     private let served: LockIsolated<Int>
+    /// Interfaces that came up since the world last looked.
+    fileprivate let connected: LockIsolated<[InterfaceID]>
+    fileprivate let reenablesNodeModeOnReconnect: Bool
     private unowned let world: MessagingWorld
 
     fileprivate init(name: String, identity: Identity, store: TestStoreOf<LXMFServiceNode>, port: NetworkPort,
-                     stored: LockIsolated<Int>, served: LockIsolated<Int>, world: MessagingWorld) {
+                     stored: LockIsolated<Int>, served: LockIsolated<Int>, connected: LockIsolated<[InterfaceID]>,
+                     reenablesNodeModeOnReconnect: Bool, world: MessagingWorld) {
         self.name = name
         self.identity = identity
         self.store = store
         self.port = port
         self.stored = stored
         self.served = served
+        self.connected = connected
+        self.reenablesNodeModeOnReconnect = reenablesNodeModeOnReconnect
         self.world = world
     }
 
