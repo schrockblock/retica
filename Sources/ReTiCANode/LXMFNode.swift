@@ -146,13 +146,19 @@ public struct LXMFNode {
         /// across reconnects and stop. Bound: one entry per probed interface id, each at most
         /// `maxRepairAnnounces` dates, pruned at every read.
         public internal(set) var earlyRepairsAt: [InterfaceID: [Date]] = [:]
+        /// When every probe repair (early or later) went out on each interface, within the last 30
+        /// minutes: at most `maxRepairsPerWindow` (4) in any 30 minutes, across reconnects (ruling
+        /// R57). Kept across reconnects and stop. Bound: one entry per probed interface id, each at
+        /// most 4 dates, pruned at every read.
+        public internal(set) var repairsAt: [InterfaceID: [Date]] = [:]
         /// When the router last asked for a link to each destination (`.requestLink`), until the
         /// link is established or fails. Bound: one entry per destination with a link being opened.
         var linkRequestedAt: [Data: Date] = [:]
         /// Per destination, the age of link key searches that ended `.pathStale` with nothing sent,
         /// carried over until it reaches one retry wait (`chargeUnsentLinkSearch`). Bound: one entry
-        /// per destination, each at most `LXMFDelivery.retryWaitSeconds`; cleared when a link to it
-        /// is established.
+        /// per destination with an establishment saga under way, each at most
+        /// `LXMFDelivery.retryWaitSeconds`; cleared when a link to it is established or its saga
+        /// ends (the pruning `Reduce` in `body`).
         var unsentLinkSearchTime: [Data: TimeInterval] = [:]
 
         // --- The announce governor (see `LXMFNode.fullAnnounceMinInterval`) ---
@@ -529,15 +535,18 @@ public struct LXMFNode {
         case peerCostWaitElapsed(destinationHash: Data, requestsLeft: Int)
         /// Hold (`true`) outbound retries for any period in which nothing can carry a message, and
         /// release them (`false`) when something can. ReTiCAMsgr holds whenever no interface is
-        /// connected, from launch, and releases when one connects. While held no attempt is counted
-        /// and nothing is sent, so no message fails or falls back; the release resumes each from
-        /// where it stood: a retry that came due while held goes at once, any other at its original
-        /// time, so holds and releases with no time passing spend no attempt. Packing a propagated
-        /// copy goes on regardless. Spec Amendment A3; see `LXMFRouter.State.held`.
+        /// connected, from launch, and releases when one connects. While held nothing is sent and no
+        /// attempt is counted, so no message fails or falls back; held time counts toward every
+        /// wait, and the release resumes each copy from where it stood: one that came due while held
+        /// goes at once (counted when it, or a link request for it, goes on the wire), any other at
+        /// its original time. So holds and releases with no time passing spend no attempt, and a
+        /// suspension longer than a retry wait costs one. A Resource transfer the closure kills keeps
+        /// its attempt, unless it started while held. Packing a propagated copy goes on regardless.
+        /// Spec Amendment A3; see `LXMFRouter.State.held` and `LXMFRouter.Action.setHold`.
         ///
-        /// **Order matters.** Send `holdOutbound(true)` BEFORE closing the sockets: the hold refunds a
-        /// transfer the closure kills, and defers re-establishing its link, only if it is already in
-        /// place when the resulting `linkClosed` / `resourceFailedOnLink` reach the router.
+        /// Either order works: hold before or after closing the sockets, the same rule counts attempts.
+        /// Closed first, the router re-requests the link at once (counting only copies already due);
+        /// held first, it requests it at the release. ReTiCAMsgr holds after.
         ///
         /// While held every send stays "sending": nothing fails and nothing falls back to the
         /// propagation node, so release as soon as anything can carry a message.
@@ -962,11 +971,12 @@ public struct LXMFNode {
     /// (`CancelID.quietRefresh`), both cancelled on disconnect, stop and deregistration. Path
     /// requests: at most one per `announceProbeDelay` early on, then at least `probeBackoff[0]`
     /// (5 minutes) apart, and one per 30 minutes in the steady state (plus, without quiet consent,
-    /// one timed at `cullProbeDelay` after each full announce). Repair announces: early ones at most
-    /// 2 per connection and 2 per 30 minutes per interface; later ones at most one per
-    /// `minRepairInterval` and at most `maxUnansweredLaterRepairs` (2) per interface since its hub
-    /// last answered. A hub that never answers gets, in the life of the process, 2 later repairs
-    /// plus the budgeted early ones. Quiet
+    /// one timed at `cullProbeDelay` after each full announce). Repair announces: at most
+    /// `maxRepairsPerWindow` (4) of any kind in any 30 minutes per interface (ruling R57); within
+    /// that, early ones at most 2 per connection and 2 per 30 minutes per interface; later ones at
+    /// most one per `minRepairInterval` and at most `maxUnansweredLaterRepairs` (2) per interface
+    /// since its hub last answered. A hub that never answers gets, in the life of the process, 2
+    /// later repairs plus the budgeted early ones. Quiet
     /// announces from the refresh: one per `quietRefreshInterval`, only where the host allows them.
     /// The next `interfaceConnected` for the interface starts a
     /// fresh probe whether or not an `interfaceDisconnected` came before it (a `.connect` on an
@@ -1015,12 +1025,18 @@ public struct LXMFNode {
     /// How long the hub has to answer. Reference's own path request timeout (`PATH_REQUEST_TIMEOUT`,
     /// RNS 1.6 Transport.py:177); a hub answers in about 2 s (see `AnnounceProbe`).
     static let announceEchoWindow: Duration = .seconds(15)
-    /// The early repairs of an interface still inside `fullAnnounceMinInterval` (one dated in the
-    /// future, after a clock step back, is kept: it still counts against the budget).
-    static func recentEarlyRepairs(_ dates: [Date]?, now: Date) -> [Date] {
+    /// The repairs of an interface still inside `fullAnnounceMinInterval` (30 minutes). One dated
+    /// in the future (the clock stepped back) is taken as made now: it still counts, for at most
+    /// one more window, instead of blocking the budget for as long as the step (review M3).
+    static func recentRepairs(_ dates: [Date]?, now: Date) -> [Date] {
         let window = seconds(fullAnnounceMinInterval)
-        return (dates ?? []).filter { now.timeIntervalSince($0) < window }
+        return (dates ?? []).map { min($0, now) }.filter { now.timeIntervalSince($0) < window }
     }
+    /// Probe repairs of any phase, early or later, in any 30 minutes per interface across reconnects
+    /// (ruling R57), for the delivery probe and the node probe alike. Inside it, early repairs keep
+    /// their own 2. This bounds a hub that answers on some connections and not others, whose echoes
+    /// re-arm the later repairs (review M2: 7 full announces in 30 minutes, sustained, before).
+    static let maxRepairsPerWindow = 4
 
     /// Whether a link search that ended with nothing sent, after `age` seconds, keeps the
     /// establishment attempt the router counted for it: the ages of a destination's unsent searches
@@ -1109,6 +1125,18 @@ public struct LXMFNode {
     public var body: some ReducerOf<Self> {
         Scope(state: \.endpoint, action: \.endpoint) { TransportEndpoint() }
         Scope(state: \.router, action: \.router) { LXMFRouter() }
+        // The unsent-search carry belongs to one establishment saga (review M3): once the router has
+        // neither a link under way nor an attempt counted for a destination (given up, or its work
+        // ended by the other leg or a cancel), the carry goes with the saga, so it is not charged
+        // against the first unsent search of a later, unrelated saga. A refund does not end a saga:
+        // the destination is still `.establishing` or parked for its path.
+        Reduce { state, _ in
+            guard !state.unsentLinkSearchTime.isEmpty else { return .none }
+            state.unsentLinkSearchTime = state.unsentLinkSearchTime.filter {
+                state.router.directLinks[$0.key] != nil || state.router.establishAttempts[$0.key] != nil
+            }
+            return .none
+        }
         Reduce { [date] state, action in
             func isServedPropagationLink(_ state: LXMFNode.State, _ linkID: Data) -> Bool {
                 guard let served = state.propagationDestinationHash else { return false }
@@ -2474,19 +2502,25 @@ public struct LXMFNode {
                 // connection); or, by the later rule (ruling R52, any hub, answered before or not),
                 // when the last repair is `minRepairInterval` old and fewer than
                 // `maxUnansweredLaterRepairs` later repairs on this interface went unanswered
-                // (`State.unansweredLaterRepairs`, across reconnects). Then ask again after
-                // `nextProbeDelay`. The probe never stops while the interface is connected.
+                // (`State.unansweredLaterRepairs`, across reconnects). Either kind only within the
+                // combined budget of `maxRepairsPerWindow` (4) in any 30 minutes per interface (R57,
+                // `State.repairsAt`). Then ask again after `nextProbeDelay`. The probe never stops
+                // while the interface is connected.
                 guard var probe = state.announceProbes[id], probe.phase == .awaitingEcho,
                       state.deliveryDestinationHash != nil else { return .none }
                 let now = transportDate.now
                 probe.silentProbes += 1
                 let spaced = probe.lastRepairAt.map { abs(now.timeIntervalSince($0)) >= LXMFNode.minRepairInterval } ?? true
-                let recent = LXMFNode.recentEarlyRepairs(state.earlyRepairsAt[id], now: now)
-                let early = probe.repairs < LXMFNode.maxRepairAnnounces && recent.count < LXMFNode.maxRepairAnnounces
+                let recent = LXMFNode.recentRepairs(state.earlyRepairsAt[id], now: now)
+                let all = LXMFNode.recentRepairs(state.repairsAt[id], now: now)
+                let underCap = all.count < LXMFNode.maxRepairsPerWindow
+                let early = underCap && probe.repairs < LXMFNode.maxRepairAnnounces
+                    && recent.count < LXMFNode.maxRepairAnnounces
                 let unanswered = state.unansweredLaterRepairs[id] ?? 0
-                let later = !early && spaced && unanswered < LXMFNode.maxUnansweredLaterRepairs
+                let later = underCap && !early && spaced && unanswered < LXMFNode.maxUnansweredLaterRepairs
                 let repairs = early || later
                 state.earlyRepairsAt[id] = early ? recent + [now] : recent
+                state.repairsAt[id] = repairs ? all + [now] : all
                 if later { state.unansweredLaterRepairs[id] = unanswered + 1 }
                 if repairs {
                     probe.repairs += 1

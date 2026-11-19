@@ -789,7 +789,8 @@ final class MessagingWorld {
     /// `LXMFNode.announceEchoWindow` (15 s) for the answer. The relay answers at once, but the answer
     /// is carried only at the END of a step, so a step longer than the window taken across a probe
     /// would let the window run out first and make the client repair. A step therefore never
-    /// crosses a client's pending probe: it ends where the earliest one is due (`AnnounceProbe.dueAt`),
+    /// crosses a client's or a propagation node's pending probe: it ends where the earliest one is
+    /// due (`AnnounceProbe.dueAt`, `LXMFServiceNode.NodeProbe.dueAt`),
     /// the network is run, and while any probe awaits its answer the world steps 1 s at a time (the
     /// relay may answer after a short delay of its own). Coarse steps are safe.
     func advance(seconds: Int, step: Int = 1) async {
@@ -809,7 +810,11 @@ final class MessagingWorld {
         let current = now
         let probes = messengers.filter { $0.port.online }.flatMap { Array($0.store.state.announceProbes.values) }
         if probes.contains(where: { $0.phase == .awaitingEcho }) { return 1 }
+        // A propagation node's probe of its own destination (`LXMFServiceNode.NodeProbe`) the same way.
+        let nodeProbes = propagationHosts.filter { $0.port.online }.flatMap { Array($0.store.state.nodeProbes.values) }
+        if nodeProbes.contains(where: { $0.phase == .awaitingEcho }) { return 1 }
         let dues = probes.compactMap { $0.phase == .waiting ? $0.dueAt : nil }
+            + nodeProbes.compactMap { $0.phase == .waiting ? $0.dueAt : nil }
         guard let due = dues.filter({ $0 > current }).min() else { return nil }
         return max(1, Int(due.timeIntervalSince(current).rounded(.up)))
     }
@@ -1318,7 +1323,7 @@ extension MessagingWorld {
     func dropPathResponseAnnounces(at relay: RelayHub) { relay.port.dropsPathResponseAnnounces = true }
 
     /// From now on the relay answers no path request: what it writes as a path response is lost.
-    func hubAnswersNoPathRequests(_ relay: RelayHub) { relay.port.answersNoPathRequests = true }
+    func hubAnswersNoPathRequests(_ relay: RelayHub, _ deaf: Bool = true) { relay.port.answersNoPathRequests = deaf }
 
     /// Path requests for its own delivery destination (the announce probe) that `client` wrote to
     /// its relay connection, lost frames included.

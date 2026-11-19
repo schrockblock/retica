@@ -75,4 +75,27 @@ private func makeNode(_ clock: TestClock<Duration>) -> TestStore<LXMFNode.State,
         #expect(LXMFNode.chargeUnsentLinkSearch(carried: 0, age: 0) == (false, 0))
         #expect(LXMFNode.chargeUnsentLinkSearch(carried: 0, age: 25).counts)
     }
+
+    /// Review M3: the carry belongs to its establishment saga. A destination whose saga is still
+    /// under way (parked for its path) keeps it; one whose saga ended (no link under way, no attempt
+    /// counted: given up, or its work gone) loses it at the next action, so it is not charged
+    /// against the first unsent search of a later saga.
+    @Test func theUnsentSearchCarryEndsWithItsSaga() async {
+        let clock = TestClock()
+        let store = makeNode(clock)
+        let ended = Data(repeating: 0xA1, count: 16)
+        let parked = Data(repeating: 0xA2, count: 16)
+        var state = store.state
+        state.unsentLinkSearchTime = [ended: 8, parked: 8]
+        state.router.directLinks[parked] = .awaitingPath
+        let node = TestStore(initialState: state) { LXMFNode() } withDependencies: {
+            $0.continuousClock = clock
+            $0.date = .constant(Date(timeIntervalSince1970: 1_700_000_000))
+            $0.transportDate = .constant(Date(timeIntervalSince1970: 1_700_000_000))
+            $0.uuid = .incrementing
+        }
+        node.exhaustivity = .off
+        await node.send(.router(.setHold(false)))     // any action
+        #expect(node.state.unsentLinkSearchTime == [parked: 8])
+    }
 }

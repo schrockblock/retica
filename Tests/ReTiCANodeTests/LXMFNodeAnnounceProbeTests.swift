@@ -657,4 +657,16 @@ private final class Node {
             #expect(node.announces(on: id).count == 1, "only the registration announce")
         }
     }
+
+    /// Review M3: after the clock steps back an hour, a repair dated in the future still counts, as
+    /// if made at the first read after the step (each read is written back), for at most one
+    /// 30-minute window; it no longer blocks the budget for the hour and a half.
+    @Test func aRepairDatedInTheFutureCountsForOneWindowAtMost() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let future = now.addingTimeInterval(3600)
+        let kept = LXMFNode.recentRepairs([future], now: now)
+        #expect(kept == [now], "still counts, as made now")
+        #expect(LXMFNode.recentRepairs(kept, now: now.addingTimeInterval(1800)).isEmpty,
+                "gone 30 minutes later")
+    }
 }

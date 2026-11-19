@@ -293,6 +293,84 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    /// The most a running count grew within any 30 minutes, from samples taken every few seconds.
+    private func mostIn30Minutes(_ samples: [(at: Int, count: Int)]) -> Int {
+        var most = 0
+        for (i, start) in samples.enumerated() {
+            for end in samples[i...] where end.at - start.at <= 1800 { most = max(most, end.count - start.count) }
+        }
+        return most
+    }
+
+    /// Ruling R57 (review M2): a hub that answers the probe on every other connection. Each answer
+    /// re-arms the later repairs, so each deaf connection got a fresh one: 7 full announces in 30
+    /// minutes, sustained. One combined budget, at most 4 repairs of any kind in any 30 minutes per
+    /// interface, now bounds it. The client reconnects every 200 s for two hours, its host silent.
+    @Test func aClientWhoseHubAnswersOnEveryOtherConnectionRepairsAtMostFourTimesIn30Minutes() async {
+        let world = MessagingWorld()
+        let alice = world.messenger("alice", on: [.uplink], reconnectingUplinks: true, announcesOnReconnect: false)
+        let relay = world.relay()
+        await relay.comeOnline()
+        await alice.comeOnline()
+        let launch = world.announcesSent(by: alice).full
+        var samples: [(at: Int, count: Int)] = [(0, 0)]
+        for connection in 0..<36 {
+            world.hubAnswersNoPathRequests(relay, connection % 2 == 1)
+            world.dropSocket(of: alice.port)
+            for step in 1...20 {
+                await world.advance(seconds: 10, step: 10)
+                samples.append((connection * 200 + step * 10, world.announcesSent(by: alice).full - launch))
+            }
+        }
+        let most = mostIn30Minutes(samples)
+        #expect(most <= LXMFNode.maxRepairsPerWindow, "\(most) repairs in some 30 minutes")
+        #expect(samples.last!.count >= 8, "the deaf connections are still repaired: \(samples.last!.count)")
+        await world.shutDown()
+    }
+
+    /// The same for a propagation node behind such a hub, reconnecting every 200 s for two hours:
+    /// at most 4 probe repairs in any 30 minutes, plus at most one connect announce (30-minute gate).
+    @Test func aNodeWhoseHubAnswersOnEveryOtherConnectionRepairsAtMostFourTimesIn30Minutes() async {
+        let world = MessagingWorld()
+        let node = world.propagationHost("node", on: [.uplink], reconnectingUplinks: true)
+        let relay = world.relay()
+        await relay.comeOnline()
+        await node.comeOnline()
+        let start = world.elapsed
+        var samples: [(at: Int, count: Int)] = [(0, 0)]
+        for connection in 0..<36 {
+            world.hubAnswersNoPathRequests(relay, connection % 2 == 1)
+            world.dropSocket(of: node.port)
+            for step in 1...20 {
+                await world.advance(seconds: 10, step: 10)
+                samples.append((connection * 200 + step * 10,
+                                world.announcesWritten(by: node.port, of: node.address, since: start)))
+            }
+        }
+        let most = mostIn30Minutes(samples)
+        #expect(most <= LXMFNode.maxRepairsPerWindow + 1, "\(most) full announces in some 30 minutes")
+        await world.shutDown()
+    }
+
+    /// Review M5: node mode enabled on an interface that is already connected (here the standalone
+    /// node's launch: it connects, then enables) starts the probe there, 75 s from the enable, as a
+    /// connect in node mode would. Behind a hub that answers no path requests, the probe's first
+    /// repair goes out 90 s after the enable (before, none in a day: only the six-hour announce).
+    @Test func aNodeEnabledOnAConnectedInterfaceProbesItsHub() async {
+        let world = MessagingWorld()
+        let node = world.propagationHost("node", on: [.uplink])
+        let relay = world.relay()
+        await relay.comeOnline()
+        world.hubAnswersNoPathRequests(relay)
+        let start = world.elapsed
+        await node.comeOnline()
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: start) == 1, "the enable's announce")
+        #expect(node.store.state.nodeProbes.count == 1, "a probe on the connected uplink")
+        await world.advance(seconds: 100, step: 5)
+        #expect(world.announcesWritten(by: node.port, of: node.address, since: start) == 2, "the probe's first repair")
+        await world.shutDown()
+    }
+
     // MARK: A hub deaf past both repairs
 
     /// The hub restarts and then loses everything the phones write for six minutes (a reference

@@ -104,6 +104,7 @@ private func exhaustTheDeliveryCopy(_ store: TestStore<LXMFNode.State, LXMFNode.
         $0.router.establishAttempts[dest] = nil
         $0.router.directLinks[dest] = nil
         $0.router.outboundQueue[dest] = nil
+        $0.unsentLinkSearchTime[dest] = nil      // the saga's carry ends with it (review M3)
     }
     await store.send(probe)                                                  // a deliveryFailed fails here
     store.exhaustivity = .off
