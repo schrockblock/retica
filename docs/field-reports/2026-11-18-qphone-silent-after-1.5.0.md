@@ -1,10 +1,8 @@
 # Field report: Qphone silent after the 1.5.0 install (2026-11-18)
 
-Status: OPEN, narrowed. The diagnostic file arrived (see "The diagnostic file" at the end); it
-was taken after recovery and cannot show the failure. The app's keys and networking work; the two
-stored messages arrived once Qphone was home. H1 versus H3 is undecided because the app was
-probably relaunched by iOS before it recovered. Nothing has been changed on the hub or in code
-because of this report.
+Status: H3 (no network path from where Qphone is) is now the leading explanation, from a second
+diagnostic file taken DURING the failure on 2026-11-19 (see "Second occurrence" at the end). The
+library now times a dial out after 15 s and tries the next one off Wi-Fi. Device-unconfirmed.
 
 For the session that picks this up: read "What to do with the diagnostic file" first.
 
@@ -264,3 +262,27 @@ fallback. Task 6's probe is further evidence for it. Not fixed in this plan; fix
 1.5.1 (12): on iOS the end of the last running hold closes the hub socket unless the app came to the
 foreground meanwhile (`AppDialScenarioTests.aPushWakeEnding…`). The same release went out with
 rns-push 0.2.5 deployed on Gaefu (2026-11-19), so a registered phone's quiet announces bind.
+
+## Second occurrence (2026-11-19, app 1.5.1 (12), file taken 14:27:27Z = 09:27:27 EST)
+
+Same symptom: notifications, nothing in the app. This file was taken while it was happening.
+
+- DIALS, all on Wi-Fi: 08:36:57 launch, `failed(closed by the app)`; 09:26:20 foreground, same;
+  09:27:18 foreground, `connecting(9s)`. SOCKET `connecting`, no interface, delivery not
+  registered (the app registers only at `interfaceConnected`, so this follows from the socket).
+- Hub: Qphone's last connection was 06:28:24 from 192.168.0.214. It pushed ten delivery attempts
+  and one propagated-arrival alert to `ce12ebf7…` at 09:21:27-09:23:14. NO connection of any kind
+  arrived at the three dial times (the only clients then were the all-day unrelated ones), and no
+  extension proof connection either.
+- The hub was reachable from the home LAN by the public name at the time (Mac, 09:35:30). Qphone
+  was not on the home LAN (no ping, not visible to devicectl). So Qphone sat on a Wi-Fi that
+  never completes a TCP connection to port 4242, while APNs still reached it.
+- Library defect this exposed: no connect timeout. A probe (`/tmp/ReTiCA/blackhole-probe.swift`,
+  not committed) dialled an unrouted address: with no timeout NWConnection stayed `.preparing` with
+  no event for 42 s (the "connecting" for ever); with `connectionTimeout = 15` it reported
+  `.waiting(ETIMEDOUT)` at +15.0 s with `currentPath` still on Wi-Fi.
+
+Fix (ReTiCA `TCPConnection`): client dials time out after 15 s; after a dial over Wi-Fi fails
+before connecting, the next dial prohibits Wi-Fi (cellular on a phone), and the one after that may
+use Wi-Fi again (`DialRoute`). The drop reason in DIALS says `next dial avoids Wi-Fi` / `(off
+Wi-Fi)`. Not yet confirmed on a device; it also needs Cellular Data allowed for the app.

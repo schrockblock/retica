@@ -63,6 +63,24 @@ extension DependencyValues {
     }
 }
 
+/// Which network a client dial may use.
+///
+/// A Wi-Fi network that blocks the hub's port (common on work, school and guest networks) still
+/// passes Apple push notifications, so a phone on it shows the alert and never connects (field
+/// report 2026-11-18; Qphone again 2026-11-19, three dials on Wi-Fi, none reached the hub). After a
+/// dial over Wi-Fi fails before connecting, the next dial keeps off Wi-Fi, which on a phone means
+/// cellular; the dial after that may use Wi-Fi again, so a network that comes good is used again.
+/// iOS's own Wi-Fi Assist does not cover this: it reacts to a weak signal, not a blocked port.
+public enum DialRoute: Sendable, Equatable {
+    case any
+    case avoidWiFi
+
+    /// The route for the next dial, given how the last one (on `route`) ended.
+    static func next(after route: DialRoute, connected: Bool, overWiFi: Bool) -> DialRoute {
+        route == .any && !connected && overWiFi ? .avoidWiFi : .any
+    }
+}
+
 #if canImport(Network)
 /// The TCP settings every live socket uses, client and listener alike: reference's keepalive and
 /// user timeout (RNS 1.4.2 Interfaces/TCPInterface.py:84-87, applied at :181-207).
@@ -86,6 +104,24 @@ enum TCPSocketOptions {
         tcp.keepaliveCount = probes
         tcp.connectionDropTime = userTimeout
         return NWParameters(tls: nil, tcp: tcp)
+    }
+
+    /// Seconds a client dial may take to connect. Without it a network that silently drops the SYN
+    /// kept NWConnection in `.preparing` with no event at all, so the interface sat "connecting"
+    /// and never redialled. Reference bounds the first connect too, more tightly
+    /// (`INITIAL_CONNECT_TIMEOUT = 5`, RNS 1.4.1 TCPInterface.py:89); a phone's first connect over
+    /// cellular can take several seconds, so this allows more.
+    static let connectTimeout = 15
+
+    /// A client dial's settings: `parameters()` plus the connect timeout, kept off Wi-Fi when the
+    /// route says so.
+    static func clientParameters(route: DialRoute) -> NWParameters {
+        let parameters = self.parameters()
+        if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.connectionTimeout = connectTimeout
+        }
+        if route == .avoidWiFi { parameters.prohibitedInterfaceTypes = [.wifi] }
+        return parameters
     }
 }
 
@@ -111,9 +147,18 @@ private actor NWConnectionActor {
     /// mocked `TCPConnection` replaces the layer this bug lives in.
     private var generation: UInt64 = 0
 
+    /// The route of the current dial, and the route the next one takes (`DialRoute`). A dial
+    /// that fails before connecting sets `nextRoute`; every other ending leaves it `.any`.
+    private var route: DialRoute = .any
+    private var nextRoute: DialRoute = .any
+    private var connected = false
+
     func start(host: String, port: UInt16, continuation: AsyncStream<TCPEvent>.Continuation) {
         generation &+= 1
         let gen = generation
+        route = nextRoute
+        nextRoute = .any
+        connected = false
         // Tear down any prior connection/stream so a reused actor never leaks a continuation.
         self.continuation?.finish()
         self.connection?.cancel()
@@ -123,7 +168,8 @@ private actor NWConnectionActor {
             self.continuation = nil
             return
         }
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: TCPSocketOptions.parameters())
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort,
+                                using: TCPSocketOptions.clientParameters(route: route))
         self.connection = conn
         conn.stateUpdateHandler = { [weak self] state in
             Task { await self?.handleState(state, generation: gen) }
@@ -137,10 +183,11 @@ private actor NWConnectionActor {
         guard gen == generation else { return }
         switch state {
         case .ready:
+            connected = true
             continuation?.yield(.connected)
             receiveNext(generation: gen)
         case let .failed(error):
-            continuation?.yield(.disconnected(reason: error.localizedDescription))
+            continuation?.yield(.disconnected(reason: endOfDial(error.localizedDescription)))
             continuation?.finish()
         case let .waiting(error):
             // `.waiting` means "cannot connect right now, will keep retrying internally" — it is
@@ -152,13 +199,23 @@ private actor NWConnectionActor {
             // Surfacing it as a drop hands retry to `TCPClientInterface`, which bounds it with
             // `reconnectDelay` — so this fail-fast has a rate limiter rather than becoming a spin.
             // Reference RNS bounds the same case with `INITIAL_CONNECT_TIMEOUT` (TCPInterface.py).
-            continuation?.yield(.disconnected(reason: "waiting: \(error)"))
+            continuation?.yield(.disconnected(reason: endOfDial("waiting: \(error)")))
             continuation?.finish()
         case .cancelled:
             continuation?.finish()
         default:
             break
         }
+    }
+
+    /// Sets the next dial's route from how this one ended and says so in the drop's reason, which
+    /// the app's dial history records.
+    private func endOfDial(_ reason: String) -> String {
+        let overWiFi = connection?.currentPath?.usesInterfaceType(.wifi) ?? false
+        nextRoute = DialRoute.next(after: route, connected: connected, overWiFi: overWiFi)
+        var text = route == .avoidWiFi ? "\(reason) (off Wi-Fi)" : reason
+        if nextRoute == .avoidWiFi { text += "; next dial avoids Wi-Fi" }
+        return text
     }
 
     private func receiveNext(generation gen: UInt64) {
