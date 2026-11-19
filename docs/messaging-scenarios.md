@@ -78,6 +78,7 @@ for the fixes the scenarios themselves found (`6db84d7` onwards), in each fix co
 
 | (this commit) a propagation node re-announces when an interface connects: while node mode is on, `LXMFServiceNode` announces its propagation destination on an interface that connects, and on every interface every six hours (`LXMFServiceNode.nodeAnnounceInterval`, lxmd's default `[propagation] announce_interval = 360`, lxmd.py:986-989, 489-493). An interface announced on within 10 s (`connectAnnounceWindow`) is not announced on again by a connect or an enable, so a host that also enables node mode on every connect (ReTiCAMsgr) sends one announce per connection. The peer-sync job is untouched. Reference LXMF/lxmd do not announce on a reconnect (deliberate addition) | a standalone node (a host that enables node mode once, at launch) behind a hub that restarted was never relearned, so stored-for-pickup fallback failed until the node's process restarted | `HubFaultTests.afterTheHubRestartsAStandaloneNodeIsRelearnedAndStoresAMessageToAPhoneThatIsOff` (the hub has no path to the node without the fix; the message ends `failed`); guards `.aNodeWhoseHostAlsoEnablesNodeModeOnReconnectAnnouncesOncePerConnection` (one announce, not two), `.aNodeReannouncesEverySixHours` (and stops with node mode off) | this commit |
 | (this commit) the announce probe keeps asking after its repairs are spent: after the second unanswered probe of a connection it asks again 5, 10 and 20 minutes after each unanswered one, then every 30 minutes, for as long as the interface stays connected (`LXMFNode.probeBackoff`). Past the connection's two repairs, an unanswered probe is repaired (full) only where the hub has answered a probe of ours before in this process (`State.echoingHubs`, kept across reconnects), at most once per 5 minutes (`minRepairInterval`). One timer per probed interface, cancelled on disconnect | after a hub restart whose Transport took minutes to become ready (deaf past both repairs), a connected device that was not push-registered stayed unreachable until its host's ten-hour announce: the probe had stopped after two unanswered repairs | `HubFaultTests.afterTheHubRestartsDeafPastBothRepairsTheConnectedPhonesAreReachableAgain` (deaf six minutes; both phones reachable within ten minutes of the hub hearing again, on the same connection; fails without the fix); bound `.aHubThatNeverAnswersAProbeGetsExactlyTwoRepairsInThreeHours` (two repairs, nine probes); unit `LXMFNodeAnnounceProbeTests` (`withoutAnEchoEverTheNodeReannouncesTwiceThenOnlyAsksAtTheBackoff`, `laterRepairsAreAtLeastFiveMinutesApartEvenWhenAHostAnnounceHurriesTheProbe`, `aDisconnectStopsTheBackoff`, `aSecondConnectWithoutADisconnectStillProbesTheNewConnection`) | this commit |
+| (this commit) a connected node keeps its hub's path alive: an answered probe puts the probe in a steady state (it asks every 30 minutes, `steadyProbeInterval`; a silence is repaired as in the row above), and where the host allows quiet announces on a probed interface (`.setQuietAnnouncesAllowed`) one QUIET announce goes out there every 90 minutes of connection (`quietRefreshInterval`), never a full one. A reference RNS 1.6 hub forgets a path nothing was routed along 1 h 45 min after its announce (`UNUSED_PATH_LINGER`, Transport.py:228, cull :1145; the "used" mark is set only by routing, :1618, :2387, :2440, :3641, never by answering a path request, :3809-3871); a newer announce, PATH_RESPONSE included, rewrites the entry's time (:2517-2521, :2726; PATH_RESPONSE skips the rate limit, :2584) | a device that stayed connected, was not push-registered and nobody wrote to was forgotten by a plain reference hub 1 h 45 min after its announce, until its host's ten-hour announce (READ, not reproduced against rnsd) | MODELLED cull (`RelayHub.forgetsUnusedPaths`): `HubFaultTests.anIdleClientThatMayAnnounceQuietlyKeepsItsHubPathWithoutAFullAnnounce` (three idle hours, two quiet announces, no full one, still reachable), `.anIdleClientThatMayNotAnnounceQuietlyIsRelearnedWithinThirtyMinutesOfACull` (six idle hours: each cull repaired within 30 minutes by exactly one full announce); both fail without the fix. Unit `LXMFNodeAnnounceProbeTests` (`anEchoWithinTheWindowSendsNothingMoreForThirtyMinutes`, `aSilenceInTheSteadyStateIsRepairedAndProbedAtTheBackoff`, the three quiet-refresh tests) | this commit |
 
 ## Quiet announces (live premise)
 
@@ -147,7 +148,7 @@ behaviour fails the test.
 
 | Documented limit | Test |
 |---|---|
-| A send to a contact after a week in which nobody announced fails when the only hub is ReTiCA's own relay: its route has expired too, and it forwards a path request for an unknown destination only with `recursivePathRequests` (off by default), and does not send the answer of such a search back to the requester. A default reference hub shares the limit: RNS 1.6 searches for an unknown destination only when the asking interface has `recursive_prs` or is in a path-discovering mode (access point, gateway, roaming, internal, or boundary; Transport.py:3778-3783, modes Interface.py:55-56); otherwise, with no local clients, it ignores the request ("Ignoring path request … no path known", Transport.py:3962-3963). A network avoids the limit only because its destinations keep announcing (ReTiCAMsgr does every ten hours): `KeyAgeAndUptimeTests.afterAWeekInWhichPeersReannounceEveryTenHoursASendStillArrives` | `KeyAgeAndUptimeTests.afterAWeekOfTotalSilenceThroughOurOwnRelayASendFails` (asserts `.failed` and an empty inbox) |
+| A send to a contact after a week in which nobody announced fails when the only hub is ReTiCA's own relay: its route has expired too, and it forwards a path request for an unknown destination only with `recursivePathRequests` (off by default), and does not send the answer of such a search back to the requester. A default reference hub shares the limit: RNS 1.6 searches for an unknown destination only when the asking interface has `recursive_prs` or is in a path-discovering mode (access point, gateway, roaming, internal, or boundary; Transport.py:3778-3783, modes Interface.py:55-56); otherwise, with no local clients, it ignores the request ("Ignoring path request … no path known", Transport.py:3962-3963). A network avoids the limit only because its destinations keep announcing (ReTiCAMsgr does every ten hours): `KeyAgeAndUptimeTests.afterAWeekInWhichPeersReannounceEveryTenHoursASendStillArrives`. Since the steady announce probe (rows 7-8 above) a CONNECTED ReTiCA client no longer reaches the limit with no host announcing: its probe finds the relay's expired path within 30 minutes and repairs it, which the relay floods. The limit remains for a destination that is not a connected, probing ReTiCA client; no scenario shows that case now | `KeyAgeAndUptimeTests.afterAWeekWithoutHostAnnouncesThroughOurOwnRelayTheLibrarysRepairLetsASendArrive` (was `afterAWeekOfTotalSilenceThroughOurOwnRelayASendFails`, which asserted `.failed`; now one repair per client after the week, `.confirmed`) |
 | A message stored for pickup survives a silent outage (the hub drops everything the phone writes while its socket and its link to the node stay up) only as long as the node's establishment budget lasts: the reopened link's requests and path requests are lost too, and the sixth step gives up. Measured 2026-11-18, outage counted from the send: a short message (one link packet) survives 85 s and fails at 90 s; a long one (2000 bytes packed, a Resource) survives 90 s and fails at 95 s. Both fail with attempts left, by the budget | `HubFaultTests.aStoredMessageFailsByTheNodesEstablishmentBudgetWhenTheHubSwallowsEverythingForLonger`, short at 90 s and long at 100 s (asserts `.failed`, fewer than `maxAttempts` charged, stored once from before) |
 
 ### Open items, no scenario yet
@@ -166,8 +167,10 @@ behaviour fails the test.
 - The node-side re-arm is narrower than reference's `no_data_for`: only requests (and Resource progress) re-arm a client's inbound link; inbound propagated link packets do not.
 - The direct leg does nothing on its link packet's receipt timeout, where reference tears the link down (LXMRouter.py:3190-3207). A short direct message without fallback, to a recipient who is online but unreachable, is charged only by its retry timer and fails in about 40-50 s.
 
-**Open question, read in reference and NOT reproduced: a reference hub forgets an unused path after
-1 h 45 min.** No test covers this. In RNS 1.6 (`rns-latest`, Transport.py):
+**Read in reference and NOT reproduced: a reference hub forgets an unused path after 1 h 45 min.**
+Now handled by the library (the steady probe and the quiet refresh, history row above) and
+covered against a MODEL of the cull (`RelayHub.forgetsUnusedPaths`); never against a real rnsd. The
+reading, in RNS 1.6 (`rns-latest`, Transport.py):
 
 ```
 228:    UNUSED_PATH_LINGER          = 60*60*1.75   # Linger time for never used paths
@@ -181,11 +184,28 @@ A transport-enabled hub uses `UNUSED_PATH_LINGER` (:451-454; a non-transport ins
 cull (:1145) removes a path still unused 1 h 45 min after that announce (ten times longer on an
 interface below `PATH_SLOW_BITRATE`, :233, :1132; not a TCP link). So a destination nobody has
 routed to through the hub is forgotten 1 h 45 min after its last announce there, and the hub then
-ignores path requests for it (the limit above). A host that re-announces less often than that
-(ReTiCAMsgr: every ten hours) can become unreachable through the hub until its next announce, its
-reconnect, or a repair the announce probe triggers; the probe runs once per connection, shortly after
-it comes up, so it does not cover this. Whether the host's re-announce interval should be shorter
-than 1 h 45 min is open.
+ignores path requests for it (the limit above). A newer announce adopted for the path, context
+PATH_RESPONSE included, rewrites its time (:2517-2521, :2726; the rate limit that can leave the time
+alone, :2714-2724, skips PATH_RESPONSE, :2584), and answering a path request does not mark it used
+(:3809-3871 touch only `Identity._used_destination_data`, Identity.py:354-362).
+
+What the library does now (no host change needed): a connected node whose hub has answered a probe
+asks again every 30 minutes, so after a cull it is unreachable for at most about 30 minutes before
+one full repair; where the host allows quiet announces it sends one quiet announce every 90 minutes
+of connection, so the cull never happens. Limits left open:
+
+- Not reproduced against a real rnsd; the cull is a model (`RelayHub.forgetsUnusedPaths`, the same
+  rule as ReTiCAMsgr's `AppWorld` model). The model sees only the relay's latest announce for a
+  path, so a refresh overtaken by another after the cull time would be missed.
+- The same cull hits, on any hub, the path a SENDER's hub holds to a recipient behind another hub
+  that nobody there has routed to; this one-hub world cannot show that, and neither the probe nor the
+  quiet refresh (both talk only to our own hub) helps there.
+- Without quiet consent each cull costs one full (flooded) announce, about one per 2 h 15 min of
+  idle connection.
+- Only `wantsTunnel` (TCP client) interfaces are probed and refreshed.
+- Harness trap: `MessagingWorld.advance` now stops at each pending probe and steps 1 s
+  while one awaits its answer; ReTiCAMsgr's `AppWorld` does not, so coarse steps there across a
+  30-minute steady probe make clients repair (full announces).
 
 ## Running the live tier
 

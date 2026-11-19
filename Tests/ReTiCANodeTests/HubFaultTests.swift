@@ -247,6 +247,87 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    // MARK: A hub that forgets idle clients (MODELLED from reference RNS 1.6; evidence about the MODEL)
+
+    /// Two clients idle behind a hub that forgets a path nothing was routed along 1 h 45 min after
+    /// its announce (`RelayHub.forgetsUnusedPaths`, modelled from reading Transport.py's
+    /// `UNUSED_PATH_LINGER`, not reproduced against a real rnsd).
+    private func idleBehindAForgetfulHub(_ world: MessagingWorld, bobQuiet: Bool) async -> (alice: Messenger, bob: Messenger) {
+        let alice = world.messenger("alice", on: [.uplink])
+        let bob = world.messenger("bob", on: [.uplink], quietAnnounces: bobQuiet)
+        let relay = world.relay()
+        relay.forgetsUnusedPaths(after: 60 * 60 * 1.75)
+        await relay.comeOnline()
+        await world.bringOnline(alice, bob)
+        await world.advance(seconds: 240, step: 5)
+        return (alice, bob)
+    }
+
+    /// Bob's host allows quiet announces on his uplink. Every 90 minutes of connection the library
+    /// sends one quiet announce there, which the hub adopts as a fresh path (RNS 1.6 Transport.py
+    /// :2517-2521, :2726; PATH_RESPONSE is exempt from the rate limit, :2584), so the path never
+    /// reaches 1 h 45 min unused. Three idle hours: the hub still knows him, he sent no full announce
+    /// beyond his launch, and alice's message arrives.
+    @Test func anIdleClientThatMayAnnounceQuietlyKeepsItsHubPathWithoutAFullAnnounce() async {
+        let world = MessagingWorld()
+        let (alice, bob) = await idleBehindAForgetfulHub(world, bobQuiet: true)
+        let before = world.announcesSent(by: bob)
+        await world.advance(seconds: 3 * 3600, step: 600)
+        #expect(world.hubKnows(bob), "the hub forgot idle bob")
+        let after = world.announcesSent(by: bob)
+        #expect(after.full == before.full, "no full announce beyond the launch")
+        #expect(after.quiet == before.quiet + 2, "one quiet announce per 90 minutes of connection")
+
+        let text = alice.text(.tiny, to: bob)
+        let hash = await alice.send(text, to: bob)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: hash).isEmpty })
+        #expect(alice.outcomes(of: hash) == [.confirmed(hash)])
+        #expect(bob.inbox.map(\.content) == [text])
+        await world.shutDown()
+    }
+
+    /// Bob's host does not allow quiet announces. The hub forgets him 1 h 45 min after each
+    /// announce; the library's probe, asking every 30 minutes once the hub has answered, finds the
+    /// hub silent and repairs (one full announce), so he is unreachable for under 30 minutes after
+    /// each cull, and each cull costs exactly one full announce. Six idle hours, then a message.
+    @Test func anIdleClientThatMayNotAnnounceQuietlyIsRelearnedWithinThirtyMinutesOfACull() async {
+        let world = MessagingWorld()
+        let (alice, bob) = await idleBehindAForgetfulHub(world, bobQuiet: false)
+        let start = world.announcesSent(by: bob)
+        var culls = 0
+        var longestGap = 0
+        var forgottenSince: Int?
+        for _ in 0..<(6 * 60) {
+            await world.advance(seconds: 60, step: 60)
+            let t = Int(world.elapsed.components.seconds)
+            if world.hubKnows(bob) {
+                if let since = forgottenSince { longestGap = max(longestGap, t - since) }
+                forgottenSince = nil
+            } else if forgottenSince == nil {
+                forgottenSince = t
+                culls += 1
+            }
+        }
+        // A cull near the end: let its repair land (within the same 30-minute bound).
+        if let since = forgottenSince {
+            let relearned = await world.advance(upTo: 30 * 60 + 60, until: { world.hubKnows(bob) })
+            #expect(relearned, "bob was not relearned after the last cull")
+            longestGap = max(longestGap, Int(world.elapsed.components.seconds) - since)
+        }
+        #expect(culls >= 2, "the hub forgot bob \(culls) times in six hours")
+        #expect(longestGap <= 30 * 60 + 60, "unreachable for \(longestGap) s after a cull")
+        let sent = world.announcesSent(by: bob)
+        #expect(sent.full == start.full + culls, "one full repair per cull, nothing periodic")
+        #expect(sent.quiet == start.quiet)
+
+        let text = alice.text(.tiny, to: bob)
+        let hash = await alice.send(text, to: bob)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: hash).isEmpty })
+        #expect(alice.outcomes(of: hash) == [.confirmed(hash)])
+        #expect(bob.inbox.map(\.content) == [text])
+        await world.shutDown()
+    }
+
     // MARK: A standalone propagation node behind a restarted hub
 
     /// Two phones and a propagation node behind one hub, every uplink redialing after a drop; the

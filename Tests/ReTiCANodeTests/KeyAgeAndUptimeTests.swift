@@ -99,42 +99,38 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    /// A documented limit of the library's OWN relay, not of a network whose hub is reference rnsd
-    /// and whose peers re-announce (the sibling test below is what the host app does, and passes).
-    /// After a week in which nobody announces, every route has expired at the clients AND at the
-    /// relay. Alice asks for a path to Bob; the relay, holding none, forwards a path request for an
-    /// unknown destination only with `recursivePathRequests` (off by default, Transport.swift:1851),
-    /// and even then keeps the search only to exempt the answer from ingress limiting
-    /// (Transport.swift:1563), not to send it back to the requester. Nobody answers Alice, so her
-    /// send fails and Bob reads nothing.
-    ///
-    /// "Total silence" includes the announce probe: both clients are connected the whole week, so
-    /// the probe runs once, 75 s after the introductions. The fine steps through it let the relay's
-    /// echo land, so neither client sends a repair announce; the first expectations check that
-    /// premise. (Repair announces there would be a week old by the send too, so the outcome does
-    /// not hinge on them; the premise is pinned so the scenario stays what its name says.)
-    @Test func afterAWeekOfTotalSilenceThroughOurOwnRelayASendFails() async {
+    /// This was a documented limit of the library's OWN relay: after a week in which no host
+    /// announces, every route had expired at the clients AND at the relay, and the relay, holding
+    /// none, forwards a path request for an unknown destination only with `recursivePathRequests`
+    /// (off by default) and does not send such a search's answer back to the requester, so Alice's
+    /// send failed. The relay limit is unchanged, but a CONNECTED ReTiCA client no longer reaches it:
+    /// its announce probe asks the relay every 30 minutes once answered (`AnnounceProbe`), finds the
+    /// relay silent within 30 minutes of the relay's path to it expiring, and repairs with one full
+    /// announce, which the relay floods, so Alice holds a route to Bob again and the send arrives.
+    @Test func afterAWeekWithoutHostAnnouncesThroughOurOwnRelayTheLibrarysRepairLetsASendArrive() async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)
 
         await world.advance(seconds: 240, step: 5)
         for client in [alice, bob] {
-            #expect(client.store.state.announceProbes.values.allSatisfy { $0.phase == .done && $0.repairs == 0 })
+            #expect(client.store.state.announceProbes.values.allSatisfy { $0.echoed && $0.repairs == 0 })
             #expect(!client.store.state.announceProbes.isEmpty)
         }
         await world.advance(seconds: Int(Transport.pathExpiry) + 3600, step: 3600)
-        #expect(!alice.hasPath(to: bob))
+        for client in [alice, bob] {
+            #expect(client.store.state.announceProbes.values.map(\.repairs) == [1],
+                    "\(client.name): one repair, after the relay's path to it expired")
+        }
+        #expect(alice.hasPath(to: bob), "bob's repair reached alice through the relay")
 
         let sent = await alice.send(alice.text(.tiny, to: bob), to: bob)
         await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
-        #expect(alice.outcomes(of: sent) == [.failed(sent)])
-        #expect(bob.inbox.isEmpty)
-        // `hadToLookForRecipient` only covers never-heard contacts, so nothing tells the host that
-        // the node had to look again after a path expired.
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
+        #expect(bob.inbox.count == 1)
 
         await world.advance(seconds: 90, step: 5)
-        #expect(alice.outcomes(of: sent) == [.failed(sent)])
-        #expect(bob.inbox.isEmpty)
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
+        #expect(bob.inbox.count == 1)
         await world.shutDown()
     }
 

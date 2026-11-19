@@ -41,6 +41,7 @@ private struct Recording: Reducer {
 private final class Node {
     let identity = Identity()
     let clock = TestClock<Duration>()
+    let epoch: TestClock<Duration>.Instant
     let sent: LockIsolated<[Recording.Sent]>
     let store: TestStore<LXMFNode.State, LXMFNode.Action>
 
@@ -48,6 +49,7 @@ private final class Node {
         let draws = LockIsolated<UInt64>(0)
         let clock = clock
         let epoch = clock.now
+        self.epoch = epoch
         let sent = LockIsolated<[Recording.Sent]>([])
         self.sent = sent
         // Wall time follows the test clock: the governor never sends an unprompted announce in the
@@ -102,6 +104,29 @@ private final class Node {
         }.map(\.packet)
     }
 
+    /// Our QUIET delivery announces (context PATH_RESPONSE) sent on `id`.
+    func quietAnnounces(on id: InterfaceID) -> Int {
+        sent.value.filter {
+            $0.interface == id && $0.packet.packetType == .announce && $0.packet.destinationHash == delivery
+                && $0.packet.context == .pathResponse
+        }.count
+    }
+
+    /// Let `seconds` pass with the hub on `hub` answering every probe at once.
+    func advanceAnswering(_ seconds: Int) async {
+        var left = seconds
+        while left > 0 {
+            var step = left
+            if let probe = store.state.announceProbes[hub], probe.phase == .waiting, let due = probe.dueAt {
+                let now = Date(timeIntervalSince1970: 1_700_000_000 + Double(epoch.duration(to: clock.now).components.seconds))
+                step = min(left, max(1, Int(due.timeIntervalSince(now).rounded(.up))))
+            }
+            await advance(step)
+            left -= step
+            if store.state.announceProbes[hub]?.phase == .awaitingEcho { await hubEchoes(on: hub) }
+        }
+    }
+
     /// Our path requests for our own delivery destination sent on `id`.
     func probes(on id: InterfaceID) -> [Packet] {
         sent.value.filter {
@@ -136,17 +161,56 @@ private final class Node {
         await node.store.send(.endpoint(.stop))
     }
 
-    @Test func anEchoWithinTheWindowSendsNothingMore() async {
+    /// An answer puts the probe in its steady state: no repair, and the next probe 30 minutes later;
+    /// each answer pushes the next one 30 minutes on.
+    @Test func anEchoWithinTheWindowSendsNothingMoreForThirtyMinutes() async {
         let node = Node()
         await node.connect(hub)
         await node.register()
         await node.advance(75)
         #expect(node.probes(on: hub).count == 1)
         await node.advance(2)
-        await node.hubEchoes(on: hub)
-        await node.advance(3600)
+        await node.hubEchoes(on: hub)                            // 77 s
+        await node.advance(1799)
         #expect(node.announces(on: hub).count == 1, "the hub has us: no repair")
-        #expect(node.probes(on: hub).count == 1, "and no further probe")
+        #expect(node.probes(on: hub).count == 1, "and no probe for 30 minutes")
+        await node.advance(1)                                    // 1877 s
+        #expect(node.probes(on: hub).count == 2, "the steady probe")
+        await node.advance(2)
+        await node.hubEchoes(on: hub)                            // 1879 s
+        await node.advance(1799)
+        #expect(node.probes(on: hub).count == 2)
+        await node.advance(1)                                    // 3679 s
+        #expect(node.probes(on: hub).count == 3)
+        #expect(node.announces(on: hub).count == 1, "nothing but probes while the hub answers")
+        await node.store.send(.endpoint(.stop))
+    }
+
+    /// A silence in the steady state (the hub culled or lost our path) is repaired at once, full,
+    /// and then probed at the backoff: 5 minutes after it, then 10.
+    @Test func aSilenceInTheSteadyStateIsRepairedAndProbedAtTheBackoff() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()
+        await node.advance(77)
+        await node.hubEchoes(on: hub)                            // 77 s
+        await node.advance(1800)                                 // 1877 s: steady probe
+        #expect(node.probes(on: hub).count == 2)
+        await node.advance(15)                                   // 1892 s: no answer
+        #expect(node.announces(on: hub).count == 2, "one full repair")
+        #expect(node.announces(on: hub).last?.context == PacketContext.none)
+        #expect(node.store.state.announceProbes[hub]?.repairs == 1)
+        await node.advance(299)
+        #expect(node.probes(on: hub).count == 2)
+        await node.advance(1)                                    // 2192 s
+        #expect(node.probes(on: hub).count == 3, "5 minutes after the silence")
+        await node.hubEchoes(on: hub)                            // answered: steady again
+        await node.advance(1799)
+        #expect(node.probes(on: hub).count == 3)
+        await node.advance(1)
+        #expect(node.probes(on: hub).count == 4, "30 minutes after the answer")
+        #expect(node.announces(on: hub).count == 2)
+        await node.store.send(.endpoint(.stop))
     }
 
     /// The announce accounting with a hub that has never answered: one announce at connect, then
@@ -197,7 +261,7 @@ private final class Node {
         #expect(node.store.state.echoingHubs.isEmpty)
     }
 
-    /// The echo to the second probe ends it as well: one repair, then nothing.
+    /// The echo to the second probe ends the repairs as well: one repair, then the steady state.
     @Test func anEchoAfterTheFirstRepairEndsTheRepairs() async {
         let node = Node()
         await node.connect(hub)
@@ -206,10 +270,13 @@ private final class Node {
         #expect(node.announces(on: hub).count == 2)
         await node.advance(75)
         #expect(node.probes(on: hub).count == 2)
-        await node.hubEchoes(on: hub)
-        await node.advance(3600)
+        await node.hubEchoes(on: hub)                            // 165 s
+        await node.advance(1799)
         #expect(node.announces(on: hub).count == 2)
         #expect(node.probes(on: hub).count == 2)
+        await node.advance(1)
+        #expect(node.probes(on: hub).count == 3, "the steady probe, 30 minutes after the answer")
+        await node.store.send(.endpoint(.stop))
     }
 
     /// A reconnect on the same interface id is a new connection: a fresh budget of two repairs, its
@@ -248,8 +315,8 @@ private final class Node {
         await node.advance(75)
         #expect(node.probes(on: hub).count == 1)
         await node.advance(2)
-        await node.hubEchoes(on: hub)                            // 77 s: the old connection is done
-        #expect(node.store.state.announceProbes[hub]?.phase == .done)
+        await node.hubEchoes(on: hub)                            // 77 s: the old connection is steady
+        #expect(node.store.state.announceProbes[hub]?.echoed == true)
         await node.connect(hub)                                  // 77 s: no disconnect before it
         await node.advance(74)
         #expect(node.probes(on: hub).count == 1)
@@ -307,17 +374,76 @@ private final class Node {
         #expect(node.probes(on: hub).count == 5, "75, 165, 480, 1095 and 2310 s: one connection's schedule")
     }
 
-    /// An echo before the probe is due ends it as an answer would: no probe, no repair.
+    /// An echo before the probe is due counts as an answer: no probe and no repair for 30 minutes.
     @Test func anEchoBeforeTheProbeIsDueEndsIt() async {
         let node = Node()
         await node.connect(hub)
         await node.register()
         await node.advance(30)
-        await node.hubEchoes(on: hub)
-        #expect(node.store.state.announceProbes[hub]?.phase == .done)
-        await node.advance(3600)
+        await node.hubEchoes(on: hub)                            // 30 s
+        #expect(node.store.state.announceProbes[hub]?.echoed == true)
+        await node.advance(1799)
         #expect(node.probes(on: hub).isEmpty)
         #expect(node.announces(on: hub).count == 1)
+        await node.advance(1)
+        #expect(node.probes(on: hub).count == 1, "the steady probe")
+        await node.store.send(.endpoint(.stop))
+    }
+
+    // --- The quiet refresh (`quietRefreshInterval`) ---
+
+    /// Where the host allows quiet announces, every 90 minutes of connection one quiet announce goes
+    /// out on the probed interface, whatever the governor would choose (it would be full: the last
+    /// full announce is over 30 minutes old). Never a full one.
+    @Test func whereQuietAnnouncesAreAllowedAQuietAnnounceGoesOutEveryNinetyMinutes() async {
+        let node = Node()
+        await node.store.send(.setQuietAnnouncesAllowed(hub, true))
+        await node.connect(hub)                                  // 0 s
+        await node.register()
+        await node.advanceAnswering(5399)                        // the hub answers every probe
+        #expect(node.quietAnnounces(on: hub) == 0)
+        await node.advanceAnswering(1)                           // 5400 s
+        #expect(node.quietAnnounces(on: hub) == 1)
+        await node.advanceAnswering(5400)                        // 10800 s
+        #expect(node.quietAnnounces(on: hub) == 2)
+        #expect(node.announces(on: hub).count == 1, "the registration's only")
+        #expect(node.probes(on: hub).count == 6, "75 s, then every 30 minutes: 1875 ... 9075 s")
+        await node.store.send(.endpoint(.stop))
+    }
+
+    /// Without the host's consent: no refresh. And never on an interface that is not probed.
+    @Test func withoutConsentOrOnAnUnprobedInterfaceThereIsNoQuietRefresh() async {
+        let node = Node()
+        await node.store.send(.setQuietAnnouncesAllowed(lan, true))
+        await node.connect(hub)
+        await node.connect(lan, .auto)
+        await node.register()
+        await node.advance(77)
+        await node.hubEchoes(on: hub)
+        await node.advance(3 * 5400)
+        #expect(node.quietAnnounces(on: hub) == 0)
+        #expect(node.quietAnnounces(on: lan) == 0)
+        await node.store.send(.endpoint(.stop))
+    }
+
+    /// The refresh timer stops with the interface, and a reconnect starts it from the reconnect.
+    @Test func aDisconnectStopsTheQuietRefresh() async {
+        let node = Node()
+        await node.store.send(.setQuietAnnouncesAllowed(hub, true))
+        await node.connect(hub)
+        await node.register()
+        await node.advance(77)
+        await node.hubEchoes(on: hub)
+        await node.advance(3000)                                 // 3077 s
+        await node.store.send(.endpoint(.transport(.interfaceDisconnected(hub))))
+        await node.advance(5400)
+        #expect(node.quietAnnounces(on: hub) == 0)
+        await node.connect(hub)                                  // 8477 s
+        await node.advance(5399)
+        #expect(node.quietAnnounces(on: hub) == 0)
+        await node.advance(1)
+        #expect(node.quietAnnounces(on: hub) == 1)
+        await node.store.send(.endpoint(.stop))
     }
 
     /// Everything stops with the interface, before the probe or inside its window.

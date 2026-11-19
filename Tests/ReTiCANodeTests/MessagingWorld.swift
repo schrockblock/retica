@@ -778,7 +778,8 @@ final class MessagingWorld {
     /// is carried only at the END of a step, so a step longer than the window taken across a probe
     /// would let the window run out first and make the client repair. A step therefore never
     /// crosses a client's pending probe: it ends where the earliest one is due (`AnnounceProbe.dueAt`),
-    /// the network is run, and the next step starts there. Coarse steps are safe.
+    /// the network is run, and while any probe awaits its answer the world steps 1 s at a time (the
+    /// relay may answer after a short delay of its own). Coarse steps are safe.
     func advance(seconds: Int, step: Int = 1) async {
         var left = seconds
         while left > 0 {
@@ -790,12 +791,13 @@ final class MessagingWorld {
         }
     }
 
-    /// Whole seconds (at least 1) until the earliest probe of a client online is due, if any.
+    /// Whole seconds (at least 1) until the earliest probe of a client online is due, 1 while a
+    /// probe awaits its answer, nil when no probe is pending.
     private func secondsToNextProbe() -> Int? {
         let current = now
-        let dues = messengers.filter { $0.port.online }.flatMap { node in
-            node.store.state.announceProbes.values.compactMap { $0.phase == .waiting ? $0.dueAt : nil }
-        }
+        let probes = messengers.filter { $0.port.online }.flatMap { Array($0.store.state.announceProbes.values) }
+        if probes.contains(where: { $0.phase == .awaitingEcho }) { return 1 }
+        let dues = probes.compactMap { $0.phase == .waiting ? $0.dueAt : nil }
         guard let due = dues.filter({ $0 > current }).min() else { return nil }
         return max(1, Int(due.timeIntervalSince(current).rounded(.up)))
     }
@@ -1520,11 +1522,17 @@ final class RelayHub {
                 continue
             }
             let cull = use.storedAt.addingTimeInterval(linger)
+            // A newer announce adopted before the cull moved the path's time: the cull counts from
+            // it. (Only the relay's latest announce is visible, so one adopted before the cull and
+            // overtaken by another after it is not seen: the model would forget early there.)
+            if entry.learnedAt > use.storedAt, entry.learnedAt <= cull {
+                use.storedAt = entry.learnedAt
+                continue
+            }
             if !use.used, now > cull || entry.learnedAt > cull {
                 use.forgottenAt = cull
                 continue
             }
-            use.storedAt = max(use.storedAt, entry.learnedAt)
             break
         }
         return use

@@ -161,10 +161,10 @@ public struct LXMFNode {
         /// announce whose second is not newer than the one it holds, so a governed announce is never
         /// sent in this second: it is deferred to the next.
         var lastDeliveryAnnounceSecond: UInt64?
-        /// Governed announces waiting for the next second, by interface; `true` = a probe repair
-        /// (always full). One entry and one timer per interface; cleared at `.endpoint(.stop)` and
-        /// deregistration.
-        var deferredAnnounces: [InterfaceID: Bool] = [:]
+        /// Governed announces waiting for the next second, by interface, with their kind
+        /// (`DeferredAnnounce`). One entry and one timer per interface; cleared at `.endpoint(.stop)`
+        /// and deregistration.
+        var deferredAnnounces: [InterfaceID: DeferredAnnounce] = [:]
 
         /// The route Transport held for a destination when a link to it last failed PATH-shaped
         /// (`.noPath`, `.pathStale`, `.establishmentTimedOut`). While Transport still holds exactly
@@ -534,6 +534,9 @@ public struct LXMFNode {
         /// Internal: `announceEchoWindow` has passed since the probe on this interface went out. See
         /// `AnnounceProbe`.
         case announceEchoWindowElapsed(InterfaceID)
+        /// Internal: `quietRefreshInterval` more of connection on this probed interface. See
+        /// `AnnounceProbe`.
+        case quietRefreshDue(InterfaceID)
         case delegate(Delegate)
 
         /// **Terminal outcomes of an outbound message**: `deliveryConfirmed`, `propagationAccepted`,
@@ -806,6 +809,21 @@ public struct LXMFNode {
         case announceProbe(InterfaceID)
         /// The wait of a governed announce deferred to the next second (`State.deferredAnnounces`).
         case deferredAnnounce(InterfaceID)
+        /// The repeating `quietRefreshInterval` timer of a probed interface (`AnnounceProbe`).
+        case quietRefresh(InterfaceID)
+    }
+
+    /// The kind of a governed announce waiting out the second (`State.deferredAnnounces`), in the
+    /// order a joining request upgrades it.
+    enum DeferredAnnounce: Int, Comparable, Sendable {
+        /// `quietRefreshInterval`'s announce: quiet.
+        case quietRefresh
+        /// By the governor's rule.
+        case governed
+        /// Full: a probe repair or an explicit full announce.
+        case full
+
+        static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
     }
 
     /// The announce governor: whether an UNPROMPTED delivery announce on one interface is FULL
@@ -878,8 +896,9 @@ public struct LXMFNode {
     /// our own delivery destination on that interface only. A hub that holds one answers with the
     /// announce it cached (RNS 1.6 Transport.py:3809-3871), within about 2 s (`PATH_REQUEST_GRACE`
     /// 0.4 s plus its 1 s announce-table pass, :179, :337, :908); Transport reports it as
-    /// `ownAnnounceEchoed`, and the probe is done for this connection. A hub that holds none sends
-    /// nothing (:3962-3963). No answer within `announceEchoWindow`: announce again on that interface
+    /// `ownAnnounceEchoed`, and the probe goes to its steady state: it asks again every
+    /// `steadyProbeInterval` (30 minutes) for as long as the interface stays connected. A hub that
+    /// holds none sends nothing (:3962-3963). No answer within `announceEchoWindow`: announce again on that interface
     /// (a repair) and probe once more `announceProbeDelay` later; after the second unanswered probe
     /// the probe goes on asking at a backoff (`probeBackoff`: 5, 10, 20 minutes after each unanswered
     /// one, then every 30 minutes) for as long as the interface stays connected, so a hub that is
@@ -888,7 +907,19 @@ public struct LXMFNode {
     /// them, one per unanswered probe only where the hub has answered a probe of ours before in this
     /// process (`State.echoingHubs`), and at most one per `minRepairInterval` (5 minutes). A hub
     /// that never answers path requests (one that is not a transport node) is thus not announced
-    /// to every 30 minutes.
+    /// to every 30 minutes. An answer at any point returns the probe to its steady state.
+    ///
+    /// Why it never stops: a reference RNS 1.6 transport hub forgets a path nothing was routed
+    /// along `UNUSED_PATH_LINGER` (1 h 45 min, Transport.py:228, :451-454) after it stored the
+    /// announce (cull :1145; the "used" mark is set only by routing a packet, :1618, :2387, :2440,
+    /// :3641, not by answering a path request, :3809-3871). A connected node nobody writes to is
+    /// thus forgotten between its host's announces. The steady probe finds the hub silent within
+    /// 30 minutes and repairs. Where the host allows quiet announces on the interface
+    /// (`.setQuietAnnouncesAllowed`), the cull is prevented instead: every `quietRefreshInterval`
+    /// (90 minutes) of connection one QUIET announce goes out there, which the hub adopts as a
+    /// fresh path (a newer emission, :2517-2521, rewrites the entry with a new timestamp, :2726;
+    /// PATH_RESPONSE is exempt from the announce rate limit that could leave it alone, :2584), so
+    /// the entry never reaches 1 h 45 min. Never a periodic FULL announce for this.
     ///
     /// What an echo proves: the hub holds a path to us through an interface it still considers
     /// attached, not that the path is through THIS connection. That is enough in practice because
@@ -900,28 +931,28 @@ public struct LXMFNode {
     ///
     /// An echo that arrives before the probe is due (an answer to someone else's request cannot
     /// reach us; a hub answers on the asking interface only, so in practice this is a late answer to
-    /// an earlier probe) ends the probe the same way: it is the same evidence.
+    /// an earlier probe) is treated the same way: it is the same evidence.
     ///
-    /// Bounds, per connection, without host action: ONE timer per probed interface (the wait before
-    /// a probe or the window after it, `CancelID.announceProbe`), cancelled on disconnect, stop and
-    /// deregistration. Path requests: at most one per `announceProbeDelay` early on, then at least
-    /// `probeBackoff[0]` (5 minutes) apart, settling at one per 30 minutes. Repair announces: the
-    /// first `maxRepairAnnounces` (2), then (echoing hubs only) at most one per `minRepairInterval`,
-    /// and, once the backoff has reached 30 minutes, at most one per 30 minutes. A hub that never
-    /// answered gets the two and no more. The next `interfaceConnected` for the interface starts a
+    /// Bounds, per connection, without host action: ONE probe timer per probed interface (the wait
+    /// before a probe or the window after it, `CancelID.announceProbe`) and one quiet-refresh timer
+    /// (`CancelID.quietRefresh`), both cancelled on disconnect, stop and deregistration. Path
+    /// requests: at most one per `announceProbeDelay` early on, then at least `probeBackoff[0]`
+    /// (5 minutes) apart, and one per 30 minutes in the steady state. Repair announces: the first
+    /// `maxRepairAnnounces` (2), then (echoing hubs only) at most one per `minRepairInterval`; in the
+    /// steady state (or once the backoff has reached 30 minutes) at most one per 30 minutes. A hub
+    /// that never answered gets the two and no more. Quiet announces from the refresh: one per
+    /// `quietRefreshInterval`, only where the host allows them. The next `interfaceConnected` for the interface starts a
     /// fresh probe whether or not an `interfaceDisconnected` came before it (a `.connect` on an
     /// online TCP slot redials without one). A connect sends nothing itself: it only restarts the
     /// wait. A host announce on the interface restarts the wait (the probe checks the latest
     /// announce) and never resets the counts.
     public struct AnnounceProbe: Equatable, Sendable {
         public enum Phase: Equatable, Sendable {
-            /// Waiting before asking: `announceProbeDelay` after an announce, or the backoff after
-            /// an unanswered probe.
+            /// Waiting before asking: `announceProbeDelay` after an announce, the backoff after an
+            /// unanswered probe, or `steadyProbeInterval` after an answer.
             case waiting
             /// Asked; waiting `announceEchoWindow` for the answer.
             case awaitingEcho
-            /// The hub answered: nothing more on this connection.
-            case done
         }
         public internal(set) var phase: Phase
         /// Repair announces sent on this connection.
@@ -929,15 +960,19 @@ public struct LXMFNode {
         /// Probes on this connection that went unanswered (since it came up, or since the hub last
         /// answered): picks the next wait (`nextProbeDelay`).
         public internal(set) var silentProbes: Int = 0
+        /// Whether the hub answered a probe on this connection.
+        public internal(set) var echoed: Bool = false
         /// When the last repair announce on this connection went out (`minRepairInterval`).
         public internal(set) var lastRepairAt: Date? = nil
         /// When the probe's timer fires next (`transportDate`), nil when none runs.
         public internal(set) var dueAt: Date? = nil
 
-        public init(phase: Phase, repairs: Int, silentProbes: Int = 0, lastRepairAt: Date? = nil, dueAt: Date? = nil) {
+        public init(phase: Phase, repairs: Int, silentProbes: Int = 0, echoed: Bool = false,
+                    lastRepairAt: Date? = nil, dueAt: Date? = nil) {
             self.phase = phase
             self.repairs = repairs
             self.silentProbes = silentProbes
+            self.echoed = echoed
             self.lastRepairAt = lastRepairAt
             self.dueAt = dueAt
         }
@@ -964,11 +999,19 @@ public struct LXMFNode {
     /// Repairs beyond the first `maxRepairAnnounces` of a connection are at least this far apart.
     static let minRepairInterval: TimeInterval = 5 * 60
 
+    /// The probe's steady state, after the hub answered: ask again this long after the answer.
+    static let steadyProbeInterval: Duration = .seconds(30 * 60)
+    /// Where the host allows quiet announces on a probed interface, one quiet announce per this
+    /// much connection: under reference's `UNUSED_PATH_LINGER` (1 h 45 min), so the hub's path is
+    /// never culled (see `AnnounceProbe`).
+    static let quietRefreshInterval: Duration = .seconds(90 * 60)
+
     /// The wait before the next probe after `probe`'s latest one went unanswered. Before the
-    /// connection's second unanswered probe the repair just sent is checked like any announce
-    /// (`announceProbeDelay`); from then on, the backoff.
+    /// connection's second unanswered probe, on a connection whose hub has not answered, the repair
+    /// just sent is checked like any announce (`announceProbeDelay`); otherwise the backoff, from
+    /// its first step after a silence that follows an answer.
     static func nextProbeDelay(after probe: AnnounceProbe) -> Duration {
-        let later = probe.silentProbes - 2
+        let later = probe.silentProbes - (probe.echoed ? 1 : 2)
         guard later >= 0 else { return announceProbeDelay }
         return probeBackoff[min(later, probeBackoff.count - 1)]
     }
@@ -1277,9 +1320,20 @@ public struct LXMFNode {
             case let .deferredAnnounceDue(id):
                 // The next second has come: send without checking the second again (a clock that
                 // does not advance would otherwise defer it for ever).
-                guard let repair = state.deferredAnnounces.removeValue(forKey: id),
+                guard let kind = state.deferredAnnounces.removeValue(forKey: id),
                       state.deliveryDestinationHash != nil else { return .none }
-                return emitGovernedAnnounce(&state, on: id, repair: repair)
+                return emitGovernedAnnounce(&state, on: id, kind: kind)
+
+            case let .quietRefreshDue(id):
+                // Every `quietRefreshInterval` of connection, where the host allows quiet announces
+                // there: one quiet announce, so the hub's path never ages to reference's unused-path
+                // linger. Never full (rule 3 of the governor does not apply: this is no repair).
+                // Not when ratchets are on with an empty ring: a quiet announce would carry none.
+                guard state.announceProbes[id] != nil, state.quietAnnouncesAllowed.contains(id),
+                      let hash = state.deliveryDestinationHash,
+                      state.endpoint.transport.interfaces[id] != nil else { return .none }
+                if let own = state.endpoint.transport.ownRatchets[hash], own.ring.isEmpty { return .none }
+                return governedAnnounce(&state, on: id, kind: .quietRefresh)
 
             case let .send(destinationHash, title, content, method):
                 // The ticket field is part of the hashed, signed payload, so it is chosen before the
@@ -2304,16 +2358,15 @@ public struct LXMFNode {
                     .cancellable(id: CancelID.announceProbe(id), cancelInFlight: true))
 
             case let .endpoint(.transport(.delegate(.ownAnnounceEchoed(hash, id)))):
-                // The hub on `id` holds a path to us: nothing more on this connection.
-                // This hub answers probes: remembered for later silences (`State.echoingHubs`).
+                // The hub on `id` holds a path to us: the steady state, the next probe
+                // `steadyProbeInterval` from now. This hub answers probes: remembered for later
+                // silences (`State.echoingHubs`).
                 guard hash == state.deliveryDestinationHash, var probe = state.announceProbes[id] else { return .none }
                 state.echoingHubs.insert(id)
-                guard probe.phase != .done else { return .none }
-                probe.phase = .done
                 probe.silentProbes = 0
-                probe.dueAt = nil
+                probe.echoed = true
                 state.announceProbes[id] = probe
-                return .cancel(id: CancelID.announceProbe(id))
+                return scheduleProbe(&state, id, after: LXMFNode.steadyProbeInterval)
 
             case let .announceEchoWindowElapsed(id):
                 // No answer: the hub does not know us. Repair (announce again there) when the
@@ -2382,19 +2435,24 @@ public struct LXMFNode {
 
     /// One unprompted delivery announce on `id`: at once, or, when one of ours already went out in
     /// this wall-clock second, at the start of the next (a hub would drop it otherwise). A second
-    /// request while one waits joins it (a repair makes it full).
+    /// request while one waits joins it (the fuller kind wins: a repair makes it full, and a quiet
+    /// refresh never makes a governed announce quiet).
     private func governedAnnounce(_ state: inout State, on id: InterfaceID, repair: Bool) -> Effect<Action> {
+        governedAnnounce(&state, on: id, kind: repair ? .full : .governed)
+    }
+
+    private func governedAnnounce(_ state: inout State, on id: InterfaceID, kind: DeferredAnnounce) -> Effect<Action> {
         let now = transportDate.now
         if let pending = state.deferredAnnounces[id] {
-            state.deferredAnnounces[id] = pending || repair
+            state.deferredAnnounces[id] = max(pending, kind)
             return .none
         }
         guard let last = state.lastDeliveryAnnounceSecond, nowSecond() <= last else {
-            return emitGovernedAnnounce(&state, on: id, repair: repair)
+            return emitGovernedAnnounce(&state, on: id, kind: kind)
         }
         // Until the next second begins; at most 1 s (a clock that went backwards cannot be waited out).
         let wait = min(1, max(0.001, Double(last) + 1 - now.timeIntervalSince1970))
-        state.deferredAnnounces[id] = repair
+        state.deferredAnnounces[id] = kind
         return .run { [clock] send in
             try await clock.sleep(for: .milliseconds(Int((wait * 1000).rounded(.up))))
             await send(.deferredAnnounceDue(id))
@@ -2404,8 +2462,22 @@ public struct LXMFNode {
 
     /// Send the governed announce on `id` now: full or quiet by the rule (`fullAnnounceMinInterval`).
     private func emitGovernedAnnounce(_ state: inout State, on id: InterfaceID, repair: Bool) -> Effect<Action> {
+        emitGovernedAnnounce(&state, on: id, kind: repair ? .full : .governed)
+    }
+
+    /// `.full`: full. `.governed`: by the governor's rule. `.quietRefresh`: quiet, and nothing at all
+    /// when the host no longer allows quiet announces there (it may have revoked that while it
+    /// waited out the second).
+    private func emitGovernedAnnounce(_ state: inout State, on id: InterfaceID, kind: DeferredAnnounce) -> Effect<Action> {
         guard let hash = state.deliveryDestinationHash else { return .none }
-        let quiet = !repair && LXMFNode.announcesQuietly(state, on: id, now: transportDate.now)
+        let quiet: Bool
+        switch kind {
+        case .full: quiet = false
+        case .governed: quiet = LXMFNode.announcesQuietly(state, on: id, now: transportDate.now)
+        case .quietRefresh:
+            guard state.quietAnnouncesAllowed.contains(id) else { return .none }
+            quiet = true
+        }
         noteDeliveryAnnounceSecond(&state, nowSecond())
         return .send(.endpoint(.announceOn(interface: id, destinationHash: hash,
                                            appData: deliveryAnnounceAppData(state), quiet: quiet)))
@@ -2463,18 +2535,25 @@ public struct LXMFNode {
     /// announce (`AnnounceProbe`). Only for an outbound TCP client interface (`wantsTunnel`: the
     /// uplink to a hub, as reference marks connecting TCP clients, TCPInterface.py:179, 299), while
     /// Transport holds our delivery destination. A LAN, BLE, radio or accepted-server peer link has no
-    /// transport node to ask, and a request over a slow radio costs airtime. Keeps the repair count;
-    /// nothing once the probe is done for this connection (a new connection's `interfaceConnected`
-    /// discards the entry first, so it starts from none).
+    /// transport node to ask, and a request over a slow radio costs airtime. Keeps the counts (a new
+    /// connection's `interfaceConnected` discards the entry first, so it starts from none). A new
+    /// entry also starts the interface's quiet-refresh timer (`quietRefreshInterval`), which runs
+    /// for as long as the entry lives.
     private func armAnnounceProbe(_ state: inout State, _ id: InterfaceID) -> Effect<Action> {
         guard let delivery = state.deliveryDestinationHash,
               state.endpoint.transport.localDestinations[delivery] != nil,
               state.endpoint.transport.interfaces[id]?.wantsTunnel == true
         else { return .none }
-        let probe = state.announceProbes[id] ?? AnnounceProbe(phase: .waiting, repairs: 0)
-        guard probe.phase != .done else { return .none }
-        state.announceProbes[id] = probe
-        return scheduleProbe(&state, id, after: LXMFNode.announceProbeDelay)
+        let isNew = state.announceProbes[id] == nil
+        if isNew { state.announceProbes[id] = AnnounceProbe(phase: .waiting, repairs: 0) }
+        let probe = scheduleProbe(&state, id, after: LXMFNode.announceProbeDelay)
+        guard isNew else { return probe }
+        return .merge(probe, .run { [clock] send in
+            for await _ in clock.timer(interval: LXMFNode.quietRefreshInterval) {
+                await send(.quietRefreshDue(id))
+            }
+        }
+        .cancellable(id: CancelID.quietRefresh(id), cancelInFlight: true))
     }
 
     /// (Re)start the probe's one timer on `id`: ask after `delay`.
@@ -2492,10 +2571,10 @@ public struct LXMFNode {
         .merge(ids.map { armAnnounceProbe(&state, $0) })
     }
 
-    /// Forget the probes on `ids` and stop their timers.
+    /// Forget the probes on `ids` and stop their timers (the probe's and the quiet refresh's).
     private func endAnnounceProbes(_ state: inout State, _ ids: [InterfaceID]) -> Effect<Action> {
         let ended = ids.filter { state.announceProbes.removeValue(forKey: $0) != nil }
-        return .merge(ended.map { .cancel(id: CancelID.announceProbe($0)) })
+        return .merge(ended.flatMap { [.cancel(id: CancelID.announceProbe($0)), .cancel(id: CancelID.quietRefresh($0))] })
     }
 
     /// The `FIELD_TICKET` entry for a message this node builds to `destinationHash`, or none when
