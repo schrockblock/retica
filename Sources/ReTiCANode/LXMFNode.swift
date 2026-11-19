@@ -420,6 +420,13 @@ public struct LXMFNode {
         /// it when a change is settled — not on every keystroke of an edit.
         /// Requires `registerDelivery` to have been called first; silently ignored otherwise.
         /// For the interface-up re-announce use `.announceDeliveryOnInterface`.
+        ///
+        /// Always FULL, never governed. At once, unless a delivery announce of ours already went out
+        /// in this wall-clock second: a hub would drop this one (equal hops, emission time not newer)
+        /// while the governor recorded it as that hub's last full announce. Then it goes out full on
+        /// each connected interface at the start of the next second (≤ 1 s), carrying the content
+        /// as it is then; at once still on an interface that already had a full announce of this
+        /// same content in this second (a duplicate: nothing is lost if a hub drops it).
         case announceDelivery
         /// Announce the delivery destination on ONE interface: the interface-up re-announce
         /// (2026-10-16 Meshtastic spec, Contract 4), so a node joining a slow link does not
@@ -430,6 +437,13 @@ public struct LXMFNode {
         /// rule, and deferred to the next wall-clock second when a delivery announce of ours already
         /// went out in this one.
         case announceDeliveryOnInterface(InterfaceID)
+        /// Announce the delivery destination FULL on ONE interface, whatever the governor would
+        /// choose (the interval, the content, the host's consent): for a host announce whose job is
+        /// to flood, such as moving peers off a path through a radio that just went down. Like a
+        /// probe repair: deferred to the next wall-clock second when a delivery announce of ours
+        /// already went out in this one, and recorded as that interface's last full announce.
+        /// Transmits nothing when that interface is not connected.
+        case announceDeliveryFullOnInterface(InterfaceID)
         /// Allow (`true`) or forbid quiet delivery announces on one interface. Default: forbidden,
         /// so every announce there is full. Allow it only for a hub that binds a client to the
         /// socket a path-response announce arrived on (a reference RNS 1.6 hub; rns-push only when
@@ -790,8 +804,8 @@ public struct LXMFNode {
     ///
     /// Unprompted: the registration announce, `.announceDeliveryOnInterface` (the host's reconnect
     /// announce) and the probe's repair. `.announceDelivery` (the host's explicit announce: a tap,
-    /// a name change, the ten-hour ticker) is always full, on every interface. The rule, per
-    /// interface:
+    /// a name change, the ten-hour ticker) is always full, on every interface, and
+    /// `.announceDeliveryFullOnInterface` always full on its one. The rule, per interface:
     ///  0. FULL unless the host allowed quiet announces there (`.setQuietAnnouncesAllowed`).
     ///  1. FULL when no full announce went out there (in this process, or restored by
     ///     `.rehydrateLastFullAnnounces`), when the last one is `fullAnnounceMinInterval` or more
@@ -806,8 +820,9 @@ public struct LXMFNode {
     /// a new interface and gets a full announce.
     ///
     /// Same second: an announce's emission time has one-second resolution, and a hub drops one not
-    /// newer than the one it holds (ReTiCA `Transport.shouldReplace`; RNS 1.6 likewise). A governed
-    /// announce asked for in a second in which one of ours already went out waits for the next.
+    /// newer than the one it holds (ReTiCA `Transport.shouldReplace`; RNS 1.6 likewise). A delivery
+    /// announce asked for in a second in which one of ours already went out waits for the next:
+    /// governed, full-on-one-interface and explicit alike.
     public static let fullAnnounceMinInterval: Duration = .seconds(30 * 60)
 
     /// The content of our delivery announce that peers act on: its app data (display name, stamp
@@ -1139,16 +1154,45 @@ public struct LXMFNode {
             case .announceDelivery:
                 // No-op when registerDelivery was never called (deliveryDestinationHash nil).
                 guard let hash = state.deliveryDestinationHash else { return .none }
-                let appData = deliveryAnnounceAppData(state)
-                // Explicit: always full, on every interface, at once (not governed).
-                noteDeliveryAnnounceSecond(&state, UInt64(max(0, transportDate.now.timeIntervalSince1970)))
+                let ids = state.endpoint.transport.interfaces.keys.sorted { $0.rawValue < $1.rawValue }
                 // The probe checks the latest announce: its wait restarts, its repair count does not.
-                return .merge(.send(.endpoint(.announce(destinationHash: hash, appData: appData))),
-                              armAnnounceProbes(&state, Array(state.endpoint.transport.interfaces.keys)))
+                let probes = armAnnounceProbes(&state, ids)
+                // Explicit: always full, on every interface (not governed). In the same wall-clock
+                // second as one of ours, a hub would drop it while `recordTransmittedAnnounce` noted
+                // it as that hub's last full announce, so every governed announce for 30 min would
+                // be quiet and the new content never flooded. Then it waits for the next second on
+                // each interface, as a repair does (full, joined with any announce waiting there),
+                // except where a full announce of this same content already went out in this
+                // second: there it is a duplicate, and a hub dropping it loses nothing (a peer
+                // hearing it first still takes it), so it goes out at once as it always did.
+                let second = nowSecond()
+                if let last = state.lastDeliveryAnnounceSecond, second <= last, !ids.isEmpty {
+                    let digest = LXMFNode.announceContentDigest(state)
+                    let flooded = Set(ids.filter { id in
+                        guard let at = state.lastFullAnnounce[id], let digest,
+                              state.lastFullAnnounceContent[id] == digest else { return false }
+                        return UInt64(max(0, at.timeIntervalSince1970)) == second
+                    })
+                    if flooded.count < ids.count {
+                        return .merge(ids.map {
+                            flooded.contains($0) ? emitGovernedAnnounce(&state, on: $0, repair: true)
+                                                 : governedAnnounce(&state, on: $0, repair: true)
+                        } + [probes])
+                    }
+                }
+                noteDeliveryAnnounceSecond(&state, second)
+                return .merge(.send(.endpoint(.announce(destinationHash: hash,
+                                                        appData: deliveryAnnounceAppData(state)))),
+                              probes)
 
             case let .announceDeliveryOnInterface(interfaceID):
                 guard state.deliveryDestinationHash != nil else { return .none }
                 return .merge(governedAnnounce(&state, on: interfaceID, repair: false),
+                              armAnnounceProbes(&state, [interfaceID]))
+
+            case let .announceDeliveryFullOnInterface(interfaceID):
+                guard state.deliveryDestinationHash != nil else { return .none }
+                return .merge(governedAnnounce(&state, on: interfaceID, repair: true),
                               armAnnounceProbes(&state, [interfaceID]))
 
             case let .setQuietAnnouncesAllowed(id, allowed):

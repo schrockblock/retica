@@ -356,4 +356,85 @@ private final class Node {
         #expect(hubStore.state.learned[node.delivery]?.interfaceID == second)
         await node.store.send(.endpoint(.stop))
     }
+
+    /// Same second, explicit: a reconnect's quiet announce goes out at 10.2 s; the user saves a new
+    /// name and the host announces it at 10.5 s. Sent in that second, the hub would drop the new
+    /// announce (emission time not newer) while the governor recorded it as flooded there. It waits
+    /// for the next second, still full, carrying the new name, and the hub ends up with it.
+    @Test func aNameChangeInTheSameSecondAsAGovernedAnnounceEndsWithTheHubHoldingTheNewName() async {
+        let node = Node(base: Date(timeIntervalSince1970: 1_700_000_000.2))
+        await node.store.send(.setDisplayName("Old", stampCost: nil))
+        await node.allowQuiet(hub)
+        await node.connect(hub)
+        await node.register()
+        await node.advance(10)
+        await node.reconnect(hub)
+        #expect(node.quiet(on: hub).count == 1, "the reconnect's announce is quiet")
+        await node.advance(milliseconds: 300)
+        await node.store.send(.setDisplayName("New", stampCost: nil))
+        await node.store.send(.announceDelivery)
+        await node.store.skipReceivedActions(strict: false)
+        #expect(node.raws(on: hub).count == 2, "nothing more in the same second")
+        await node.advance(milliseconds: 600)
+        let raws = node.raws(on: hub)
+        #expect(raws.count == 3, "deferred to the next second, not dropped")
+        #expect(node.full(on: hub).count == 2, "and still full")
+
+        // The hub: the first connection carried the registration, the second the rest.
+        let first = InterfaceID("hub-conn-1"), second = InterfaceID("hub-conn-2")
+        let hubStore = TestStore(initialState: Transport.State()) { Transport() } withDependencies: {
+            $0.transportDate = .constant(Date(timeIntervalSince1970: 1_700_000_020))
+        }
+        hubStore.exhaustivity = .off
+        await hubStore.send(.interfaceConnected(first, .tcp))
+        await hubStore.send(.interfaceConnected(second, .tcp))
+        await hubStore.send(.received(first, raws[0]))
+        await hubStore.send(.received(second, raws[1]))
+        await hubStore.send(.received(second, raws[2]))
+        await hubStore.skipReceivedActions(strict: false)
+        let learned = hubStore.state.learned[node.delivery]
+        #expect(learned?.appData.flatMap(LXMFAnnounceData.parse)?.displayName == "New")
+        await node.store.send(.endpoint(.stop))
+    }
+
+    /// Same second, explicit, nothing new: the registration's full announce went out at 0.2 s and
+    /// the host announces again at 0.5 s with the same content. That is a duplicate of what the hub
+    /// already flooded (a peer hearing it first still takes it), so it goes out at once.
+    @Test func anExplicitAnnounceDuplicatingAFullOneInTheSameSecondGoesOutAtOnce() async {
+        let node = Node(base: Date(timeIntervalSince1970: 1_700_000_000.2))
+        await node.allowQuiet(hub)
+        await node.connect(hub)
+        await node.register()
+        await node.advance(milliseconds: 300)
+        await node.store.send(.announceDelivery)
+        await node.store.skipReceivedActions(strict: false)
+        #expect(node.full(on: hub).count == 2, "at once, not deferred")
+        await node.store.send(.endpoint(.stop))
+    }
+
+    /// `.announceDeliveryFullOnInterface` (the host's radio-down re-announce) is full where the
+    /// governor would send quiet: with consent, 10 s after the last full announce, content unchanged.
+    /// In the same second as a governed announce it waits for the next second, still full.
+    @Test func aFullOnInterfaceAnnounceIsFullInsideTheIntervalAndWaitsOutTheSameSecond() async {
+        let node = Node(base: Date(timeIntervalSince1970: 1_700_000_000.2))
+        await node.allowQuiet(hub)
+        await node.connect(hub)
+        await node.register()
+        await node.advance(10)
+        await node.store.send(.announceDeliveryFullOnInterface(hub))
+        await node.store.skipReceivedActions(strict: false)
+        #expect(node.full(on: hub).count == 2, "full at once, inside the interval")
+        #expect(node.quiet(on: hub).isEmpty)
+        await node.advance(10)
+        await node.reconnect(hub)
+        #expect(node.quiet(on: hub).count == 1, "a governed announce after it is quiet")
+        await node.advance(milliseconds: 300)
+        await node.store.send(.announceDeliveryFullOnInterface(hub))
+        await node.store.skipReceivedActions(strict: false)
+        #expect(node.raws(on: hub).count == 3, "nothing more in the same second")
+        await node.advance(milliseconds: 600)
+        #expect(node.raws(on: hub).count == 4, "deferred to the next second")
+        #expect(node.full(on: hub).count == 3, "and full")
+        await node.store.send(.endpoint(.stop))
+    }
 }
