@@ -172,11 +172,12 @@ enum DropOrder: Sendable, CaseIterable { case holdFirst, closeFirst }
     /// The copy went out once on a link that then closed. Each link request times out after
     /// `LinkTiming.defaultEstablishmentTimeout` (15 s), which `LXMFNode` reports as a path-shaped
     /// failure (`.pathLostAndClosed`); the hub answers each path request 1 s later. A request counts
-    /// only when the copy is due, the hand-off comes when the request that made attempt 3 fails, and
-    /// the destination is given up at its sixth establishment.
+    /// only when the copy is due, the hand-off comes when the request that made attempt 3 goes on the
+    /// wire (ruling R58), and the copy fails when its attempts are spent.
     ///
     /// Times (s): link closed 1; requests 1 (copy not yet due), 17 (attempt 2), 33 (3), 49 (4),
-    /// 65 (5); attempt 3's request times out at 48: hand-off; attempt 5's retry wait runs out at 75
+    /// 65 (5); attempt 3's request is sent at 33: hand-off (48 s when it waited for that request's
+    /// timeout, fix round 3); attempt 5's retry wait runs out at 75
     /// with the attempts spent: failed (the destination's own budget would end it at 81). Against
     /// the clock alone with a link that answers (hand-off 20 s, failure 50 s), each attempt here
     /// takes one establishment timeout plus the path answer (16 s) instead of one retry wait.
@@ -202,18 +203,47 @@ enum DropOrder: Sendable, CaseIterable { case holdFirst, closeFirst }
             if timeouts.contains(now) { await send(store, .pathLostAndClosed(destinationHash: dest)) }
             if answers.contains(now) { await send(store, .learnedPath(destinationHash: dest)) }
             let log = store.state.log
+            var requested = false
             for entry in log[seen...] {
-                if entry == .requestLink(destinationHash: dest) { timeouts.append(now + 15) }
+                if entry == .requestLink(destinationHash: dest) { timeouts.append(now + 15); requested = true }
                 if entry == .requestPath(destinationHash: dest) { answers.append(now + 1) }
             }
             seen = log.count
+            // No link cost: each LINKREQUEST goes on the wire at once (`LXMFNode` reports it).
+            if requested { await send(store, .linkRequestSent(destinationHash: dest)) }
             if handedAt == nil, store.state.handedOff(msg) { handedAt = now }
             if failedAt == nil, store.state.failed(msg) { failedAt = now; break }
         }
-        #expect(handedAt == 48, "handed off at \(String(describing: handedAt)) s")
+        #expect(handedAt == 33, "handed off at \(String(describing: handedAt)) s")
         #expect(failedAt == 75, "failed at \(String(describing: failedAt)) s")
         #expect(store.state.transmissions(of: msg) == 1, "the message itself went out once")
         #expect(store.state.linkRequestsTo(dest) == 5)
+    }
+
+    /// Review round 3, M1: nothing hands off while held. The third link request for a queued message
+    /// is out when the hold starts; its transmission report, or its outcome (the link closing), then
+    /// arrives while held. The hand-off it reaches waits for the release (`handOffsDeferred`).
+    @Test(arguments: [true, false])
+    func aHandOffReachedWhileHeldWaitsForTheRelease(byTransmission: Bool) async {
+        let msg = message()
+        let dest = msg.destinationHash
+        var state = LXMFRouter.State()
+        state.knownPaths.insert(dest)
+        state.fallbackEligible.insert(msg.hash)
+        let clock = TestClock()
+        let store = makeStore(state, clock)
+        await send(store, .send(message: msg, desiredMethod: .direct))   // request 1 (queued)
+        await send(store, .linkClosed(destinationHash: dest))            // request 2
+        await send(store, .linkClosed(destinationHash: dest))            // request 3
+        #expect(store.state.router.establishAttempts[dest] == LXMFDelivery.propagationFallbackAfterAttempts)
+        await send(store, .setHold(true))
+        await send(store, byTransmission ? .linkRequestSent(destinationHash: dest)
+                                         : .linkClosed(destinationHash: dest))
+        #expect(!store.state.handedOff(msg), "no hand-off while held")
+        #expect(store.state.router.handOffsDeferred == [msg.hash])
+        await send(store, .setHold(false))
+        #expect(store.state.handedOff(msg), "handed off at the release")
+        #expect(store.state.router.handOffsDeferred.isEmpty)
     }
 
     /// R55's other bound: a copy whose link requests all fail before it is due counts nothing for

@@ -41,6 +41,59 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    /// Ruling R58 (review round 3, I1): with the recipient off and the connection stable, the node
+    /// accepts the message about 22 s after the send, as before fix round 3. The delivery copy's
+    /// third link request hands off as it goes on the wire; waiting for that request's outcome (the
+    /// 15 s establishment timeout) made it 37 s. Router trace: link request 1 s, park 15 s, third
+    /// request 22 s. (A tiny message goes opportunistically, counted by its timer: 20 s, unchanged.)
+    @Test(arguments: [MessageSize.fillsALinkPacket, .resource])
+    func aMessageToAPhoneThatIsOffReachesTheNodeAtTheThirdLinkRequest(size: MessageSize) async {
+        let world = MessagingWorld()
+        let net = await world.production()
+        let (alice, bob) = (net.alice, net.bob)
+        world.unplug(bob.port)
+        let start = world.elapsed
+        let sent = await alice.send(alice.text(size, to: bob), to: bob, fallbackToPropagation: true)
+        await world.advance(upTo: 120, promptly: true, until: { !alice.outcomes(of: sent).isEmpty })
+        let at = (world.elapsed - start).components.seconds
+        #expect(alice.outcomes(of: sent) == [.acceptedByPropagationNode(sent)])
+        #expect(at >= 21 && at <= 23, "accepted by the node \(at) s after the send")
+        await world.shutDown()
+    }
+
+    /// Review round 3, M2: "the link never returns" through the real stack, not a router test fed its
+    /// closes by hand. Alice has a live link to bob; bob is unplugged; her next message goes out on
+    /// that link and is never proved. The link dies by its own keepalive (LinkSession), every link
+    /// request after it dies by its establishment deadline, and each outcome reaches the router, so
+    /// the copy, which counts only what goes on the wire (R55), still ends: failed.
+    @Test func aMessageOnALinkThatNeverReturnsStillFails() async {
+        let world = MessagingWorld()
+        let net = await world.production()
+        let (alice, bob) = (net.alice, net.bob)
+        let first = await alice.send(alice.text(.fillsALinkPacket, to: bob), to: bob)
+        await world.advance(upTo: 60, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.confirmed(first)])
+        world.unplug(bob.port)
+        await world.advance(seconds: 2)                    // a later timestamp: a different message
+        let start = world.elapsed
+        let second = await alice.send(alice.text(.resource, to: bob), to: bob)
+        // Watch the copy wait, due, for a link that is being re-requested (the path that depends on
+        // every link request's outcome reaching the router).
+        var waitedDue = false
+        let ended = await world.advance(upTo: 1800, until: {
+            if alice.store.state.router.dueAwaitingLink.contains(.delivery(second)) { waitedDue = true }
+            return !alice.outcomes(of: second).isEmpty
+        })
+        let at = (world.elapsed - start).components.seconds
+        #expect(ended, "no outcome in 30 minutes")
+        #expect(waitedDue, "the copy never waited for its link")
+        // Measured: the transfer dies with the link, the link requests time out by their 15 s
+        // deadline, and the copy fails 72 s after the send.
+        #expect(alice.outcomes(of: second) == [.failed(second)], "after \(at) s")
+        #expect(at <= 90, "failed after \(at) s")
+        await world.shutDown()
+    }
+
     /// The node has the message and so does the phone's direct copy: the app shows it once.
     @Test(arguments: [MessageSize.tiny, .resource])
     func aMessageThatArrivesBothWaysIsShownOnce(size: MessageSize) async {

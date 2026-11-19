@@ -2254,6 +2254,19 @@ public struct LXMFNode {
                 return .concatenate(.send(.endpoint(.linkPlane(.abandonStampSearches(destinationHash: dest)))),
                                     .send(.router(.linkClosed(destinationHash: dest))))
 
+            // The LINKREQUEST of a link the router asked for has just been transmitted (LinkSession
+            // assigns the link id and transmits in one reduction, LinkSession.swift:525-527; LinkPlane
+            // reports it as `localLinkOpened`). From here it can no longer be refunded, so the router
+            // arms the hand-offs its count reaches now (ruling R58). Only the router's own initiator
+            // links count: an owned link (a propagation peer sync) and an accepted one are not its.
+            case let .endpoint(.linkPlane(.delegate(.localLinkOpened(linkID)))):
+                let plane = state.endpoint.linkPlane
+                guard let link = plane.links.first(where: { $0.linkID == linkID && $0.role == .initiator }),
+                      plane.linkOwners[link.id] == nil,
+                      state.router.directLinks[link.destinationHash] == .establishing
+                else { return .none }
+                return .send(.router(.linkRequestSent(destinationHash: link.destinationHash)))
+
             // --- Direct-over-link: endpoint delegates → router actions ---
             case let .endpoint(.delegate(.linkEstablished(linkID, dest))):
                 state.failedRoutes[dest] = nil

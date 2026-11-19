@@ -289,9 +289,10 @@ public struct LXMFRouter {
         /// entry leaves when the copy is charged, retries or settles.
         public var dueAwaitingLink: Set<DeliveryKey> = []
         /// Per destination with a link request outstanding that counted an attempt for some copy:
-        /// those copies, each with its `prepaid` before the charge. The request's outcome concludes
-        /// it (`.linkEstablished`, or the close of the still-establishing link): only then is its
-        /// count final and the hand-off it may arm armed. A refund (`.refundEstablishment`: the
+        /// those copies, each with its `prepaid` before the charge. The request's transmission
+        /// (`.linkRequestSent`) or, failing that, its outcome (`.linkEstablished`, or the close of the
+        /// still-establishing link) concludes it: only then is its count final and the hand-off it
+        /// may arm armed (ruling R58). A refund (`.refundEstablishment`: the
         /// request never left this node) gives each attempt back instead. Bound: at most one entry
         /// per destination `.establishing`, removed at the request's outcome, refund or give-up.
         public var linkRequestCharges: [Data: [DeliveryKey: Bool]] = [:]
@@ -299,6 +300,10 @@ public struct LXMFRouter {
         /// its close is not an outcome that arms hand-offs. Bound: destinations `.establishing`,
         /// removed at that close, the link-up, or give-up.
         public var refundedLinkRequests: Set<Data> = []
+        /// Messages whose hand-off a link request's transmission or outcome reached while held: they
+        /// hand off at the release, as nothing hands off while held. Bound: a subset of
+        /// `fallbackEligible`, emptied at every release.
+        public var handOffsDeferred: Set<Data> = []
         public init() {}
     }
 
@@ -508,6 +513,11 @@ public struct LXMFRouter {
         /// request (`LXMFNode`: a `.pathStale` failure with little clock behind it): that attempt is
         /// not counted. Sent just before the `.pathLostAndClosed` it explains.
         case refundEstablishment(destinationHash: Data)
+        /// The LINKREQUEST of the link this router asked for to `destinationHash` went on the wire
+        /// (`LXMFNode`, from LinkPlane's `localLinkOpened`): it can no longer be refunded, so the
+        /// hand-offs its count reaches are armed now (ruling R58), not at its outcome an
+        /// establishment timeout later. Ignored unless the destination is `.establishing`.
+        case linkRequestSent(destinationHash: Data)
         /// `linkClosed`, preceded by the inverse of `learnedPath`: forget that a usable route to
         /// `dest` exists, THEN close. Sent when a link failure was PATH-shaped — the route is
         /// falsified, so re-establishing against it is wasted budget. `establish` consequently
@@ -600,7 +610,8 @@ public struct LXMFRouter {
         /// as the clock alone. And (B) no spend: holds and releases with no clock time between them
         /// count no attempt and fail nothing.
         ///
-        /// At the release: every copy due while held retries (`.retryDue`) when it can transmit; a
+        /// At the release: every hand-off a link request reached while held goes
+        /// (`handOffsDeferred`); every copy due while held retries (`.retryDue`) when it can transmit; a
         /// due link copy whose link is down waits for it (`dueAwaitingLink`), its attempt counted by
         /// the request for its link, and goes at once when the link comes up; every park due while
         /// held runs its deadline; every other parked destination asks for its path again without
@@ -993,6 +1004,14 @@ public struct LXMFRouter {
             /// A copy that is not due is not counted: a link that drops and is re-requested with no
             /// time passing spends nothing (Invariant B), and a copy counts at most once per retry
             /// wait.
+            ///
+            /// The one exception to "counted only when something goes on the wire": a link whose key
+            /// search fails `.stampFailure` (the destination's link cost is above
+            /// `LinkPlane.maxLinkStampCost`, or the search timed out) sent no LINKREQUEST, yet keeps
+            /// this count. `LXMFNode` reports it as a plain close, which the router cannot tell from a
+            /// refused handshake. Reference counts one attempt per link it creates, stamped or not
+            /// (LXMRouter.py:3215-3231), and the establishment budget bounds it. Only `.pathStale` is
+            /// refunded (`.refundEstablishment`).
             func chargeDueLinkCopies(_ state: inout State, _ dest: Data) -> (Effect<Action>, [DeliveryKey: Bool]) {
                 let due = state.dueAwaitingLink.filter {
                     guard $0.leg == .delivery, case let .direct(d, _, _) = state.pendingDeliveries[$0]?.resend
@@ -1016,23 +1035,40 @@ public struct LXMFRouter {
                 }
                 return (.merge(effects), charged)
             }
-            /// The outcome of `dest`'s outstanding link request is in: the link came up, or the
-            /// still-establishing link closed. The request went on the wire (one that never left was
-            /// refunded before its close, `refundedLinkRequests`), so what it counted is final, and the
-            /// hand-off it reaches is armed now: for each copy it counted, and for messages queued
-            /// behind it (by the destination's establishment attempts). Hand-offs are armed by counted
-            /// attempts only (R55); a park's path request cannot be refunded, so `.pathRequestDeadline`
-            /// arms them at once.
+            /// `dest`'s outstanding link request is known to have gone on the wire (ruling R58): its
+            /// LINKREQUEST was transmitted (`.linkRequestSent`, the normal case, the moment it leaves),
+            /// or its outcome came in (`.linkEstablished`, or the close of the still-establishing link;
+            /// a fallback for a request whose transmission was not reported). Only a request that never
+            /// left can be refunded (`.pathStale`: the stale-route gate at the open, or a key search
+            /// ended first), and that refund comes before the close (`refundedLinkRequests`). So what
+            /// the request counted is final, and the hand-off it reaches is armed now: for each copy it
+            /// counted, and for messages queued behind it (by the destination's establishment
+            /// attempts). Hand-offs are armed by counted attempts only (R55); a park's path request
+            /// cannot be refunded, so `.pathRequestDeadline` arms them at once. Held, they wait for the
+            /// release (`armHandOffs`). A second call for the same request finds nothing new to arm
+            /// (each hand-off fires once per message).
             func linkRequestConcluded(_ state: inout State, _ dest: Data) -> Effect<Action> {
                 let charged = state.linkRequestCharges.removeValue(forKey: dest) ?? [:]
                 let refunded = state.refundedLinkRequests.remove(dest) != nil
                 guard state.directLinks[dest] == .establishing, !refunded else { return .none }
-                var effects = [startFallbackForQueued(&state, dest, attempts: state.establishAttempts[dest] ?? 0)]
+                var hashes: [Data] = []
+                if (state.establishAttempts[dest] ?? 0) >= LXMFDelivery.propagationFallbackAfterAttempts {
+                    hashes += (state.outboundQueue[dest] ?? []).map(\.hash)
+                }
                 for key in charged.keys.sorted(by: { $0.messageHash.lexicographicallyPrecedes($1.messageHash) })
                 where (state.pendingDeliveries[key]?.attempts ?? 0) >= LXMFDelivery.propagationFallbackAfterAttempts {
-                    effects.append(startFallbackIfEligible(&state, key.messageHash))
+                    hashes.append(key.messageHash)
                 }
-                return .merge(effects)
+                return armHandOffs(&state, hashes)
+            }
+            /// Hand off these messages now, or, held, at the release (`handOffsDeferred`): nothing
+            /// hands off while held (`State.held`, spec Amendment A3).
+            func armHandOffs(_ state: inout State, _ hashes: [Data]) -> Effect<Action> {
+                guard !state.held else {
+                    state.handOffsDeferred.formUnion(hashes.filter { state.fallbackEligible.contains($0) })
+                    return .none
+                }
+                return .merge(hashes.map { startFallbackIfEligible(&state, $0) })
             }
             // Tear down a direct link, reaping its in-flight Resource entry. `linkResourceInFlight`
             // is keyed on the linkID carried by `.active`, so it can only be reaped BEFORE
@@ -1636,6 +1672,9 @@ public struct LXMFRouter {
             case let .linkClosed(dest):
                 return closed(&state, dest)
 
+            case let .linkRequestSent(dest):
+                return linkRequestConcluded(&state, dest)
+
             case let .refundEstablishment(dest):
                 // The copies that request counted (R55) get their attempts back too, and are due
                 // again: the next request made for them counts them. No hand-off was armed for
@@ -2004,6 +2043,10 @@ public struct LXMFRouter {
                 // The rule is at `Action.setHold`: act ONCE on what came due while held; leave every
                 // running timer alone (spec Amendment A3, "resume where it stood").
                 var effects: [Effect<Action>] = []
+                // Hand-offs a link request reached while held go now (`handOffsDeferred`).
+                let deferred = state.handOffsDeferred.sorted { $0.lexicographicallyPrecedes($1) }
+                state.handOffsDeferred = []
+                effects.append(contentsOf: deferred.map { startFallbackIfEligible(&state, $0) })
                 // Copies due while held first, so that a delivery copy whose link is down is due
                 // (`dueAwaitingLink`) when the establishments below request its link, and that request
                 // counts its attempt (R55).

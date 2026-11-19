@@ -53,9 +53,9 @@ private func makeStore(_ state: LXMFRouter.State, clock: TestClock<Duration>) ->
     store.exhaustivity = .off   // the delivery copy's retry timer runs on by design
 }
 
-/// The link-establishment budget counts too: the third `requestLink` for a queued copy hands off,
-/// once that request is known to have gone out: at its outcome, here its link closing (R55: a
-/// hand-off is armed by counted attempts only, and a request that never left is refunded first).
+/// The link-establishment budget counts too: the third `requestLink` for a queued copy hands off
+/// when that request goes on the wire (`.linkRequestSent`, ruling R58; a request still in its key
+/// search can be refunded as never sent, so asking is not enough).
 @Test @MainActor func fallbackDueAtTheThirdLinkAttempt() async {
     let msg = makeMessage()
     let h = msg.hash
@@ -64,18 +64,18 @@ private func makeStore(_ state: LXMFRouter.State, clock: TestClock<Duration>) ->
     await store.send(.markFallbackEligible(messageHash: h))
     await store.send(.send(message: msg, desiredMethod: .direct))          // link attempt 1
     await store.send(.linkClosed(destinationHash: dest))                     // link attempt 2
-    await store.send(.linkClosed(destinationHash: dest))                     // link attempt 3
     await store.skipReceivedActions(strict: false)
-    #expect(store.state.establishAttempts[dest] == LXMFDelivery.propagationFallbackAfterAttempts)
-    #expect(store.state.pendingPropagatedCopies.isEmpty, "not before the third request's outcome")
+    #expect(store.state.pendingPropagatedCopies.isEmpty)
     store.exhaustivity = .on
-    await store.send(.linkClosed(destinationHash: dest)) {                   // its outcome; attempt 4
-        $0.establishAttempts[dest] = LXMFDelivery.propagationFallbackAfterAttempts + 1
+    await store.send(.linkClosed(destinationHash: dest)) {                   // link attempt 3
+        $0.establishAttempts[dest] = LXMFDelivery.propagationFallbackAfterAttempts
+    }
+    await store.receive(.delegate(.requestLink(destinationHash: dest)))
+    await store.send(.linkRequestSent(destinationHash: dest)) {             // ...on the wire
         $0.fallbackEligible.remove(h)
         $0.pendingPropagatedCopies.insert(h)
     }
     await store.receive(.delegate(.propagationFallbackDue(messageHash: h)))
-    await store.receive(.delegate(.requestLink(destinationHash: dest)))
 }
 
 /// A park spends the same budget: the third path request for a queued copy hands off.
