@@ -905,16 +905,19 @@ public struct LXMFNode {
     /// deaf for minutes after a restart (past both early repairs) is still repaired without a
     /// reconnect. Repairs on a connection: the first `maxRepairAnnounces` (2) on any hub; after
     /// them, one per unanswered probe only where the hub has answered a probe of ours before in this
-    /// process (`State.echoingHubs`), and at most one per `minRepairInterval` (5 minutes). A hub
-    /// that never answers path requests (one that is not a transport node) is thus not announced
-    /// to every 30 minutes. An answer at any point returns the probe to its steady state.
+    /// process (`State.echoingHubs`), at most one per `minRepairInterval` (5 minutes), and at most
+    /// `maxUnansweredLaterRepairs` (2) in a row that draw no answer; an answer re-arms them. A hub
+    /// that never answers path requests (one that is not a transport node), or that answered once
+    /// and then stopped, is thus not announced to every 30 minutes. An answer at any point returns
+    /// the probe to its steady state.
     ///
     /// Why it never stops: a reference RNS 1.6 transport hub forgets a path nothing was routed
     /// along `UNUSED_PATH_LINGER` (1 h 45 min, Transport.py:228, :451-454) after it stored the
     /// announce (cull :1145; the "used" mark is set only by routing a packet, :1618, :2387, :2440,
     /// :3641, not by answering a path request, :3809-3871). A connected node nobody writes to is
-    /// thus forgotten between its host's announces. The steady probe finds the hub silent within
-    /// 30 minutes and repairs. Where the host allows quiet announces on the interface
+    /// thus forgotten between its host's announces. The steady probe finds the hub silent and
+    /// repairs: without quiet consent it is timed just after the cull of our last full announce
+    /// there (`cullProbeDelay`), so the hub is without us for about 75 s. Where the host allows quiet announces on the interface
     /// (`.setQuietAnnouncesAllowed`), the cull is prevented instead: every `quietRefreshInterval`
     /// (90 minutes) of connection one QUIET announce goes out there, which the hub adopts as a
     /// fresh path (a newer emission, :2517-2521, rewrites the entry with a new timestamp, :2726;
@@ -937,11 +940,13 @@ public struct LXMFNode {
     /// before a probe or the window after it, `CancelID.announceProbe`) and one quiet-refresh timer
     /// (`CancelID.quietRefresh`), both cancelled on disconnect, stop and deregistration. Path
     /// requests: at most one per `announceProbeDelay` early on, then at least `probeBackoff[0]`
-    /// (5 minutes) apart, and one per 30 minutes in the steady state. Repair announces: the first
-    /// `maxRepairAnnounces` (2), then (echoing hubs only) at most one per `minRepairInterval`; in the
-    /// steady state (or once the backoff has reached 30 minutes) at most one per 30 minutes. A hub
-    /// that never answered gets the two and no more. Quiet announces from the refresh: one per
-    /// `quietRefreshInterval`, only where the host allows them. The next `interfaceConnected` for the interface starts a
+    /// (5 minutes) apart, and one per 30 minutes in the steady state (plus, without quiet consent,
+    /// one timed at `cullProbeDelay` after each full announce). Repair announces: the first
+    /// `maxRepairAnnounces` (2), then (echoing hubs only) at most one per `minRepairInterval` and at
+    /// most `maxUnansweredLaterRepairs` (2) since the last answer: a connection whose hub stops
+    /// answering sends at most 4 repairs. A hub that never answered gets the two and no more. Quiet
+    /// announces from the refresh: one per `quietRefreshInterval`, only where the host allows them.
+    /// The next `interfaceConnected` for the interface starts a
     /// fresh probe whether or not an `interfaceDisconnected` came before it (a `.connect` on an
     /// online TCP slot redials without one). A connect sends nothing itself: it only restarts the
     /// wait. A host announce on the interface restarts the wait (the probe checks the latest
@@ -966,15 +971,24 @@ public struct LXMFNode {
         public internal(set) var lastRepairAt: Date? = nil
         /// When the probe's timer fires next (`transportDate`), nil when none runs.
         public internal(set) var dueAt: Date? = nil
+        /// Repairs sent beyond the connection's first `maxRepairAnnounces` since the hub last
+        /// answered. At `maxUnansweredLaterRepairs` they stop until the hub answers again.
+        public internal(set) var unansweredLaterRepairs: Int = 0
+        /// When the last FULL delivery announce went out on this interface during this connection
+        /// (`cullProbeDelay`).
+        public internal(set) var lastFullAt: Date? = nil
 
         public init(phase: Phase, repairs: Int, silentProbes: Int = 0, echoed: Bool = false,
-                    lastRepairAt: Date? = nil, dueAt: Date? = nil) {
+                    lastRepairAt: Date? = nil, dueAt: Date? = nil, unansweredLaterRepairs: Int = 0,
+                    lastFullAt: Date? = nil) {
             self.phase = phase
             self.repairs = repairs
             self.silentProbes = silentProbes
             self.echoed = echoed
             self.lastRepairAt = lastRepairAt
             self.dueAt = dueAt
+            self.unansweredLaterRepairs = unansweredLaterRepairs
+            self.lastFullAt = lastFullAt
         }
     }
 
@@ -998,6 +1012,21 @@ public struct LXMFNode {
     static let probeBackoff: [Duration] = [.seconds(5 * 60), .seconds(10 * 60), .seconds(20 * 60), .seconds(30 * 60)]
     /// Repairs beyond the first `maxRepairAnnounces` of a connection are at least this far apart.
     static let minRepairInterval: TimeInterval = 5 * 60
+    /// Repairs beyond the first `maxRepairAnnounces` of a connection that may go unanswered in a
+    /// row; then none until the hub answers again. A hub that answered once and then stopped
+    /// answering path requests (reconfigured as non-transport; one dropping unstamped requests)
+    /// while it still routes would otherwise get a full, flooded announce every 30 minutes for
+    /// ever: silence there is no longer evidence that the hub lost us.
+    static let maxUnansweredLaterRepairs = 2
+    /// Reference RNS 1.6 `UNUSED_PATH_LINGER` on a transport instance (Transport.py:228, :451-454):
+    /// a hub forgets an unused path this long after the announce it adopted for it (cull :1145).
+    static let hubUnusedPathLinger: TimeInterval = 60 * 60 * 1.75
+    /// Where quiet announces are not allowed (so nothing refreshes the hub's entry between full
+    /// announces), the probe after an answer goes no later than this long after the last full
+    /// announce on the interface: just after the hub's cull can first have fired (its cull pass runs
+    /// every 5 s, Transport.py:345), so a culled path is repaired about 75 s after the cull, not up
+    /// to 30 minutes later.
+    static let cullProbeDelay: TimeInterval = hubUnusedPathLinger + 60
 
     /// The probe's steady state, after the hub answered: ask again this long after the answer.
     static let steadyProbeInterval: Duration = .seconds(30 * 60)
@@ -1329,7 +1358,12 @@ public struct LXMFNode {
                 // there: one quiet announce, so the hub's path never ages to reference's unused-path
                 // linger. Never full (rule 3 of the governor does not apply: this is no repair).
                 // Not when ratchets are on with an empty ring: a quiet announce would carry none.
-                guard state.announceProbes[id] != nil, state.quietAnnouncesAllowed.contains(id),
+                // A tick with no probe entry is an orphan: a connect and its disconnect handled
+                // before the connect's timer had started, so the disconnect's cancel found nothing
+                // to cancel. It stops itself here (bound: one inert tick, at most
+                // `quietRefreshInterval` after that connect).
+                guard state.announceProbes[id] != nil else { return .cancel(id: CancelID.quietRefresh(id)) }
+                guard state.quietAnnouncesAllowed.contains(id),
                       let hash = state.deliveryDestinationHash,
                       state.endpoint.transport.interfaces[id] != nil else { return .none }
                 if let own = state.endpoint.transport.ownRatchets[hash], own.ring.isEmpty { return .none }
@@ -2359,29 +2393,42 @@ public struct LXMFNode {
 
             case let .endpoint(.transport(.delegate(.ownAnnounceEchoed(hash, id)))):
                 // The hub on `id` holds a path to us: the steady state, the next probe
-                // `steadyProbeInterval` from now. This hub answers probes: remembered for later
-                // silences (`State.echoingHubs`).
+                // `steadyProbeInterval` from now, or sooner, just after the hub's cull of our last
+                // full announce there (`cullProbeDelay`) where nothing quiet refreshes it. This hub
+                // answers probes: remembered for later silences (`State.echoingHubs`), and later
+                // repairs are re-armed.
                 guard hash == state.deliveryDestinationHash, var probe = state.announceProbes[id] else { return .none }
                 state.echoingHubs.insert(id)
                 probe.silentProbes = 0
                 probe.echoed = true
+                probe.unansweredLaterRepairs = 0
                 state.announceProbes[id] = probe
-                return scheduleProbe(&state, id, after: LXMFNode.steadyProbeInterval)
+                var wait = LXMFNode.seconds(LXMFNode.steadyProbeInterval)
+                if !state.quietAnnouncesAllowed.contains(id), let full = probe.lastFullAt {
+                    let untilCull = full.addingTimeInterval(LXMFNode.cullProbeDelay).timeIntervalSince(transportDate.now)
+                    if untilCull > 0 { wait = min(wait, untilCull) }
+                }
+                return scheduleProbe(&state, id, after: .milliseconds(Int((wait * 1000).rounded(.up))))
 
             case let .announceEchoWindowElapsed(id):
                 // No answer: the hub does not know us. Repair (announce again there) when the
                 // connection's early repairs are not spent, or when this hub has answered a probe
-                // before and the last repair is `minRepairInterval` old; then ask again after
+                // before, the last repair is `minRepairInterval` old and fewer than
+                // `maxUnansweredLaterRepairs` later repairs went unanswered; then ask again after
                 // `nextProbeDelay`. The probe never stops while the interface is connected.
                 guard var probe = state.announceProbes[id], probe.phase == .awaitingEcho,
                       state.deliveryDestinationHash != nil else { return .none }
                 let now = transportDate.now
                 probe.silentProbes += 1
                 let spaced = probe.lastRepairAt.map { abs(now.timeIntervalSince($0)) >= LXMFNode.minRepairInterval } ?? true
-                let repairs = probe.repairs < LXMFNode.maxRepairAnnounces || (state.echoingHubs.contains(id) && spaced)
+                let early = probe.repairs < LXMFNode.maxRepairAnnounces
+                let later = !early && state.echoingHubs.contains(id) && spaced
+                    && probe.unansweredLaterRepairs < LXMFNode.maxUnansweredLaterRepairs
+                let repairs = early || later
                 if repairs {
                     probe.repairs += 1
                     probe.lastRepairAt = now
+                    if later { probe.unansweredLaterRepairs += 1 }
                 }
                 state.announceProbes[id] = probe
                 let next = scheduleProbe(&state, id, after: LXMFNode.nextProbeDelay(after: probe))
@@ -2529,6 +2576,7 @@ public struct LXMFNode {
         state.lastFullAnnounceContent = state.lastFullAnnounceContent.filter { at[$0.key] != nil }
         state.lastFullAnnounceContent[id] = content
         state.lastFullAnnounce = at
+        state.announceProbes[id]?.lastFullAt = now
     }
 
     /// Start, or restart, the wait before asking the hub on `id` whether it heard our delivery

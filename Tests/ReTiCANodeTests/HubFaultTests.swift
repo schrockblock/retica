@@ -247,6 +247,26 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    /// A hub that answered the launch probe and then never answers another path request (it still
+    /// routes: reconfigured as non-transport, or dropping unstamped requests). A day connected: the
+    /// connection's two repairs, two more (it had answered), then only the 30-minute probe. Without
+    /// the stop this was a full, flooded announce every 30 minutes (49 a day).
+    @Test func aHubThatAnsweredOnceThenNeverAgainGetsAtMostFourRepairsADay() async {
+        let world = MessagingWorld()
+        let alice = world.messenger("alice", on: [.uplink])
+        let relay = world.relay()
+        await relay.comeOnline()
+        await alice.comeOnline()
+        await world.advance(seconds: 240, step: 5)
+        #expect(alice.store.state.echoingHubs == [alice.relaySlotID])
+        let before = world.announcesSent(by: alice).full
+        world.hubAnswersNoPathRequests(relay)
+        await world.advance(seconds: 24 * 3600, step: 600)
+        #expect(world.announcesSent(by: alice).full == before + 4, "two early and two later repairs, then none")
+        #expect(world.probesSent(by: alice) > 45, "still asking every 30 minutes")
+        await world.shutDown()
+    }
+
     // MARK: A hub that forgets idle clients (MODELLED from reference RNS 1.6; evidence about the MODEL)
 
     /// Two clients idle behind a hub that forgets a path nothing was routed along 1 h 45 min after
@@ -287,18 +307,19 @@ import ComposableArchitecture
     }
 
     /// Bob's host does not allow quiet announces. The hub forgets him 1 h 45 min after each
-    /// announce; the library's probe, asking every 30 minutes once the hub has answered, finds the
-    /// hub silent and repairs (one full announce), so he is unreachable for under 30 minutes after
-    /// each cull, and each cull costs exactly one full announce. Six idle hours, then a message.
-    @Test func anIdleClientThatMayNotAnnounceQuietlyIsRelearnedWithinThirtyMinutesOfACull() async {
+    /// announce; the library times one probe 60 s after that (`LXMFNode.cullProbeDelay`, from the
+    /// last full announce it sent there), finds the hub silent and repairs (one full announce). So
+    /// he is unreachable for about 75 s after each cull (60 s to the probe, 15 s window), and each
+    /// cull costs exactly one full announce. Six idle hours, then a message.
+    @Test func anIdleClientThatMayNotAnnounceQuietlyIsRelearnedWithinTwoMinutesOfACull() async {
         let world = MessagingWorld()
         let (alice, bob) = await idleBehindAForgetfulHub(world, bobQuiet: false)
         let start = world.announcesSent(by: bob)
         var culls = 0
         var longestGap = 0
         var forgottenSince: Int?
-        for _ in 0..<(6 * 60) {
-            await world.advance(seconds: 60, step: 60)
+        for _ in 0..<(6 * 360) {
+            await world.advance(seconds: 10, step: 10)
             let t = Int(world.elapsed.components.seconds)
             if world.hubKnows(bob) {
                 if let since = forgottenSince { longestGap = max(longestGap, t - since) }
@@ -308,14 +329,15 @@ import ComposableArchitecture
                 culls += 1
             }
         }
-        // A cull near the end: let its repair land (within the same 30-minute bound).
+        // A cull near the end: let its repair land (within the same bound).
         if let since = forgottenSince {
-            let relearned = await world.advance(upTo: 30 * 60 + 60, until: { world.hubKnows(bob) })
+            let relearned = await world.advance(upTo: 120, until: { world.hubKnows(bob) })
             #expect(relearned, "bob was not relearned after the last cull")
             longestGap = max(longestGap, Int(world.elapsed.components.seconds) - since)
         }
         #expect(culls >= 2, "the hub forgot bob \(culls) times in six hours")
-        #expect(longestGap <= 30 * 60 + 60, "unreachable for \(longestGap) s after a cull")
+        // 75 s, sampled every 10 s.
+        #expect(longestGap <= 90, "unreachable for \(longestGap) s after a cull")
         let sent = world.announcesSent(by: bob)
         #expect(sent.full == start.full + culls, "one full repair per cull, nothing periodic")
         #expect(sent.quiet == start.quiet)

@@ -104,6 +104,9 @@ private final class Node {
         }.map(\.packet)
     }
 
+    /// Wall time now, as the node's dependencies give it.
+    var now: Date { Date(timeIntervalSince1970: 1_700_000_000 + Double(epoch.duration(to: clock.now).components.seconds)) }
+
     /// Our QUIET delivery announces (context PATH_RESPONSE) sent on `id`.
     func quietAnnounces(on id: InterfaceID) -> Int {
         sent.value.filter {
@@ -387,6 +390,60 @@ private final class Node {
         #expect(node.announces(on: hub).count == 1)
         await node.advance(1)
         #expect(node.probes(on: hub).count == 1, "the steady probe")
+        await node.store.send(.endpoint(.stop))
+    }
+
+    /// A hub that answered once and then never again: the connection's two repairs, then two more
+    /// (it has answered before), and then no more repairs, only the 30-minute probe. An answer
+    /// re-arms them.
+    @Test func aHubThatStopsAnsweringGetsTwoLaterRepairsThenOnlyProbes() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()
+        await node.advance(77)
+        await node.hubEchoes(on: hub)                            // 77 s
+        // Silences: 1892 (repair 1), 2207 (repair 2), 2822 (repair 3), 4037 (repair 4),
+        // 5852 and every 1815 s after: no repair.
+        await node.advance(5852 - 77)
+        #expect(node.store.state.announceProbes[hub]?.repairs == 4)
+        #expect(node.announces(on: hub).count == 5)
+        await node.advance(24 * 3600)
+        #expect(node.announces(on: hub).count == 5, "two unanswered later repairs: stop repairing")
+        #expect(node.store.state.announceProbes[hub]?.repairs == 4)
+        #expect(node.probes(on: hub).count > 50, "it keeps asking every 30 minutes")
+        // An answer re-arms: the next silence is repaired again.
+        let due = node.store.state.announceProbes[hub]!.dueAt!
+        await node.advance(Int(due.timeIntervalSince(node.now).rounded(.up)))   // the next probe
+        await node.hubEchoes(on: hub)
+        await node.advance(1815)                                 // the steady probe, unanswered
+        #expect(node.store.state.announceProbes[hub]?.repairs == 5)
+        #expect(node.announces(on: hub).count == 6)
+        await node.store.send(.endpoint(.stop))
+    }
+
+    /// Where quiet announces are not allowed, a reference hub culls our path 1 h 45 min after the
+    /// last full announce it adopted; one probe is timed 60 s after that, besides the 30-minute ones.
+    @Test func withoutQuietConsentAProbeIsTimedJustAfterTheHubsCull() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()                                    // full at 0 s
+        await node.advanceAnswering(6359)                        // probes 75, 1875, 3675, 5475
+        #expect(node.probes(on: hub).count == 4)
+        await node.advanceAnswering(1)                           // 6360 s = 6300 + 60
+        #expect(node.probes(on: hub).count == 5)
+        await node.store.send(.endpoint(.stop))
+    }
+
+    /// With quiet consent the quiet refresh prevents the cull: no extra probe.
+    @Test func withQuietConsentThereIsNoCullTimedProbe() async {
+        let node = Node()
+        await node.store.send(.setQuietAnnouncesAllowed(hub, true))
+        await node.connect(hub)
+        await node.register()
+        await node.advanceAnswering(7274)                        // probes 75, 1875, 3675, 5475
+        #expect(node.probes(on: hub).count == 4)
+        await node.advanceAnswering(1)                           // 7275 s
+        #expect(node.probes(on: hub).count == 5)
         await node.store.send(.endpoint(.stop))
     }
 
