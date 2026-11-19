@@ -260,4 +260,7 @@ content-available background wake the re-dialled socket is left open"): nothing 
 hub socket when the 20 s hold ends. The connection is bound at the hub, so until iOS or the network
 tears it down the hub writes into a socket the suspended app does not read, and sends no push. Mostly
 a delayed message and a missed notification; loss only for a sender with no propagation-node
-fallback. Task 6's probe is further evidence for it. Not fixed in this plan.
+fallback. Task 6's probe is further evidence for it. Not fixed in this plan; fixed afterwards in app
+1.5.1 (12): on iOS the end of the last running hold closes the hub socket unless the app came to the
+foreground meanwhile (`AppDialScenarioTests.aPushWakeEnding…`). The same release went out with
+rns-push 0.2.5 deployed on Gaefu (2026-11-19), so a registered phone's quiet announces bind.

@@ -130,6 +130,8 @@ the harness by `LXMFNodeAnnounceGovernorTests.aReconnectInTheSameSecondStillEnds
 |---|---|
 | A locked phone gets one push (a message packet; or the "propagated" bare wake with the message on the node): the wake dials once (`reason=pushWake`), takes the message in, and the phone, still locked, dials nothing more in the next hour | `AppDialScenarioTests.aPushWakeToALockedPhoneDialsOnceAndThenStaysQuiet` (2 cases) |
 | A phone locked on Wi-Fi for an hour with nothing sent to it dials nothing; one push then gives one dial in the hour after | `AppDialScenarioTests.aLockedPhoneOnWiFiDoesNotDialEveryMinute` |
+| A push wakes a locked phone, which redials and takes the message in; when the wake's hold ends (`.pushWakeEnded`) the app closes the connection again, and the next message is pushed, not written into the socket | `AppDialScenarioTests.aPushWakeEndingWhileLockedClosesTheHubConnectionSoTheNextMessageIsPushed` |
+| The person opens the app during the wake's hold: its end leaves the connection open | `AppDialScenarioTests.aPushWakeEndingAfterThePersonOpenedTheAppKeepsTheConnection` |
 
 ## Known issues and documented limits
 
