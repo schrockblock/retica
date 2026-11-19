@@ -10,7 +10,9 @@ import ComposableArchitecture
 // hub for a path to ourselves on that interface; a hub that heard the announce answers with its cached
 // copy (RNS 1.6 Transport.py:3809-3871). No answer within 15 s (reference's own path request timeout,
 // PATH_REQUEST_TIMEOUT, Transport.py:177): announce again on that interface and ask once more 75 s
-// later. At most two repair announces per connection.
+// later. After two unanswered probes the probe keeps asking at a backoff (5, 10, 20, then every 30
+// minutes); past the connection's two repairs, an unanswered probe is repaired only where the hub has
+// answered a probe before in this process, at most once per 5 minutes.
 
 private let hub = InterfaceID("tcp:hub")
 private let lan = InterfaceID("auto:en0/fe80::2")
@@ -147,9 +149,11 @@ private final class Node {
         #expect(node.probes(on: hub).count == 1, "and no further probe")
     }
 
-    /// The announce accounting: one announce at connect, then at most two repairs, then silence,
-    /// whatever the time, with no host action.
-    @Test func withoutAnEchoTheNodeReannouncesTwiceThenFallsSilent() async {
+    /// The announce accounting with a hub that has never answered: one announce at connect, then
+    /// two repairs, then no more announces, whatever the time, with no host action. The probe goes
+    /// on asking: 5, 10 and 20 minutes after each unanswered one, then every 30 minutes (each wait
+    /// counted from the end of the 15 s window).
+    @Test func withoutAnEchoEverTheNodeReannouncesTwiceThenOnlyAsksAtTheBackoff() async {
         let node = Node()
         await node.connect(hub)
         await node.register()
@@ -165,9 +169,32 @@ private final class Node {
         #expect(node.probes(on: hub).count == 2, "the repair is checked too")
         await node.advance(15)
         #expect(node.announces(on: hub).count == 3, "second repair")
-        await node.advance(36_000)
-        #expect(node.announces(on: hub).count == 3, "then silence")
+        // 180 s. Then 5 minutes: 480 s.
+        await node.advance(299)
         #expect(node.probes(on: hub).count == 2)
+        await node.advance(1)
+        #expect(node.probes(on: hub).count == 3, "5 minutes after the second unanswered probe")
+        // 10 minutes after its window (495 s): 1095 s.
+        await node.advance(614)
+        #expect(node.probes(on: hub).count == 3)
+        await node.advance(1)
+        #expect(node.probes(on: hub).count == 4, "then 10 minutes")
+        // 20 minutes after 1110 s: 2310 s.
+        await node.advance(1214)
+        #expect(node.probes(on: hub).count == 4)
+        await node.advance(1)
+        #expect(node.probes(on: hub).count == 5, "then 20 minutes")
+        // 30 minutes after 2325 s: 4125 s, and every 30 minutes (and its window) from then on.
+        await node.advance(1814)
+        #expect(node.probes(on: hub).count == 5)
+        await node.advance(1)
+        #expect(node.probes(on: hub).count == 6, "then 30 minutes")
+        await node.advance(1815)
+        #expect(node.probes(on: hub).count == 7, "and again 30 minutes later")
+        await node.advance(36_000)
+        #expect(node.announces(on: hub).count == 3, "never a third repair: this hub never answered")
+        #expect(node.store.state.announceProbes[hub]?.repairs == 2)
+        #expect(node.store.state.echoingHubs.isEmpty)
     }
 
     /// The echo to the second probe ends it as well: one repair, then nothing.
@@ -203,14 +230,17 @@ private final class Node {
         #expect(node.probes(on: hub).count == 2)
         await node.advance(3600)
         #expect(node.announces(on: hub).count == 4, "one repair before, two on the new connection")
-        #expect(node.probes(on: hub).count == 3)
+        // The old connection's one, then the new one's at 175, 265, 580, 1195 and 2410 s.
+        #expect(node.probes(on: hub).count == 6)
         #expect(node.store.state.announceProbes[hub]?.repairs == 2)
     }
 
     /// A `.connect` on a slot that is already online redials without an `interfaceDisconnected`
     /// (`TransportEndpoint` reports a disconnect only for `.disconnect` and a dropped socket), so a
     /// second `interfaceConnected` arrives for the same id. It is a new connection to the hub: it is
-    /// probed, even though the old connection's probe had finished.
+    /// probed, even though the old connection's probe had finished. The hub answered the old
+    /// connection's probe, so on the new one a probe it leaves unanswered after the two early repairs
+    /// is repaired too (`State.echoingHubs`, kept across reconnects).
     @Test func aSecondConnectWithoutADisconnectStillProbesTheNewConnection() async {
         let node = Node()
         await node.connect(hub)
@@ -225,10 +255,14 @@ private final class Node {
         #expect(node.probes(on: hub).count == 1)
         await node.advance(1)                                    // 152 s
         #expect(node.probes(on: hub).count == 2, "the new connection is checked")
-        await node.advance(36_000)
-        #expect(node.announces(on: hub).count == 3, "two repairs on the new connection, then silence")
-        #expect(node.probes(on: hub).count == 3)
-        #expect(node.store.state.announceProbes[hub] == LXMFNode.AnnounceProbe(phase: .done, repairs: 2))
+        #expect(node.store.state.echoingHubs == [hub])
+        // Repairs at 167 and 257 s; the next probe 5 minutes after 257 s (557 s), unanswered at
+        // 572 s, is repaired too: this hub has answered before.
+        await node.advance(420)                                  // 572 s
+        #expect(node.probes(on: hub).count == 4)
+        #expect(node.announces(on: hub).count == 4, "registration + three repairs on the new connection")
+        #expect(node.store.state.announceProbes[hub]?.repairs == 3)
+        #expect(node.store.state.announceProbes[hub]?.phase == .waiting)
     }
 
     /// The same redial after the old connection had spent a repair (or lost a probe and a repair to
@@ -248,8 +282,11 @@ private final class Node {
         #expect(node.probes(on: hub).count == 2)
         await node.advance(3600)
         #expect(node.announces(on: hub).count == 4, "one repair before, two on the new connection")
-        #expect(node.probes(on: hub).count == 3)
-        #expect(node.store.state.announceProbes[hub] == LXMFNode.AnnounceProbe(phase: .done, repairs: 2))
+        // The old connection's one, then the new one's at 175, 265, 580, 1195 and 2410 s.
+        #expect(node.probes(on: hub).count == 6)
+        #expect(node.store.state.announceProbes[hub]?.repairs == 2)
+        #expect(node.store.state.announceProbes[hub]?.silentProbes == 5)
+        #expect(node.store.state.announceProbes[hub]?.phase == .waiting)
     }
 
     /// The bound on that: an `interfaceConnected` only restarts the 75 s wait. A burst of them sends
@@ -265,9 +302,9 @@ private final class Node {
         #expect(node.probes(on: hub).isEmpty)
         await node.advance(1)
         #expect(node.probes(on: hub).count == 1, "one probe, not one per connect")
-        await node.advance(36_000)
+        await node.advance(3600)
         #expect(node.announces(on: hub).count == 3)
-        #expect(node.probes(on: hub).count == 2)
+        #expect(node.probes(on: hub).count == 5, "75, 165, 480, 1095 and 2310 s: one connection's schedule")
     }
 
     /// An echo before the probe is due ends it as an answer would: no probe, no repair.
@@ -363,9 +400,56 @@ private final class Node {
         #expect(node.probes(on: hub).count == 2)
         await node.advance(15)
         #expect(node.announces(on: hub).count == 4, "host announce + second (last) repair")
-        await node.advance(36_000)
+        await node.advance(3600)                              // 3840 s
         #expect(node.announces(on: hub).count == 4)
-        #expect(node.probes(on: hub).count == 2)
+        #expect(node.probes(on: hub).count == 5, "then the backoff: 540, 1155 and 2370 s")
+    }
+
+    /// Past the early two, a repair needs a hub that answered before AND the last repair to be five
+    /// minutes old: a host announce that brings the next probe forward (75 s after it) does not
+    /// bring a repair forward with it.
+    @Test func laterRepairsAreAtLeastFiveMinutesApartEvenWhenAHostAnnounceHurriesTheProbe() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()
+        await node.advance(75)
+        await node.advance(2)
+        await node.hubEchoes(on: hub)                            // 77 s: this hub answers
+        await node.advance(23)
+        await node.connect(hub)                                  // 100 s: a new connection
+        // Probes at 175 and 265 s unanswered: repairs at 190 and 280 s. Then 5 minutes: probe at
+        // 580 s, unanswered at 595 s: repair 3.
+        await node.advance(495)                                  // 595 s
+        #expect(node.store.state.announceProbes[hub]?.repairs == 3)
+        #expect(node.announces(on: hub).count == 4)
+        await node.advance(5)
+        await node.store.send(.announceDeliveryOnInterface(hub))  // 600 s: probe at 675 s
+        await node.store.skipReceivedActions(strict: false)
+        await node.advance(90)                                   // 690 s: unanswered, 95 s after repair 3
+        #expect(node.probes(on: hub).count == 5)
+        #expect(node.store.state.announceProbes[hub]?.repairs == 3, "too soon after the last repair")
+        #expect(node.announces(on: hub).count == 5, "registration, three repairs, the host's")
+        // The backoff goes on (20 minutes: 1890 s), and that one is repaired.
+        await node.advance(1214)                                 // 1904 s
+        #expect(node.store.state.announceProbes[hub]?.repairs == 3)
+        await node.advance(1)
+        #expect(node.probes(on: hub).count == 6)
+        #expect(node.store.state.announceProbes[hub]?.repairs == 4)
+        #expect(node.announces(on: hub).count == 6)
+    }
+
+    /// The backoff's timer stops with the interface too.
+    @Test func aDisconnectStopsTheBackoff() async {
+        let node = Node()
+        await node.connect(hub)
+        await node.register()
+        await node.advance(600)                                  // past both repairs, in the backoff
+        #expect(node.probes(on: hub).count == 3)
+        await node.store.send(.endpoint(.transport(.interfaceDisconnected(hub))))
+        await node.advance(36_000)
+        #expect(node.probes(on: hub).count == 3)
+        #expect(node.announces(on: hub).count == 3)
+        #expect(node.store.state.announceProbes.isEmpty)
     }
 
     /// Only outbound TCP client interfaces (the hub uplink; `wantsTunnel`, as reference marks
@@ -379,7 +463,7 @@ private final class Node {
         await node.connect(InterfaceID("tcp-server:accepted"), .tcp)
         await node.register()
         await node.advance(3600)
-        #expect(node.probes(on: hub).count == 2)
+        #expect(node.probes(on: hub).count == 5)
         #expect(node.announces(on: hub).count == 3)
         for id in [lan, InterfaceID("ble:peer"), InterfaceID("tcp-server:accepted")] {
             #expect(node.probes(on: id).isEmpty)

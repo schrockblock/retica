@@ -181,6 +181,72 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    // MARK: A hub deaf past both repairs
+
+    /// The hub restarts and then loses everything the phones write for six minutes (a reference
+    /// Transport that takes minutes to become ready): each phone's reconnect announce, its first
+    /// probe and repair, its second probe and repair. The phones stay connected (no redial, not
+    /// push-registered). The probe goes on asking at its backoff (5, 10, 20, then every 30 minutes),
+    /// and because this hub answered a probe before the restart, a probe it does not answer is
+    /// repaired again: both phones are reachable within ten minutes of the hub hearing again.
+    @Test func afterTheHubRestartsDeafPastBothRepairsTheConnectedPhonesAreReachableAgain() async {
+        let world = MessagingWorld()
+        let (alice, bob, relay) = await world.pair(on: .throughRelay, reconnectingUplinks: true)
+        // Through the launch probe, finely: the hub answers it.
+        await world.advance(seconds: 120, step: 5)
+        let first = await alice.send("first", to: bob)
+        await world.advance(upTo: 60, until: { !alice.outcomes(of: first).isEmpty })
+        #expect(alice.outcomes(of: first) == [.confirmed(first)])
+        await world.quiet()
+
+        _ = await world.restartRelay(relay!)
+        world.hubIsDeaf(to: alice.port, forSeconds: 360)
+        world.hubIsDeaf(to: bob.port, forSeconds: 360)
+        await world.advance(seconds: 360, step: 5)
+        for phone in [alice, bob] {
+            #expect(world.hubPath(for: phone) == nil, "the hub heard \(phone.name) after all")
+            #expect(phone.store.state.announceProbes[phone.relaySlotID]?.repairs == 2,
+                    "\(phone.name): both of the connection's first repairs went unheard")
+        }
+
+        let back = await world.advance(upTo: 600, until: {
+            world.hubPath(for: alice) != nil && world.hubPath(for: bob) != nil
+        })
+        #expect(back, "not reachable within ten minutes of the hub hearing again")
+        for phone in [alice, bob] {
+            #expect(phone.store.state.announceProbes[phone.relaySlotID]?.repairs == 3,
+                    "\(phone.name): one more repair on the same connection (no reconnect)")
+        }
+
+        let text = alice.text(.tiny, to: bob)
+        let hash = await alice.send(text, to: bob)
+        await world.advance(upTo: 120, until: { !alice.outcomes(of: hash).isEmpty })
+        #expect(alice.outcomes(of: hash) == [.confirmed(hash)])
+        #expect(bob.inbox.map(\.content) == ["first", text])
+        await world.shutDown()
+    }
+
+    /// The bound on that: a hub that has never answered a probe in this process (one that answers
+    /// no path requests at all) gets the connection's two repairs and no more, however long the
+    /// phone stays connected. The probe itself keeps asking: 75 s after the announce, 75 s after the
+    /// first repair, then 5, 10 and 20 minutes after each unanswered one, then every 30 minutes.
+    @Test func aHubThatNeverAnswersAProbeGetsExactlyTwoRepairsInThreeHours() async {
+        let world = MessagingWorld()
+        let alice = world.messenger("alice", on: [.uplink])
+        let relay = world.relay()
+        await relay.comeOnline()
+        world.hubAnswersNoPathRequests(relay)
+        await alice.comeOnline()
+        let launch = world.announcesSent(by: alice).full
+        #expect(launch == 1)
+        await world.advance(seconds: 3 * 3600, step: 5)
+        #expect(world.announcesSent(by: alice).full == launch + 2, "exactly two repairs")
+        #expect(alice.store.state.announceProbes[alice.relaySlotID]?.repairs == 2)
+        // Probes at 75, 165, 480, 1095, 2310, 4125, 5940, 7755 and 9570 s.
+        #expect(world.probesSent(by: alice) == 9, "the probe keeps asking")
+        await world.shutDown()
+    }
+
     // MARK: A standalone propagation node behind a restarted hub
 
     /// Two phones and a propagation node behind one hub, every uplink redialing after a drop; the

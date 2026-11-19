@@ -222,6 +222,10 @@ final class NetworkPort {
     /// A relay with this set never gets an announce with context PATH_RESPONSE from a client: its
     /// transport drops them (a non-reference hub that ignores quiet announces).
     fileprivate var dropsPathResponseAnnounces = false
+    /// A relay with this set never answers a path request: every announce with context
+    /// PATH_RESPONSE it writes is lost (a hub that is not a transport node, or one that ignores
+    /// requests from its clients).
+    fileprivate var answersNoPathRequests = false
     /// While set, nothing this node writes is carried yet (`MessagingWorld.advanceHoldingOutput`).
     fileprivate var outputHeld = false
     /// The next this-many link-packet proofs (`PROOF` packets with no context) this node writes are
@@ -645,13 +649,20 @@ final class MessagingWorld {
                     if socket.role == .uplink,
                        ports.contains(where: { $0.isRelay && $0.name == socket.host && $0.dropsPathResponseAnnounces }),
                        Self.carriesPathResponseAnnounce(frame) { continue }
+                    if sender.isRelay, sender.answersNoPathRequests, Self.carriesPathResponseAnnounce(frame) { continue }
+                    // A relay that forgets unused paths (`RelayHub.forgetsUnusedPaths`).
+                    var carriedFrame = frame
+                    if sender.isRelay, let hub = relays.first(where: { $0.port === sender }) {
+                        guard let kept = hub.pathTableFilter(frame, now: now) else { continue }
+                        carriedFrame = kept
+                    }
                     let receivers = destinations(of: socket, from: sender)
                     if case let .downlink(client) = socket.role, receivers.isEmpty {
                         var deframer = HDLCDeframer()
-                        missedByRelay[client, default: []].append(contentsOf: deframer.ingest(frame))
+                        missedByRelay[client, default: []].append(contentsOf: deframer.ingest(carriedFrame))
                     }
                     for destination in receivers {
-                        destination.input.yield(.data(frame))
+                        destination.input.yield(.data(carriedFrame))
                     }
                     await Task.megaYield()
                 }
@@ -761,21 +772,32 @@ final class MessagingWorld {
     /// the retries to an unreachable peer): each step costs real time, and under a loaded test run
     /// hundreds of them add up.
     ///
-    /// Hazard: `LXMFNode.AnnounceProbe`. 75 s after a delivery announce goes out on a hub uplink (a
-    /// registration, a connect, any `announce()`), each client asks the relay for a path to itself
-    /// and waits `LXMFNode.announceEchoWindow` (15 s) for the answer. The relay answers at once, but
-    /// the answer is carried only at the END of the step. A step longer than the window taken across
-    /// a probe therefore lets the window run out first, and every client spends its repair announces
-    /// (two per connection), refreshing routes the scenario meant to leave alone. Step at most 10 s
-    /// through the first ~240 s after an announce or a connect; jump coarsely only after that.
+    /// `LXMFNode.AnnounceProbe`: a client asks the relay for a path to itself (75 s after a delivery
+    /// announce on a hub uplink, then at its backoff, then every 30 minutes) and waits
+    /// `LXMFNode.announceEchoWindow` (15 s) for the answer. The relay answers at once, but the answer
+    /// is carried only at the END of a step, so a step longer than the window taken across a probe
+    /// would let the window run out first and make the client repair. A step therefore never
+    /// crosses a client's pending probe: it ends where the earliest one is due (`AnnounceProbe.dueAt`),
+    /// the network is run, and the next step starts there. Coarse steps are safe.
     func advance(seconds: Int, step: Int = 1) async {
         var left = seconds
         while left > 0 {
-            let now = min(step, left)
+            var now = min(step, left)
+            if let due = secondsToNextProbe(), due < now { now = due }
             await clock.advance(by: .seconds(now))
             await settle()
             left -= now
         }
+    }
+
+    /// Whole seconds (at least 1) until the earliest probe of a client online is due, if any.
+    private func secondsToNextProbe() -> Int? {
+        let current = now
+        let dues = messengers.filter { $0.port.online }.flatMap { node in
+            node.store.state.announceProbes.values.compactMap { $0.phase == .waiting ? $0.dueAt : nil }
+        }
+        guard let due = dues.filter({ $0 > current }).min() else { return nil }
+        return max(1, Int(due.timeIntervalSince(current).rounded(.up)))
     }
 
     /// Let up to `seconds` of virtual time pass, stopping as soon as `done` holds. At each second
@@ -1229,6 +1251,12 @@ extension MessagingWorld {
 
     func hubPathInterface(for node: Messenger) -> InterfaceID? { hubPath(for: node)?.interface }
 
+    /// Whether the relay `node` connects to holds a path to it that it has not forgotten
+    /// (`RelayHub.forgetsUnusedPaths`).
+    func hubKnows(_ node: Messenger) -> Bool {
+        relays.first(where: { $0.name == node.port.uplinkTo })?.knowsPath(to: node.address, now: now) ?? false
+    }
+
     /// Whether the relay named `relay` holds a path to `destination`.
     func hubHoldsPath(to destination: Data, relay name: String = "relay") -> Bool {
         relays.first(where: { $0.name == name })?.store.state.learned[destination] != nil
@@ -1256,6 +1284,25 @@ extension MessagingWorld {
     /// From now on the relay's transport drops every announce with context PATH_RESPONSE it gets
     /// from a client (a non-reference hub that ignores quiet announces).
     func dropPathResponseAnnounces(at relay: RelayHub) { relay.port.dropsPathResponseAnnounces = true }
+
+    /// From now on the relay answers no path request: what it writes as a path response is lost.
+    func hubAnswersNoPathRequests(_ relay: RelayHub) { relay.port.answersNoPathRequests = true }
+
+    /// Path requests for its own delivery destination (the announce probe) that `client` wrote to
+    /// its relay connection, lost frames included.
+    func probesSent(by client: Messenger) -> Int {
+        guard let socket = client.port.wiring.sockets[Socket.uplinkKey(client.port.uplinkTo)] else { return 0 }
+        var count = 0
+        for (frame, _) in socket.out.value {
+            var deframer = HDLCDeframer()
+            for raw in deframer.ingest(frame) {
+                guard let packet = Packet(raw: raw), packet.destinationHash == Transport.pathRequestDestinationHash,
+                      Data(packet.payload.prefix(16)) == client.address else { continue }
+                count += 1
+            }
+        }
+        return count
+    }
 }
 
 extension MessagingWorld {
@@ -1416,6 +1463,100 @@ final class RelayHub {
         await world.settle()
         await store.send(.enableRelay(identity))
         await world.settle()
+    }
+
+    // MARK: A hub that forgets paths nobody uses (opt-in fault, MODELLED)
+    //
+    // MODELS reference RNS 1.6 Transport.py `UNUSED_PATH_LINGER`; READ, NOT REPRODUCED against a real
+    // rnsd. ReTiCA's relay keeps a path for `Transport.pathExpiry` (a week) whether or not anything
+    // uses it. The reference rule, as read (`rns-latest`, RNS/Transport.py): a transport-enabled
+    // hub's table cull (:1145, run every 5 s) removes a path whose "used" mark is still 0 once
+    // `UNUSED_PATH_LINGER` (1 h 45 min, :228, :451-454) has passed since the path's timestamp. A path
+    // stored from an announce starts unused (:2494) with the time it was stored (:2726). A later
+    // announce adopted for it (newer emission, unheard random blob, :2517-2521) rewrites the entry
+    // with a new timestamp and KEEPS the mark (:2510, :2726); that holds for context PATH_RESPONSE
+    // too, since the rate limit that can leave the timestamp alone (:2714-2724) skips PATH_RESPONSE
+    // (:2584). The mark is set when the hub sends a packet along the path: a packet in transport
+    // for the destination (:2387), a packet of a link to it (:2440), its own outbound (:1618; never
+    // for an announce, :1611), or `mark_path_responsive` (:3632-3641). Answering a path request from
+    // the cached announce does not set it (:3809-3871 touch only the identity's
+    // `_used_destination_data`, Identity.py:354-362). Once removed, the hub knows no path: it drops
+    // what it would have routed there and ignores path requests for it.
+    //
+    // Here, on top of the real relay: a path counts as USED once the relay writes a DATA or
+    // LINKREQUEST packet addressed to its destination. A path still unused `linger` after the time
+    // the relay stored its last announce (`LearnedDestination.learnedAt`) is FORGOTTEN: from then on
+    // the world drops every DATA or LINKREQUEST packet the relay writes for that destination, and
+    // every path response (an announce with context PATH_RESPONSE) it writes for it. A newer
+    // announce the relay stores revives it as a fresh, unused path. Not modelled: the 5 s cull
+    // period (forgetting is exact here), the pool-size cull (:1150). Same model as ReTiCAMsgr's
+    // `AppWorld.Hub.forgetsUnusedPaths`.
+
+    /// How long a path nobody has routed along is kept; nil keeps every path (ReTiCA's relay).
+    private(set) var unusedPathLinger: TimeInterval?
+    private struct PathUse {
+        var storedAt: Date
+        var used: Bool
+        var forgottenAt: Date?
+    }
+    private var pathUse: [Data: PathUse] = [:]
+
+    /// The hub forgets a path nobody has routed anything along `seconds` after it stored the path's
+    /// announce (MODELLED from reference RNS 1.6 `UNUSED_PATH_LINGER`, 6 300 s; see above).
+    func forgetsUnusedPaths(after seconds: TimeInterval) { unusedPathLinger = seconds }
+
+    /// Whether the relay holds a path to `destination` it has not forgotten.
+    func knowsPath(to destination: Data, now: Date) -> Bool {
+        store.state.learned[destination] != nil && currentUse(of: destination, now: now)?.forgottenAt == nil
+    }
+
+    private func currentUse(of destination: Data, now: Date) -> PathUse? {
+        guard let linger = unusedPathLinger, let entry = store.state.learned[destination] else { return nil }
+        var use = pathUse[destination] ?? PathUse(storedAt: entry.learnedAt, used: false)
+        while true {
+            if let forgottenAt = use.forgottenAt {
+                guard entry.learnedAt > forgottenAt else { break }
+                use = PathUse(storedAt: entry.learnedAt, used: false)
+                continue
+            }
+            let cull = use.storedAt.addingTimeInterval(linger)
+            if !use.used, now > cull || entry.learnedAt > cull {
+                use.forgottenAt = cull
+                continue
+            }
+            use.storedAt = max(use.storedAt, entry.learnedAt)
+            break
+        }
+        return use
+    }
+
+    /// What of a frame the relay wrote leaves it under `forgetsUnusedPaths`: nil when nothing
+    /// does. Records the paths the frame routed along.
+    fileprivate func pathTableFilter(_ frame: Data, now: Date) -> Data? {
+        guard unusedPathLinger != nil else { return frame }
+        var deframer = HDLCDeframer()
+        let packets = deframer.ingest(frame)
+        var kept: [Data] = []
+        for raw in packets {
+            guard let packet = Packet(raw: raw), store.state.learned[packet.destinationHash] != nil else {
+                kept.append(raw)
+                continue
+            }
+            let routed = packet.packetType == .data || packet.packetType == .linkRequest
+            let pathResponse = packet.packetType == .announce && packet.context == .pathResponse
+            guard routed || pathResponse else {
+                kept.append(raw)
+                continue
+            }
+            let use = currentUse(of: packet.destinationHash, now: now)
+            pathUse[packet.destinationHash] = use
+            if use?.forgottenAt != nil { continue }
+            if routed { pathUse[packet.destinationHash]?.used = true }
+            kept.append(raw)
+        }
+        if kept.count == packets.count { return frame }
+        if kept.isEmpty { return nil }
+        return kept.reduce(into: Data()) { $0.append(HDLC.frame($1)) }
     }
 }
 
