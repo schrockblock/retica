@@ -79,10 +79,14 @@ private func transferStore(_ state: LXMFRouter.State, _ clock: TestClock<Duratio
     await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds - 1))
     await store.send(probe)                                    // nothing before the 10 s wait is up
     await clock.advance(by: .seconds(1))
+    // The link is down, so nothing can go on the wire: the copy is due, counts nothing, and waits
+    // for its link (R55); the request for that link counts its next attempt.
     await store.receive(.retryDue(messageHash: big.hash, leg: .delivery)) {
-        $0.pendingDeliveries[key]?.attempts = 2
+        $0.dueAwaitingLink.insert(key)
     }
-    store.exhaustivity = .off   // the link is down, so that retry re-armed its timer
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds * 3))
+    await store.send(probe)                                    // no timer runs for a due copy
+    store.exhaustivity = .off   // the recipient link's idle timer from the first send runs on by design
 }
 
 @Test @MainActor func routerTransferRetryAfterFailureStartsAFreshTransferOnTheNewLink() async {

@@ -258,9 +258,11 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     await store.receive(.router(.setHold(false))) { $0.router.held = false }
 }
 
-/// A transfer the suspension killed — its link lost, or the transfer failed — is not an attempt: a
-/// copy on its last transfer is refunded, retries, and survives the release.
-@Test(arguments: [true, false]) @MainActor func holdRefundsATransferTheSuspensionKilled(linkLost: Bool) async {
+/// A transfer the suspension killed — its link lost, or the transfer failed — that had started
+/// while connected keeps its attempt (R56: it put its advertisement on the wire). Nothing fails
+/// while held, even on the copy's last transfer, nor at the release; the copy fails when the retry
+/// wait after that loss runs out, as the clock alone fails it.
+@Test(arguments: [true, false]) @MainActor func holdKeepsTheAttemptOfATransferItKilledButFailsNothingWhileHeld(linkLost: Bool) async {
     let msg = makeMessage()
     let h = msg.hash
     let dest = msg.destinationHash
@@ -271,7 +273,8 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     state.pendingDeliveries[.delivery(h)] = LXMFRouter.PendingDelivery(
         resend: .direct(destinationHash: dest, data: msg.packed, asResource: true),
         attempts: LXMFDelivery.maxAttempts, phase: .transferring)
-    let store = makeStore(state, clock: TestClock())
+    let clock = TestClock()
+    let store = makeStore(state, clock: clock)
     store.exhaustivity = .off
     if linkLost {
         await store.send(.linkClosed(destinationHash: dest))
@@ -280,17 +283,20 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     }
     await store.skipReceivedActions(strict: false)
     #expect(store.state.pendingDeliveries[.delivery(h)]?.phase == .retrying)
-    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == LXMFDelivery.maxAttempts - 1)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == LXMFDelivery.maxAttempts)
     await store.send(.setHold(false))
     await store.skipReceivedActions(strict: false)
-    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == LXMFDelivery.maxAttempts - 1)
+    #expect(store.state.pendingDeliveries[.delivery(h)] != nil, "the release fails nothing that is not due")
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(h)] == nil, "failed when its retry wait ran out")
 }
 
-/// Each suspension closes the link. A link copy never counts a retry `resend` could not send: at
-/// the release its link is gone, so it is not counted there; it is sent, and counted, when its link
-/// is back. Held time counts toward its wait (`setHold`'s rule), so a suspension longer than the
-/// wait costs one attempt, sent on the new link; three 60 s suspensions cost three.
-@Test @MainActor func holdCyclesDoNotGrowALinkCopysAttempts() async {
+/// Each suspension closes the link. Held time counts toward the copy's wait (`setHold`'s rule), so
+/// after a 60 s suspension it is due; its link is gone, so the release's link request is the one
+/// thing on the wire for it and counts its attempt (R55), and the new link then carries it without
+/// counting again. One attempt per suspension longer than the wait: three cost three.
+@Test @MainActor func holdCyclesCountOneAttemptPerLinkRequestMadeForTheDueCopy() async {
     let msg = makeMessage()
     let h = msg.hash
     let dest = msg.destinationHash
@@ -308,11 +314,11 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
         await store.send(.setHold(false))
         await store.receive(.delegate(.requestLink(destinationHash: dest)))
         await store.skipReceivedActions(strict: false)
-        #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 1 + cycle, "not counted at the release")
+        #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 2 + cycle, "counted for its link request")
         await store.send(.linkEstablished(destinationHash: dest, linkID: link))
         await store.receive(.retryDue(messageHash: h, leg: .delivery))
         await store.receive(.delegate(.sendDirect(linkID: link, data: msg.packed, asResource: false)))
-        #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 2 + cycle, "counted when sent on the new link")
+        #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 2 + cycle, "the send on that link counts nothing more")
     }
     await store.skipReceivedActions(strict: false)
     #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == 4)

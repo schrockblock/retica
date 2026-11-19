@@ -93,9 +93,13 @@ private func advance(_ store: TestStoreOf<LXMFRouter>, _ clock: TestClock<Durati
         await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 2)
     }
 
-    @Test func aFailedResourceAndItsLinkDownRecheckBothWaitTheStretchedWait() async {
+    // With its link down, a copy whose wait runs out is due (`dueAwaitingLink`) and counts nothing
+    // until a request for its link goes out (R55); so these watch it come due.
+
+    @Test func aFailedResourceAndTheWaitAfterItsLinkRequestBothWaitTheStretchedWait() async {
         let msg = message(bigContent); let clock = TestClock()
         var initial = LXMFRouter.State()
+        initial.knownPaths.insert(msg.destinationHash)
         initial.directLinks[msg.destinationHash] = .active(linkID: linkID)
         initial.nextHopRetryWaits[msg.destinationHash] = stretched
         let store = makeRouter(initial, clock)
@@ -103,10 +107,12 @@ private func advance(_ store: TestStoreOf<LXMFRouter>, _ clock: TestClock<Durati
         await store.send(.send(message: msg, desiredMethod: .direct))                 // Resource in flight
         #expect(store.state.pendingDeliveries[key]?.phase == .transferring)
         await store.send(.resourceFailedOnLink(linkID: linkID, rejected: false))      // link torn down
-        await advance(store, clock, 79); #expect(store.state.pendingDeliveries[key]?.attempts == 1)
-        await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 2)   // failure arm
-        await advance(store, clock, 79); #expect(store.state.pendingDeliveries[key]?.attempts == 2)
-        await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 3)   // link-down re-check
+        await advance(store, clock, 79); #expect(!store.state.dueAwaitingLink.contains(key))
+        await advance(store, clock, 1);  #expect(store.state.dueAwaitingLink.contains(key))         // failure arm
+        await store.send(.linkClosed(destinationHash: msg.destinationHash))          // a link request: counted
+        #expect(store.state.pendingDeliveries[key]?.attempts == 2)
+        await advance(store, clock, 79); #expect(!store.state.dueAwaitingLink.contains(key))
+        await advance(store, clock, 1);  #expect(store.state.dueAwaitingLink.contains(key))         // charge arm
     }
 
     @Test func aResourceOrphanedByALostLinkWaitsTheStretchedWait() async {
@@ -119,8 +125,9 @@ private func advance(_ store: TestStoreOf<LXMFRouter>, _ clock: TestClock<Durati
         let key = LXMFRouter.DeliveryKey.delivery(msg.hash)
         await store.send(.send(message: msg, desiredMethod: .direct))
         await store.send(.linkClosed(destinationHash: msg.destinationHash))          // orphanTransfer
-        await advance(store, clock, 79); #expect(store.state.pendingDeliveries[key]?.attempts == 1)
-        await advance(store, clock, 1);  #expect(store.state.pendingDeliveries[key]?.attempts == 2)
+        await advance(store, clock, 79); #expect(!store.state.dueAwaitingLink.contains(key))
+        await advance(store, clock, 1);  #expect(store.state.dueAwaitingLink.contains(key))
+        #expect(store.state.pendingDeliveries[key]?.attempts == 1)
     }
 
     @Test func aPropagatedPacketWaitsTheStretchedWaitWithAndWithoutItsLink() async {

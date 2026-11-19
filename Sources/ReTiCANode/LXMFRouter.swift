@@ -258,12 +258,14 @@ public struct LXMFRouter {
         ///
         /// Paths that run only on live connectivity still transmit while held — `.linkEstablished`
         /// draining its queues, a sync over an active link, `startNextQueued` — and every attempt
-        /// they count is real. A transfer the suspension kills is not one: it is refunded.
+        /// they count is real. A transfer that started while held and is killed is refunded; one
+        /// that started while connected keeps its attempt (`killedTransferCharge`, ruling R56).
         ///
         /// The contract with the app (`LXMFNode.Action.holdOutbound`):
-        ///  • Hold BEFORE closing the sockets. `refundIfHeld` and `establish`'s held guard read this
-        ///    flag when the closure's `linkClosed` / `resourceFailedOnLink` arrive; set after them, the
-        ///    killed transfer is charged and the link is re-requested at once.
+        ///  • Hold before or after closing the sockets: the same rule counts attempts. Only when the
+        ///    link is requested differs: closed before the hold, the link is re-requested at once
+        ///    (that request counts only copies already due, R55); closed while held, it is
+        ///    requested at the release.
         ///  • Hold for any period in which nothing can carry a message, and release when something
         ///    can. ReTiCAMsgr holds whenever no interface is connected, from launch, and releases
         ///    when one connects. While held every send stays "sending": nothing fails and nothing
@@ -278,12 +280,25 @@ public struct LXMFRouter {
         /// them; the release runs the deadline once. Bound: destinations parked `.awaitingPath`,
         /// emptied at every release.
         public var parksDueWhileHeld: Set<Data> = []
-        /// Link copies (direct or propagated) whose retry was due at a release while their link was
-        /// not up. Each has its ordinary retry timer running (started at that release, the only
-        /// timer it has); `.linkEstablished` for its destination sends it at once instead of waiting
-        /// for that timer. Bound: a subset of `pendingDeliveries`' keys; an entry leaves when the copy
-        /// retries or settles.
+        /// Link copies that are due while their link is not up (ruling R55). A delivery copy here
+        /// has no timer and counts nothing until something goes on the wire for it: the next link
+        /// request (or park path request) for its destination counts its attempt
+        /// (`chargeDueLinkCopies`), and `.linkEstablished` sends it at once. A propagated copy here
+        /// (due at a release with its node link down) keeps its ordinary timer, which re-arms
+        /// uncharged while the link is reopened. Bound: a subset of `pendingDeliveries`' keys; an
+        /// entry leaves when the copy is charged, retries or settles.
         public var dueAwaitingLink: Set<DeliveryKey> = []
+        /// Per destination with a link request outstanding that counted an attempt for some copy:
+        /// those copies, each with its `prepaid` before the charge. The request's outcome concludes
+        /// it (`.linkEstablished`, or the close of the still-establishing link): only then is its
+        /// count final and the hand-off it may arm armed. A refund (`.refundEstablishment`: the
+        /// request never left this node) gives each attempt back instead. Bound: at most one entry
+        /// per destination `.establishing`, removed at the request's outcome, refund or give-up.
+        public var linkRequestCharges: [Data: [DeliveryKey: Bool]] = [:]
+        /// Destinations whose outstanding link request was refunded (it never left this node), so
+        /// its close is not an outcome that arms hand-offs. Bound: destinations `.establishing`,
+        /// removed at that close, the link-up, or give-up.
+        public var refundedLinkRequests: Set<Data> = []
         public init() {}
     }
 
@@ -332,12 +347,24 @@ public struct LXMFRouter {
         public var resend: ResendInfo
         public var attempts: Int
         public var phase: Phase
+        /// A link copy whose latest attempt was counted for a request made for it (a link request,
+        /// or a park's path request) and not yet for the message itself: its next send on the link
+        /// is that attempt's, and counts nothing more (ruling R55; reference counts one attempt per
+        /// link or path request and sends on the link it opened without counting again,
+        /// LXMRouter.py:3174-3184, 3215-3231).
+        public var prepaid: Bool
+        /// The Resource transfer in flight for this copy started while held. Nothing could carry it,
+        /// so a hold that kills it gives its attempt back (ruling R56).
+        public var startedWhileHeld: Bool
         /// Explicit because the synthesised memberwise init on a `public struct` is INTERNAL,
         /// which made this type public in name only — no other module could construct one.
-        public init(resend: ResendInfo, attempts: Int, phase: Phase = .retrying) {
+        public init(resend: ResendInfo, attempts: Int, phase: Phase = .retrying,
+                    prepaid: Bool = false, startedWhileHeld: Bool = false) {
             self.resend = resend
             self.attempts = attempts
             self.phase = phase
+            self.prepaid = prepaid
+            self.startedWhileHeld = startedWhileHeld
         }
     }
     /// Why a copy failed for good; the terminal delegate says which.
@@ -563,18 +590,22 @@ public struct LXMFRouter {
         /// deadline that runs out while held counts nothing and sends nothing; it is recorded and
         /// acted on ONCE, at the release, as the clock alone would have acted on it. A release never
         /// starts a full wait over and never restarts a timer that is running: a wait that has not
-        /// run out goes on from where it stood. Hence (A) no starvation: a waiting copy reaches its
-        /// next attempt, fallback or failure no later than the clock alone would, plus at most one
-        /// retry period (a due link copy whose link is down at the release waits for its link or
-        /// its ordinary wait, `dueAwaitingLink`); and (B) no spend: holds and releases with no clock
-        /// time between them count no attempt and fail nothing.
+        /// run out goes on from where it stood. Hence (A) no starvation: a waiting copy is never
+        /// stalled by the holds themselves. Nothing fails or hands off while held, so in WALL time a
+        /// terminal state can come as late as the clock's own time plus the held time (a deadline
+        /// that ran out inside a hold is acted on at its release); what is bounded is the work: every
+        /// attempt counts only once the copy is due (one retry wait after the last), and only when
+        /// something for it goes on the wire (ruling R55: the message, or a link or path request made
+        /// for it), so it reaches its fallback and failure after the same number of counted attempts
+        /// as the clock alone. And (B) no spend: holds and releases with no clock time between them
+        /// count no attempt and fail nothing.
         ///
         /// At the release: every copy due while held retries (`.retryDue`) when it can transmit; a
-        /// due link copy whose link is down gets its ordinary wait, and goes at once when its link
-        /// comes up; every park due while held runs its deadline; every other parked destination
-        /// asks for its path again without its deadline moving; and a destination whose
-        /// establishment the hold deferred (no link under way, not in a node's retry wait) is
-        /// established.
+        /// due link copy whose link is down waits for it (`dueAwaitingLink`), its attempt counted by
+        /// the request for its link, and goes at once when the link comes up; every park due while
+        /// held runs its deadline; every other parked destination asks for its path again without
+        /// its deadline moving; and a destination whose establishment the hold deferred (no link
+        /// under way, not in a node's retry wait) is established.
         case setHold(Bool)
         case delegate(Delegate)
 
@@ -781,6 +812,7 @@ public struct LXMFRouter {
             func startResource(_ state: inout State, _ key: DeliveryKey, linkID: Data) -> Effect<Action> {
                 guard var pending = state.pendingDeliveries[key] else { return .none }
                 pending.phase = .transferring
+                pending.startedWhileHeld = state.held
                 state.pendingDeliveries[key] = pending
                 state.linkResourceInFlight[linkID] = key
                 switch pending.resend {
@@ -819,23 +851,31 @@ public struct LXMFRouter {
             /// `.retrying` with one retry timer, exactly as `.resourceFailedOnLink` would — UNLESS
             /// this copy already used its last transfer (Ruling P6): a lost link is a failed attempt
             /// too, so at `maxAttempts` it fails the copy outright rather than arming a sixth. While
-            /// held the suspension killed it, so it is refunded (`refundIfHeld`) and retries.
+            /// held nothing fails: the copy waits for its retry wait, and fails when that runs out
+            /// (at the release). See `killedTransferCharge` for what a killed transfer costs.
             func orphanTransfer(_ state: inout State, linkID: Data) -> Effect<Action> {
                 guard let key = state.linkResourceInFlight.removeValue(forKey: linkID),
                       var pending = state.pendingDeliveries[key],
                       pending.phase == .transferring else { return .none }
-                refundIfHeld(state, &pending)
-                guard pending.attempts < LXMFDelivery.maxAttempts else {
+                killedTransferCharge(&pending)
+                guard pending.attempts < LXMFDelivery.maxAttempts || state.held else {
                     return fail(&state, key)
                 }
                 pending.phase = .retrying
                 state.pendingDeliveries[key] = pending
                 return deliveryRetryTimer(state, key)
             }
-            /// A transfer lost while held was killed by the suspension, not by the peer or the path:
-            /// it does not count, so the copy cannot fail at the release because of the suspension.
-            func refundIfHeld(_ state: State, _ pending: inout PendingDelivery) {
-                if state.held { pending.attempts = max(0, pending.attempts - 1) }
+            /// Ruling R56. A transfer that started while connected put its advertisement on the wire,
+            /// so losing it keeps its attempt, even when a hold killed it. That costs at most one
+            /// attempt per retry wait of clock: the loss arms the copy's retry timer, and the copy
+            /// starts again only when that wait has run out (a counted `.retryDue`, or a link request
+            /// counted for it as due, `chargeDueLinkCopies`). So on an interface that drops faster
+            /// than the transfer can finish, the copy hands off and fails on the clock's schedule
+            /// (review F2: refunding every killed transfer restarted it 121 times in 20 minutes and
+            /// it never ended). A transfer that started while held had nothing to carry it: free.
+            func killedTransferCharge(_ pending: inout PendingDelivery) {
+                if pending.startedWhileHeld { pending.attempts = max(0, pending.attempts - 1) }
+                pending.startedWhileHeld = false
             }
             /// One copy of a message was confirmed: settle that copy only, stop its retries, remember
             /// the success, and report the outcome that copy stands for. A receipt for a copy no
@@ -942,6 +982,58 @@ public struct LXMFRouter {
                 let queued = state.outboundQueue[dest] ?? []
                 return .merge(queued.map { startFallbackIfEligible(&state, $0.hash) })
             }
+            /// Ruling R55: a request for `dest` is going on the wire (a link request, or a park's
+            /// path request), so each delivery copy that is due and waiting for that link
+            /// (`dueAwaitingLink`) counts its attempt now, as reference counts one per link or path
+            /// request made for a due message (LXMRouter.py:3215-3231). The copy is `prepaid` (the
+            /// link's send of it counts nothing more) and its next retry wait starts. A copy whose
+            /// attempts are spent fails instead, as its `.retryDue` would have. Returns the copies
+            /// counted, each with its `prepaid` before, for `linkRequestCharges`.
+            ///
+            /// A copy that is not due is not counted: a link that drops and is re-requested with no
+            /// time passing spends nothing (Invariant B), and a copy counts at most once per retry
+            /// wait.
+            func chargeDueLinkCopies(_ state: inout State, _ dest: Data) -> (Effect<Action>, [DeliveryKey: Bool]) {
+                let due = state.dueAwaitingLink.filter {
+                    guard $0.leg == .delivery, case let .direct(d, _, _) = state.pendingDeliveries[$0]?.resend
+                    else { return false }
+                    return d == dest
+                }.sorted { $0.messageHash.lexicographicallyPrecedes($1.messageHash) }
+                var effects: [Effect<Action>] = []
+                var charged: [DeliveryKey: Bool] = [:]
+                for key in due {
+                    state.dueAwaitingLink.remove(key)
+                    guard var pending = state.pendingDeliveries[key] else { continue }
+                    guard pending.attempts < LXMFDelivery.maxAttempts else {
+                        effects.append(fail(&state, key))
+                        continue
+                    }
+                    charged[key] = pending.prepaid
+                    pending.attempts += 1
+                    pending.prepaid = true
+                    state.pendingDeliveries[key] = pending
+                    effects.append(deliveryRetryTimer(state, key))
+                }
+                return (.merge(effects), charged)
+            }
+            /// The outcome of `dest`'s outstanding link request is in: the link came up, or the
+            /// still-establishing link closed. The request went on the wire (one that never left was
+            /// refunded before its close, `refundedLinkRequests`), so what it counted is final, and the
+            /// hand-off it reaches is armed now: for each copy it counted, and for messages queued
+            /// behind it (by the destination's establishment attempts). Hand-offs are armed by counted
+            /// attempts only (R55); a park's path request cannot be refunded, so `.pathRequestDeadline`
+            /// arms them at once.
+            func linkRequestConcluded(_ state: inout State, _ dest: Data) -> Effect<Action> {
+                let charged = state.linkRequestCharges.removeValue(forKey: dest) ?? [:]
+                let refunded = state.refundedLinkRequests.remove(dest) != nil
+                guard state.directLinks[dest] == .establishing, !refunded else { return .none }
+                var effects = [startFallbackForQueued(&state, dest, attempts: state.establishAttempts[dest] ?? 0)]
+                for key in charged.keys.sorted(by: { $0.messageHash.lexicographicallyPrecedes($1.messageHash) })
+                where (state.pendingDeliveries[key]?.attempts ?? 0) >= LXMFDelivery.propagationFallbackAfterAttempts {
+                    effects.append(startFallbackIfEligible(&state, key.messageHash))
+                }
+                return .merge(effects)
+            }
             // Tear down a direct link, reaping its in-flight Resource entry. `linkResourceInFlight`
             // is keyed on the linkID carried by `.active`, so it can only be reaped BEFORE
             // `directLinks[dest]` is cleared — do both here so no teardown path can strand an entry (F7).
@@ -965,6 +1057,8 @@ public struct LXMFRouter {
             /// when the path-request park ran out, `linkFailed` at the establishment ceiling.
             func giveUp(_ state: inout State, _ dest: Data, syncFailure: PropagationTransferState) -> Effect<Action> {
                 state.establishAttempts[dest] = nil
+                state.linkRequestCharges[dest] = nil
+                state.refundedLinkRequests.remove(dest)
                 state.knownPaths.remove(dest)
                 let orphaned = clearDirectLink(&state, dest)
                 let queued = state.outboundQueue[dest] ?? []
@@ -990,12 +1084,13 @@ public struct LXMFRouter {
                 // `fail` hands off a fallback-eligible copy whose earlier trigger never fired.
                 for message in queued { effects.append(fail(&state, .delivery(message.hash))) }
                 for item in propQueued { effects.append(fail(&state, .propagated(item.messageHash))) }
-                // A propagated copy retrying for this node is charged nothing while its link is
-                // reopened (`.retryDue`), so the node's budget is its bound: it fails here, as
-                // reference fails the message when its link attempts run out (LXMRouter.py:3298-3300).
+                // A link copy retrying for this destination is charged nothing while its link is
+                // reopened (`.retryDue`; a delivery copy counts only the requests made while it is
+                // due, R55), so the destination's budget is its bound: it fails here, as reference
+                // fails the message when its link attempts run out (LXMRouter.py:3298-3300).
                 let stranded = state.pendingDeliveries
-                    .filter { $0.key.leg == .propagated && $0.value.phase == .retrying
-                              && $0.value.resend.destinationHash == dest }
+                    .filter { $0.value.phase == .retrying && $0.value.resend.destinationHash == dest
+                              && $0.value.resend.needsLink }
                     .keys.sorted { $0.messageHash.lexicographicallyPrecedes($1.messageHash) }
                 for key in stranded {
                     effects.append(.cancel(id: CancelID.retry(key)))
@@ -1026,8 +1121,8 @@ public struct LXMFRouter {
                         return .merge(.send(.delegate(.sendDirect(linkID: linkID, data: data, asResource: false))),
                                       deliveryRetryTimer(state, key))
                     }
-                    // Link is down or re-establishing: no live link to send on. Wait and re-check; the
-                    // attempt was already counted, so the saga stays bounded by maxAttempts.
+                    // Defensive: `.retryDue` sends a direct copy here only with its link up (R55: a
+                    // copy whose link is down waits in `dueAwaitingLink` instead). Wait and re-check.
                     return deliveryRetryTimer(state, key)
                 case let .propagated(destinationHash, data):
                     if case let .active(linkID) = state.directLinks[destinationHash] {
@@ -1060,12 +1155,24 @@ public struct LXMFRouter {
                         // so the NEXT send should request a fresh one rather than retry links.
                         return giveUp(&state, dest, syncFailure: .linkFailed)
                     }
+                    // The request counts an attempt for each copy due and waiting for this link (R55).
+                    // A copy whose attempts are spent fails there instead, and may take the last
+                    // work for this destination with it: then no request is made, and the saga ends.
+                    let (charges, charged) = chargeDueLinkCopies(&state, dest)
+                    guard state.hasLinkWork(for: dest) else {
+                        state.establishAttempts[dest] = nil
+                        guard state.directLinks[dest] == .awaitingPath else { return charges }
+                        state.directLinks[dest] = nil
+                        return .merge(charges, .cancel(id: CancelID.pathRequest(dest)))
+                    }
                     state.establishAttempts[dest] = attempts
+                    if !charged.isEmpty { state.linkRequestCharges[dest] = charged }
                     let wasAwaitingPath = state.directLinks[dest] == .awaitingPath
                     state.directLinks[dest] = .establishing
+                    // The hand-offs this request reaches are armed at its outcome
+                    // (`linkRequestConcluded`), once it is known to have gone on the wire.
                     let requestLink = Effect<Action>.merge(
-                        startFallbackForQueued(&state, dest, attempts: attempts),
-                        .send(.delegate(.requestLink(destinationHash: dest))))
+                        charges, .send(.delegate(.requestLink(destinationHash: dest))))
                     // Leaving `.awaitingPath` ends the park, so the park timer must die with it.
                     // Cancelling HERE rather than in the calling case keeps the cancel adjacent to
                     // the state transition it pairs with, so any future caller that reaches
@@ -1114,7 +1221,9 @@ public struct LXMFRouter {
                 defer {
                     if isPN, state.pendingDownloadFromPN { syncAwaitingLink(&state, dest) }
                 }
-                let orphaned = clearDirectLink(&state, dest)
+                // A link that closes while still establishing is its request's outcome (R55).
+                let concluded = linkRequestConcluded(&state, dest)
+                let orphaned = Effect<Action>.merge(concluded, clearDirectLink(&state, dest))
                 if state.hasLinkWork(for: dest) {
                     // The propagation node's link is reopened a retry wait later, as reference
                     // does (`State.propagationLinkRetryWaits`). Held, `establish` defers it anyway.
@@ -1441,6 +1550,9 @@ public struct LXMFRouter {
                    state.linkResourceInFlight[oldLink] != nil {
                     orphaned = orphanTransfer(&state, linkID: oldLink)
                 }
+                // The link request's outcome (R55): its counts are final, and the hand-offs they
+                // reach are armed, before the attempts reset and the queues drain.
+                orphaned = .merge(orphaned, linkRequestConcluded(&state, dest))
                 state.directLinks[dest] = .active(linkID: linkID)
                 state.establishAttempts[dest] = nil
                 state.propagationLinkRetryWaits.remove(dest)   // its timer then finds nothing to do
@@ -1460,10 +1572,11 @@ public struct LXMFRouter {
                 // charged it twice. A copy transferring or queued on this link, or still in its
                 // stamp search (not in `pendingDeliveries`), is left alone.
                 //
-                // A delivery copy that was due at a hold's release while this link was down
-                // (`dueAwaitingLink`, `setHold`'s rule) goes out now the same way, rather than at the
-                // end of its ordinary wait: a link that is up for short windows would otherwise
-                // never see it (review N1).
+                // A delivery copy that came due while this link was down (`dueAwaitingLink`, R55)
+                // goes out now the same way, rather than at the end of another wait: a link that is
+                // up for short windows would otherwise never see it (review N1). So does one whose
+                // attempt a request already counted (`prepaid`): reference sends a message the moment
+                // the link opened for it is up, without counting again (LXMRouter.py:3224, 3174-3184).
                 state.dueAwaitingLink = state.dueAwaitingLink.filter { state.pendingDeliveries[$0] != nil }
                 let dueHere = state.dueAwaitingLink.filter {
                     state.pendingDeliveries[$0]?.resend.destinationHash == dest
@@ -1471,7 +1584,7 @@ public struct LXMFRouter {
                 state.dueAwaitingLink.subtract(dueHere)
                 let waiting = state.pendingDeliveries
                     .filter { $0.value.phase == .retrying && $0.value.resend.destinationHash == dest
-                              && ($0.key.leg == .propagated || dueHere.contains($0.key)) }
+                              && ($0.key.leg == .propagated || dueHere.contains($0.key) || $0.value.prepaid) }
                     .keys.sorted { $0.messageHash.lexicographicallyPrecedes($1.messageHash) }
                 let queued = state.outboundQueue[dest] ?? []
                 state.outboundQueue[dest] = nil
@@ -1524,9 +1637,23 @@ public struct LXMFRouter {
                 return closed(&state, dest)
 
             case let .refundEstablishment(dest):
-                guard let attempts = state.establishAttempts[dest], attempts > 0 else { return .none }
-                state.establishAttempts[dest] = attempts > 1 ? attempts - 1 : nil
-                return .none
+                // The copies that request counted (R55) get their attempts back too, and are due
+                // again: the next request made for them counts them. No hand-off was armed for
+                // them; that waits for a request's outcome (`linkRequestConcluded`).
+                var effects: [Effect<Action>] = []
+                for (key, prepaidBefore) in state.linkRequestCharges.removeValue(forKey: dest) ?? [:] {
+                    guard var pending = state.pendingDeliveries[key], pending.phase == .retrying else { continue }
+                    pending.attempts -= 1
+                    pending.prepaid = prepaidBefore
+                    state.pendingDeliveries[key] = pending
+                    state.dueAwaitingLink.insert(key)
+                    effects.append(.cancel(id: CancelID.retry(key)))
+                }
+                if state.directLinks[dest] == .establishing { state.refundedLinkRequests.insert(dest) }
+                if let attempts = state.establishAttempts[dest], attempts > 0 {
+                    state.establishAttempts[dest] = attempts > 1 ? attempts - 1 : nil
+                }
+                return .merge(effects)
 
             case let .pathLostAndClosed(dest):
                 // ONE reduction: forget the falsified route, then run the ordinary close. Because
@@ -1620,9 +1747,10 @@ public struct LXMFRouter {
                     syncCutOffByOurClose(&state, dest)
                     close = .merge(clearDirectLink(&state, dest), .send(.delegate(.closeLink(destinationHash: dest))))
                 }
-                // `attempts` counts transfers started: the `maxAttempts`-th failure is the last.
-                refundIfHeld(state, &pending)
-                guard pending.attempts < LXMFDelivery.maxAttempts else {
+                // `attempts` counts transfers started: the `maxAttempts`-th failure is the last
+                // (held: at the end of its retry wait, as in `orphanTransfer`).
+                killedTransferCharge(&pending)
+                guard pending.attempts < LXMFDelivery.maxAttempts || state.held else {
                     return .merge(close, fail(&state, key))
                 }
                 pending.phase = .retrying
@@ -1782,6 +1910,29 @@ public struct LXMFRouter {
                 if leg == .propagated, state.isReopeningLink(to: pending.resend.destinationHash) {
                     return deliveryRetryTimer(state, key)
                 }
+                // R55: a delivery link copy whose link is down or still being set up counts nothing
+                // now: nothing can go on the wire for it. It stays due, with no timer: the next link
+                // request (or park path request) for its destination counts its attempt
+                // (`chargeDueLinkCopies`), and `.linkEstablished` sends it at once. Reference waits the
+                // same way while the link is pending (LXMRouter.py:3208-3210). A copy whose attempts
+                // are spent fails now, as the clock alone fails it: the terminal state does not wait
+                // for the link. Otherwise the destination's establishment saga bounds the wait:
+                // `giveUp` fails the copy when that budget runs out.
+                if leg == .delivery, case let .direct(dest, _, _) = pending.resend {
+                    let linkUp: Bool
+                    if case .active = state.directLinks[dest] { linkUp = true } else { linkUp = false }
+                    if !linkUp {
+                        if pending.attempts >= LXMFDelivery.maxAttempts { return fail(&state, key) }
+                        state.dueAwaitingLink.insert(key)
+                        return .none
+                    }
+                }
+                // A request already counted this attempt (R55): the send on its link is part of it.
+                if pending.prepaid {
+                    pending.prepaid = false
+                    state.pendingDeliveries[key] = pending
+                    return resend(&state, key, pending.resend)
+                }
                 pending.attempts += 1
                 if pending.attempts > LXMFDelivery.maxAttempts {
                     return fail(&state, key)
@@ -1818,7 +1969,15 @@ public struct LXMFRouter {
                     return giveUp(&state, dest, syncFailure: .noPath)
                 }
                 state.establishAttempts[dest] = attempts
-                return .merge(startFallbackForQueued(&state, dest, attempts: attempts),
+                // The path request counts an attempt for each copy due and waiting for this link
+                // (R55). It cannot be refunded, so the hand-offs it reaches are armed at once.
+                let (charges, charged) = chargeDueLinkCopies(&state, dest)
+                var handOffs = [startFallbackForQueued(&state, dest, attempts: attempts)]
+                for key in charged.keys.sorted(by: { $0.messageHash.lexicographicallyPrecedes($1.messageHash) })
+                where (state.pendingDeliveries[key]?.attempts ?? 0) >= LXMFDelivery.propagationFallbackAfterAttempts {
+                    handOffs.append(startFallbackIfEligible(&state, key.messageHash))
+                }
+                return .merge(charges, .merge(handOffs),
                               .send(.delegate(.requestPath(destinationHash: dest))), pathRequestTimer(dest))
 
             case let .linkRetryWaitElapsed(dest):
@@ -1845,6 +2004,42 @@ public struct LXMFRouter {
                 // The rule is at `Action.setHold`: act ONCE on what came due while held; leave every
                 // running timer alone (spec Amendment A3, "resume where it stood").
                 var effects: [Effect<Action>] = []
+                // Copies due while held first, so that a delivery copy whose link is down is due
+                // (`dueAwaitingLink`) when the establishments below request its link, and that request
+                // counts its attempt (R55).
+                let dueWhileHeld = state.retriesDueWhileHeld
+                state.retriesDueWhileHeld = []
+                let retrying = state.pendingDeliveries.filter {
+                    $0.value.phase == .retrying && dueWhileHeld.contains($0.key)
+                }
+                let due = retrying.keys.sorted {
+                    $0.messageHash == $1.messageHash
+                        ? $0.leg == .delivery
+                        : $0.messageHash.lexicographicallyPrecedes($1.messageHash)
+                }
+                for key in due {
+                    guard let pending = retrying[key] else { continue }
+                    var canTransmit = false
+                    if case .opportunistic = pending.resend { canTransmit = true }
+                    if case .active = state.directLinks[pending.resend.destinationHash] { canTransmit = true }
+                    if canTransmit {
+                        effects.append(.concatenate(.cancel(id: CancelID.retry(key)),
+                                                    .send(.retryDue(messageHash: key.messageHash, leg: key.leg))))
+                    } else if key.leg == .delivery {
+                        // Its link is down: as `.retryDue` does, it fails if its attempts are spent,
+                        // and otherwise waits, due, for its link (counted by the request for it).
+                        if pending.attempts >= LXMFDelivery.maxAttempts {
+                            effects.append(fail(&state, key))
+                        } else {
+                            state.dueAwaitingLink.insert(key)
+                        }
+                    } else {
+                        // A propagated copy goes when its node link comes up (`.linkEstablished`);
+                        // its ordinary timer re-arms uncharged meanwhile.
+                        state.dueAwaitingLink.insert(key)
+                        effects.append(deliveryRetryTimer(state, key))
+                    }
+                }
                 let dueParks = state.parksDueWhileHeld
                 state.parksDueWhileHeld = []
                 for dest in state.destinationsAwaitingLinks {
@@ -1859,32 +2054,6 @@ public struct LXMFRouter {
                         // Establishment the hold deferred. A node still in its retry wait is left
                         // to its timer (`.linkRetryWaitElapsed`).
                         effects.append(establish(&state, dest))
-                    }
-                }
-                let dueWhileHeld = state.retriesDueWhileHeld
-                state.retriesDueWhileHeld = []
-                let retrying = state.pendingDeliveries.filter {
-                    $0.value.phase == .retrying && dueWhileHeld.contains($0.key)
-                }
-                let due = retrying.keys.sorted {
-                    $0.messageHash == $1.messageHash
-                        ? $0.leg == .delivery
-                        : $0.messageHash.lexicographicallyPrecedes($1.messageHash)
-                }
-                for key in due {
-                    guard let resend = retrying[key]?.resend else { continue }
-                    var canTransmit = false
-                    if case .opportunistic = resend { canTransmit = true }
-                    if case .active = state.directLinks[resend.destinationHash] { canTransmit = true }
-                    if canTransmit {
-                        effects.append(.concatenate(.cancel(id: CancelID.retry(key)),
-                                                    .send(.retryDue(messageHash: key.messageHash, leg: key.leg))))
-                    } else {
-                        // Its link is down: counting now would charge an attempt `resend` cannot
-                        // send. It goes at once when its link comes up (`.linkEstablished`), or after
-                        // its ordinary wait, the only timer it has (the held deadline left none).
-                        state.dueAwaitingLink.insert(key)
-                        effects.append(deliveryRetryTimer(state, key))
                     }
                 }
                 return .merge(effects)
@@ -2023,5 +2192,10 @@ extension LXMFRouter.ResendInfo {
         case let .direct(destinationHash, _, _): return destinationHash
         case let .propagated(destinationHash, _): return destinationHash
         }
+    }
+    /// Whether this copy is sent on a link (direct or propagated), not as a single packet.
+    var needsLink: Bool {
+        if case .opportunistic = self { return false }
+        return true
     }
 }

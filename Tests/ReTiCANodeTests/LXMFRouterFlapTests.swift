@@ -8,8 +8,10 @@ import ComposableArchitecture
 // An interface that keeps dropping. ReTiCAMsgr holds outbound whenever no interface is connected and
 // releases when one connects, so on a flapping uplink `setHold` runs many times a minute. Two
 // invariants (see `LXMFRouter.Action.setHold`):
-//  A. No starvation: every waiting copy reaches its next attempt, fallback or failure after no more
-//     time than the clock alone would need, plus at most one retry period.
+//  A. No starvation: every waiting copy reaches its fallback and failure after the same number of
+//     counted attempts as the clock alone. Nothing fails or hands off while held, so in wall time
+//     that can be as late as the clock's own time plus the held time; the flaps below are short,
+//     so each test bounds it by the clock plus one flap or park period.
 //  B. No spend: hold/release cycles with no clock time spend no attempt and fail nothing.
 
 private let link = Data(repeating: 0xD1, count: 16)
@@ -112,9 +114,10 @@ private func advance(_ store: TestStore<LXMFRouter.State, LXMFRouter.Action>, _ 
         #expect(store.state.establishAttempts[dest] == 1, "the park's deadline at its original time")
     }
 
-    /// A Resource transfer killed by the hold (refunded to 0 attempts) is not restarted by every
-    /// release: it retries when its retry wait runs out, as the clock alone would.
-    @Test func zeroTimeCyclesDoNotRestartARefundedTransfer() async {
+    /// A Resource transfer killed by the hold keeps its attempt (it started while connected, R56) and
+    /// is not restarted by every release: it retries when its retry wait runs out, as the clock alone
+    /// would, so the zero-time cycles spend nothing more.
+    @Test func zeroTimeCyclesDoNotRestartAKilledTransfer() async {
         let msg = message(String(repeating: "r", count: 2000))
         let dest = msg.destinationHash
         var state = LXMFRouter.State()
@@ -127,11 +130,11 @@ private func advance(_ store: TestStore<LXMFRouter.State, LXMFRouter.Action>, _ 
         await store.receive(.delegate(.sendDirect(linkID: link, data: msg.packed, asResource: true)))
         transfers += 1
         await store.send(.setHold(true))
-        await store.send(.linkClosed(destinationHash: dest))         // the transfer dies: refunded
+        await store.send(.linkClosed(destinationHash: dest))         // the transfer dies: it counted
         await store.send(.setHold(false))
         await store.send(.linkEstablished(destinationHash: dest, linkID: link2))
         await drain(store)
-        #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == 0)
+        #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == 1)
         store.exhaustivity = .on
         for _ in 0..<5 {
             // Exhaustive: a restarted transfer (`sendDirect`) would be unexpected.
@@ -140,7 +143,7 @@ private func advance(_ store: TestStore<LXMFRouter.State, LXMFRouter.Action>, _ 
         }
         store.exhaustivity = .off
         await advance(store, clock, .seconds(LXMFDelivery.retryWaitSeconds))
-        #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == 1, "retried at its wait")
+        #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == 2, "retried at its wait")
         _ = transfers
     }
 

@@ -217,8 +217,9 @@ private func advance(_ store: TestStoreOf<Recorded>, _ clock: TestClock<Duration
     }
 
     /// (d) The link closes before the receipt: the message is left to the router's retry path
-    /// (one retry per wait, no confirmation, no outcome), and nothing from the closed link's receipt
-    /// is taken for it.
+    /// (no confirmation, no outcome), and nothing from the closed link's receipt is taken for it.
+    /// Its retry finds the link being re-established: nothing can be sent, so it counts nothing and
+    /// waits, due, for that link (R55).
     @Test func aLinkClosingBeforeTheReceiptLeavesTheMessageToTheRetryPath() async throws {
         let log = LockIsolated<[Seen]>([])
         let clock = TestClock()
@@ -237,7 +238,8 @@ private func advance(_ store: TestStoreOf<Recorded>, _ clock: TestClock<Duration
 
         await advance(store, clock, retries: 1)
         #expect(count(log, .retryDue(m.hash, .delivery)) == 1)
-        #expect(store.state.router.pendingDeliveries[.delivery(m.hash)]?.attempts == 2)
+        #expect(store.state.router.pendingDeliveries[.delivery(m.hash)]?.attempts == 1)
+        #expect(store.state.router.dueAwaitingLink.contains(.delivery(m.hash)))
         #expect(count(log, .confirmed(m.hash)) == 0)
         #expect(count(log, .failed(m.hash)) == 0)
     }

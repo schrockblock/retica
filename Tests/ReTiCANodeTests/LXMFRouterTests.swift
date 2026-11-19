@@ -691,8 +691,11 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
     await store.receive { if case .delegate(.deliveryConfirmed) = $0 { return true }; return false }
 }
 
-/// If the link never returns, a pending direct delivery ticks (link down → no send) until the attempt
-/// cap trips and it fails — bounded recovery.
+/// If the link never returns, a pending direct delivery still ends: every link request for it times
+/// out (`LinkSession`'s establishment timeout, 15 s, reaches the router as a close), each request
+/// made while the copy is due counts one attempt (R55; a timer alone counts nothing), and the copy
+/// fails when its fifth attempt's wait runs out — bounded recovery. Times: requests at 0 (not due),
+/// 15, 30, 45, 60 s (attempts 2..5); failed at 70 s.
 @Test @MainActor func routerDirectDeliveryBoundedWhenLinkNeverReturns() async {
     let msg = makeMessage(source: Identity(), content: "direct")
     let oldLinkID = Data(repeating: 0x01, count: 16)
@@ -708,11 +711,15 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
     await store.receive { if case .delegate(.sendDirect) = $0 { return true }; return false }
     await store.send(.linkClosed(destinationHash: msg.destinationHash))
     await store.receive { if case .delegate(.requestLink) = $0 { return true }; return false }
-    // Link never re-establishes; each retry tick finds no active link (no send) but still counts.
-    for _ in 0..<(LXMFDelivery.maxAttempts - 1) {
-        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    // Link never re-establishes; each request times out after 15 s.
+    for _ in 1..<LXMFDelivery.maxAttempts {
+        await clock.advance(by: .seconds(15))
+        await store.skipReceivedActions(strict: false)
+        await store.send(.linkClosed(destinationHash: msg.destinationHash))
+        await store.skipReceivedActions(strict: false)
     }
-    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == LXMFDelivery.maxAttempts)
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))   // 70 s
     await store.receive { action in
         if case let .delegate(.deliveryFailed(h)) = action { #expect(h == msg.hash); return true }
         return false
@@ -767,15 +774,12 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
         #expect(store.state.establishAttempts[dest] == expected)
     }
 
-    // Now the retry saga completes first (the real-world 50s-before-75s ordering). Each tick finds
-    // no active link so it only re-arms; the last one trips the cap and fails the message.
-    for _ in 1...LXMFDelivery.maxAttempts {
-        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
-    }
-    await store.receive { action in
-        if case let .delegate(.deliveryFailed(h)) = action { #expect(h == msg.hash); return true }
-        return false
-    }
+    // Now the work goes before the establishment saga ends. (It used to be the retry saga timing
+    // out first, its timers counting with the link down; R55 made those timers count nothing, so a
+    // due copy now waits for its link's outcome. A cancel is the remaining way the work leaves
+    // mid-saga.)
+    await store.send(.cancelOutbound(messageHash: msg.hash))
+    await store.skipReceivedActions(strict: false)
     #expect(store.state.pendingDeliveries.isEmpty)          // work is gone
     #expect(store.state.establishAttempts[dest] == LXMFDelivery.maxAttempts)   // budget fully spent
 
