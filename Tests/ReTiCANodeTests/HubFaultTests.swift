@@ -246,6 +246,50 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    // MARK: Probe repairs per interface (review N4)
+
+    /// A client behind a hub that answers no path requests, its uplink reconnecting every 200 s for
+    /// an hour (its host announces nothing on reconnect). The probe's early repairs are budgeted per
+    /// interface: at most two in any 30 minutes, not two per connection (36 in the hour before).
+    @Test func aClientReconnectingEvery200sToAHubThatNeverAnswersSendsAtMostFourRepairsAnHour() async {
+        let world = MessagingWorld()
+        let alice = world.messenger("alice", on: [.uplink], reconnectingUplinks: true, announcesOnReconnect: false)
+        let relay = world.relay()
+        await relay.comeOnline()
+        world.hubAnswersNoPathRequests(relay)
+        await alice.comeOnline()
+        let before = world.announcesSent(by: alice).full
+        for _ in 0..<18 {
+            world.dropSocket(of: alice.port)
+            await world.advance(seconds: 200, step: 10)
+        }
+        let repairs = world.announcesSent(by: alice).full - before
+        #expect(repairs == 4, "\(repairs) full announces in the hour")
+        await world.shutDown()
+    }
+
+    /// The same for a propagation node: its uplink reconnects every 200 s for an hour behind a hub
+    /// that answers no path requests (the review's probe wrote 37 full announces). Its connect
+    /// announces once per 30 minutes, its probe repairs at most twice per 30 minutes per interface
+    /// (bound 6 an hour). Here: the connect 30 minutes after launch (1) and the repairs of the first
+    /// connection and of the one 30 minutes later (4): 5.
+    @Test func aNodeReconnectingEvery200sToAHubThatNeverAnswersAnnouncesFiveTimesAnHour() async {
+        let world = MessagingWorld()
+        let node = world.propagationHost("node", on: [.uplink], reconnectingUplinks: true)
+        let relay = world.relay()
+        await relay.comeOnline()
+        world.hubAnswersNoPathRequests(relay)
+        await node.comeOnline()
+        let start = world.elapsed
+        for _ in 0..<18 {
+            world.dropSocket(of: node.port)
+            await world.advance(seconds: 200, step: 10)
+        }
+        let written = world.announcesWritten(by: node.port, of: node.address, since: start)
+        #expect(written == 5, "\(written) full announces in the hour")
+        await world.shutDown()
+    }
+
     // MARK: A hub deaf past both repairs
 
     /// The hub restarts and then loses everything the phones write for six minutes (a reference

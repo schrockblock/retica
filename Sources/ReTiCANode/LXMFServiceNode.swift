@@ -88,6 +88,11 @@ public struct LXMFServiceNode {
         public internal(set) var lastPropagationAnnounce: [InterfaceID: Date] = [:]
         /// The propagation destination's probe on each connected TCP client interface (`NodeProbe`).
         public internal(set) var nodeProbes: [InterfaceID: NodeProbe] = [:]
+        /// When the node probe's repairs went out on each interface, within the last 30 minutes:
+        /// at most `LXMFNode.maxRepairAnnounces` in any 30 minutes per interface, across
+        /// reconnects. Bound: one entry per probed interface id, each at most 2 dates, pruned at
+        /// every read.
+        public internal(set) var nodeRepairsAt: [InterfaceID: [Date]] = [:]
         /// Stamped propagation entries addressed to us whose PN stamp validated, which `deliverOwn`
         /// delivered (or tried to) and never stored. The packet path's stamp pre-scan treats a
         /// byte-identical replay of one as it treats a stored entry: already validated, so no
@@ -205,14 +210,17 @@ public struct LXMFServiceNode {
     /// connects in node mode, a path request for our own propagation destination on that interface;
     /// a hub that holds a path answers with its cached announce (RNS 1.6 Transport.py:3809-3871,
     /// reported as `ownAnnounceEchoed`) and the probe is done for the connection; no answer within
-    /// `LXMFNode.announceEchoWindow` (15 s): announce there (full) and check again 75 s later, at
-    /// most `LXMFNode.maxRepairAnnounces` (2) times. No later backoff phase and no quiet refresh
-    /// for the node destination (they are the delivery probe's, not shared code); the six-hour
-    /// announce (`nodeAnnounceInterval`) stays its periodic backstop.
+    /// `LXMFNode.announceEchoWindow` (15 s): announce there (full); the first repair is checked 75 s
+    /// later, the second is not. Repairs are budgeted per interface id across reconnects: at most
+    /// `LXMFNode.maxRepairAnnounces` (2) in any 30 minutes (`State.nodeRepairsAt`); a silent probe
+    /// with no budget ends the probe for the connection. No later backoff phase and no quiet
+    /// refresh for the node destination (they are the delivery probe's, not shared code); the
+    /// six-hour announce (`nodeAnnounceInterval`) and the next connect's announce (once 30 minutes
+    /// have passed) are its backstops.
     ///
     /// Bounds: one entry and one timer (`CancelID.nodeProbe`) per connected TCP client interface,
-    /// ended on disconnect, stop and node mode off; per connection at most 3 path requests and 2
-    /// repairs.
+    /// ended on disconnect, stop and node mode off; per connection at most 2 path requests and 2
+    /// repairs, and per interface at most 2 repairs in any 30 minutes.
     public struct NodeProbe: Equatable, Sendable {
         public enum Phase: Equatable, Sendable { case waiting, awaitingEcho, done }
         public internal(set) var phase: Phase
@@ -885,15 +893,22 @@ public struct LXMFServiceNode {
                     .cancellable(id: CancelID.nodeProbe(id), cancelInFlight: true))
 
             case let .nodeProbeWindowElapsed(id):
-                // No answer: announce there again and check that one too, at most
-                // `LXMFNode.maxRepairAnnounces` (2) times per connection; then nothing more on it.
+                // No answer: announce there again, and check the first repair (75 s later) but not
+                // the second. Repairs are budgeted per interface across reconnects: at most
+                // `LXMFNode.maxRepairAnnounces` (2) in any 30 minutes (`nodeRepairsAt`), so an uplink
+                // that reconnects often to a hub that answers no path requests is not announced to
+                // twice per connection (review N4). Without budget: nothing more on this connection.
                 guard var probe = state.nodeProbes[id], probe.phase == .awaitingEcho, state.nodeModeEnabled,
                       let hash = state.client.propagationDestinationHash else { return .none }
-                guard probe.repairs < LXMFNode.maxRepairAnnounces else {
+                let now = date.now
+                let recent = LXMFNode.recentEarlyRepairs(state.nodeRepairsAt[id], now: now)
+                guard recent.count < LXMFNode.maxRepairAnnounces else {
+                    state.nodeRepairsAt[id] = recent
                     probe.phase = .done
                     state.nodeProbes[id] = probe
                     return .none
                 }
+                state.nodeRepairsAt[id] = recent + [now]
                 probe.repairs += 1
                 probe.phase = probe.repairs < LXMFNode.maxRepairAnnounces ? .waiting : .done
                 state.nodeProbes[id] = probe

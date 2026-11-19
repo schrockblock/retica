@@ -139,6 +139,12 @@ public struct LXMFNode {
         /// TCP slot keeps its id across reconnects). Bound: one entry per interface id that was
         /// ever probed, i.e. per TCP client slot the host configured.
         public internal(set) var echoingHubs: Set<InterfaceID> = []
+        /// When the probe's early repairs (the first `maxRepairAnnounces` of a connection) went out
+        /// on each interface, within the last `fullAnnounceMinInterval`: an interface gets at most
+        /// `maxRepairAnnounces` of them in any 30 minutes, across reconnects (review N4). Kept
+        /// across reconnects and stop. Bound: one entry per probed interface id, each at most
+        /// `maxRepairAnnounces` dates, pruned at every read.
+        public internal(set) var earlyRepairsAt: [InterfaceID: [Date]] = [:]
         /// When the router last asked for a link to each destination (`.requestLink`), until the
         /// link is established or fails. Bound: one entry per destination with a link being opened.
         var linkRequestedAt: [Data: Date] = [:]
@@ -1009,6 +1015,13 @@ public struct LXMFNode {
     /// How long the hub has to answer. Reference's own path request timeout (`PATH_REQUEST_TIMEOUT`,
     /// RNS 1.6 Transport.py:177); a hub answers in about 2 s (see `AnnounceProbe`).
     static let announceEchoWindow: Duration = .seconds(15)
+    /// The early repairs of an interface still inside `fullAnnounceMinInterval` (one dated in the
+    /// future, after a clock step back, is kept: it still counts against the budget).
+    static func recentEarlyRepairs(_ dates: [Date]?, now: Date) -> [Date] {
+        let window = seconds(fullAnnounceMinInterval)
+        return (dates ?? []).filter { now.timeIntervalSince($0) < window }
+    }
+
     /// Whether a link search that ended with nothing sent, after `age` seconds, keeps the
     /// establishment attempt the router counted for it: the ages of a destination's unsent searches
     /// add up (`carried`), and each full `LXMFDelivery.retryWaitSeconds` of them keeps one attempt;
@@ -2454,19 +2467,24 @@ public struct LXMFNode {
 
             case let .announceEchoWindowElapsed(id):
                 // No answer: the hub does not know us. Repair (announce again there) when the
-                // connection's early repairs are not spent, or when this hub has answered a probe
-                // before, the last repair is `minRepairInterval` old and fewer than
-                // `maxUnansweredLaterRepairs` later repairs went unanswered; then ask again after
-                // `nextProbeDelay`. The probe never stops while the interface is connected.
+                // connection's early repairs are not spent AND the interface has had fewer than
+                // `maxRepairAnnounces` early repairs in the last 30 minutes (`earlyRepairsAt`,
+                // across reconnects: a flapping uplink gets two per 30 minutes, not two per
+                // connection); or, by the later rule, when this hub has answered a probe before, the
+                // last repair is `minRepairInterval` old and fewer than `maxUnansweredLaterRepairs`
+                // later repairs went unanswered. Then ask again after `nextProbeDelay`. The probe
+                // never stops while the interface is connected.
                 guard var probe = state.announceProbes[id], probe.phase == .awaitingEcho,
                       state.deliveryDestinationHash != nil else { return .none }
                 let now = transportDate.now
                 probe.silentProbes += 1
                 let spaced = probe.lastRepairAt.map { abs(now.timeIntervalSince($0)) >= LXMFNode.minRepairInterval } ?? true
-                let early = probe.repairs < LXMFNode.maxRepairAnnounces
+                let recent = LXMFNode.recentEarlyRepairs(state.earlyRepairsAt[id], now: now)
+                let early = probe.repairs < LXMFNode.maxRepairAnnounces && recent.count < LXMFNode.maxRepairAnnounces
                 let later = !early && state.echoingHubs.contains(id) && spaced
                     && probe.unansweredLaterRepairs < LXMFNode.maxUnansweredLaterRepairs
                 let repairs = early || later
+                state.earlyRepairsAt[id] = early ? recent + [now] : recent
                 if repairs {
                     probe.repairs += 1
                     probe.lastRepairAt = now
