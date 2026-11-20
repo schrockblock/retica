@@ -1045,8 +1045,10 @@ public struct LXMFRouter {
             /// counted, and for messages queued behind it (by the destination's establishment
             /// attempts). Hand-offs are armed by counted attempts only (R55); a park's path request
             /// cannot be refunded, so `.pathRequestDeadline` arms them at once. Held, they wait for the
-            /// release (`armHandOffs`). A second call for the same request finds nothing new to arm
-            /// (each hand-off fires once per message).
+            /// release (`armHandOffs`). A second call for the same request (its outcome after its
+            /// transmission) re-arms nothing already armed (each hand-off fires once per message); it
+            /// does arm a message queued behind the destination since the transmission, by the
+            /// destination's establishment attempts, as `startFallbackForQueued` always has.
             func linkRequestConcluded(_ state: inout State, _ dest: Data) -> Effect<Action> {
                 let charged = state.linkRequestCharges.removeValue(forKey: dest) ?? [:]
                 let refunded = state.refundedLinkRequests.remove(dest) != nil
@@ -1205,8 +1207,9 @@ public struct LXMFRouter {
                     if !charged.isEmpty { state.linkRequestCharges[dest] = charged }
                     let wasAwaitingPath = state.directLinks[dest] == .awaitingPath
                     state.directLinks[dest] = .establishing
-                    // The hand-offs this request reaches are armed at its outcome
-                    // (`linkRequestConcluded`), once it is known to have gone on the wire.
+                    // The hand-offs this request reaches are armed when it is known to have gone on
+                    // the wire: at its transmission (`.linkRequestSent`), or its outcome as a fallback
+                    // (`linkRequestConcluded`).
                     let requestLink = Effect<Action>.merge(
                         charges, .send(.delegate(.requestLink(destinationHash: dest))))
                     // Leaving `.awaitingPath` ends the park, so the park timer must die with it.
@@ -1678,7 +1681,8 @@ public struct LXMFRouter {
             case let .refundEstablishment(dest):
                 // The copies that request counted (R55) get their attempts back too, and are due
                 // again: the next request made for them counts them. No hand-off was armed for
-                // them; that waits for a request's outcome (`linkRequestConcluded`).
+                // them: that waits for a request's transmission (`.linkRequestSent`), or its
+                // outcome as a fallback (`linkRequestConcluded`), and this one was never sent.
                 var effects: [Effect<Action>] = []
                 for (key, prepaidBefore) in state.linkRequestCharges.removeValue(forKey: dest) ?? [:] {
                     guard var pending = state.pendingDeliveries[key], pending.phase == .retrying else { continue }

@@ -63,9 +63,11 @@ import ComposableArchitecture
 
     /// Review round 3, M2: "the link never returns" through the real stack, not a router test fed its
     /// closes by hand. Alice has a live link to bob; bob is unplugged; her next message goes out on
-    /// that link and is never proved. The link dies by its own keepalive (LinkSession), every link
-    /// request after it dies by its establishment deadline, and each outcome reaches the router, so
-    /// the copy, which counts only what goes on the wire (R55), still ends: failed.
+    /// that link and is never proved. The transfer fails and the router closes that link (it is
+    /// replaced about 5 s after the send, long before any keepalive could notice), every link request
+    /// after it dies by its establishment deadline, and each outcome reaches the router, so the copy,
+    /// which counts only what goes on the wire (R55), still ends: failed, by the destination's
+    /// establishment budget (the give-up after its fifth request), the copy at 4 attempts.
     @Test func aMessageOnALinkThatNeverReturnsStillFails() async {
         let world = MessagingWorld()
         let net = await world.production()
@@ -87,8 +89,8 @@ import ComposableArchitecture
         let at = (world.elapsed - start).components.seconds
         #expect(ended, "no outcome in 30 minutes")
         #expect(waitedDue, "the copy never waited for its link")
-        // Measured: the transfer dies with the link, the link requests time out by their 15 s
-        // deadline, and the copy fails 72 s after the send.
+        // Measured: the link dies with the failed transfer, the link requests time out by their 15 s
+        // deadline, and the copy fails 72 s after the send (the destination's give-up).
         #expect(alice.outcomes(of: second) == [.failed(second)], "after \(at) s")
         #expect(at <= 90, "failed after \(at) s")
         await world.shutDown()

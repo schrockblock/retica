@@ -161,9 +161,11 @@ enum DropOrder: Sendable, CaseIterable { case holdFirst, closeFirst }
         #expect(final.transmissions(of: msg) == LXMFDelivery.maxAttempts,
                 "every counted attempt went on the wire: \(final.transmissions(of: msg)) sent")
         // The clock alone (always up): hand-off at 20 s, failure at 50 s. Here each attempt is the
-        // release's link request (at 10, 20, 30, 40 s) plus the send 1 s later; the hand-off is armed
-        // at that request's outcome, the link-up, and the copy fails when its fifth attempt's wait
-        // runs out: 21 s and 51 s, both orders.
+        // release's link request (at 10, 20, 30, 40 s) plus the send 1 s later. This model never
+        // sends `.linkRequestSent`, so it runs the FALLBACK path (deliberately): the hand-off is armed
+        // at the request's outcome, the link-up (in production LXMFNode reports the transmission and
+        // it is armed at the request, 1 s earlier; the review measured the same counts that way).
+        // The copy fails when its fifth attempt's wait runs out: 21 s and 51 s, both orders.
         #expect(handedAt == 21, "handed off at \(String(describing: handedAt)) s")
         #expect(failedAt == 51, "failed at \(String(describing: failedAt)) s")
     }
