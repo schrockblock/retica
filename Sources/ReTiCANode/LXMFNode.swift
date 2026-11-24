@@ -220,7 +220,7 @@ public struct LXMFNode {
         /// Apps may read `displayName` to show a sender's name, and in future may read `stampCost`
         /// to generate a delivery stamp. **Do not feed `stampCost` into stamp generation without a
         /// ceiling check first** — see `LXMFNode.LearnedPeer` for the security rationale.
-        public var learnedPeers: [Data: LXMFNode.LearnedPeer] = [:]
+        public var learnedPeers: SplitDictionary<Data, LXMFNode.LearnedPeer> = [:]
         /// Senders whose messages are dropped on delivery: `lxmf.delivery` destination hashes
         /// (what `LXMessage.sourceHash` carries), never raw identity hashes. Reference
         /// `LXMRouter.ignored_list` (LXMRouter.py, LXMF 1.1.1). The library holds the set in
@@ -2873,7 +2873,7 @@ public struct LXMFNode {
     /// aspect ever heard, and the check also refuses a stored row whose identity does not belong
     /// to its hash. Writes into a caller-held copy of `router.knownIdentities`, so a restore of
     /// thousands of rows copies that table once, not once per row.
-    private static func restoreSenderIdentity(into knownIdentities: inout [Data: Identity],
+    private static func restoreSenderIdentity(into knownIdentities: inout SplitDictionary<Data, Identity>,
                                               _ destinationHash: Data, _ identity: Identity) {
         guard destinationHash == LXMessage.deliveryHash(identityHash: identity.hash) else { return }
         knownIdentities[destinationHash] = identity

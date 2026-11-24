@@ -57,12 +57,12 @@ public struct TransportEndpoint {
         public var auto: AutoEndpoint.State?
 
         /// Learned-destination table of the shared router (identity / appData / path).
-        public var learned: [Data: LearnedDestination] { transport.learned }
+        public var learned: SplitDictionary<Data, LearnedDestination> { transport.learned }
 
         /// Known-destination table of the shared router (every announced identity heard; outlives
         /// the path) — see `Transport.State.knownDestinations`. Persist it and restore it with
         /// `.transport(.rehydrateKnownDestinations(_:))` so recall survives a relaunch.
-        public var knownDestinations: [Data: KnownDestination] { transport.knownDestinations }
+        public var knownDestinations: SplitDictionary<Data, KnownDestination> { transport.knownDestinations }
 
         /// RNS `Identity.recall(destination_hash)` — see `Transport.State.recall(destinationHash:)`.
         /// For an unknown hash, send `.requestPath(destinationHash:)` and recall again on

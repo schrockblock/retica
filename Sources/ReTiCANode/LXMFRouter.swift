@@ -50,12 +50,12 @@ public struct LXMFRouter {
         /// (spec Amendment A2). `isOutstanding` counts them as a propagated copy to come.
         public var fallbackEligible: Set<Data> = []
         /// sourceHash (sender's lxmf.delivery destination hash) → identity, for signature validation.
-        public var knownIdentities: [Data: Identity] = [:]
+        public var knownIdentities: SplitDictionary<Data, Identity> = [:]
         /// destinationHash → direct-link state (reuse an active link, or one being established).
         public var directLinks: [Data: LinkStatus] = [:]
         /// destinationHash → we have a learned path to it. Gates direct-link establishment: with no
         /// path, request one first (RNS process_outbound, LXMRouter.py:2829-2838).
-        public var knownPaths: Set<Data> = []
+        public var knownPaths: SplitSet<Data> = []
         /// destinationHash → messages queued until a direct link to it becomes active.
         var outboundQueue: [Data: [LXMessage]] = [:]
         /// Message hashes whose delivery copy `LXMFNode` took back (`.withdrawUnsentDeliveryCopy`) to

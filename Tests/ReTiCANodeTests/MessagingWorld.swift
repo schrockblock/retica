@@ -1091,9 +1091,9 @@ final class Messenger {
 
     /// What the host has on disk right now.
     func saved() -> SavedSession {
-        SavedSession(paths: store.state.endpoint.learned,
-                     knownDestinations: store.state.endpoint.knownDestinations,
-                     contacts: store.state.learnedPeers,
+        SavedSession(paths: store.state.endpoint.learned.flatDictionary,
+                     knownDestinations: store.state.endpoint.knownDestinations.flatDictionary,
+                     contacts: store.state.learnedPeers.flatDictionary,
                      receivedMessages: journal.receivedHashes.value,
                      downloadedTransientIds: Array(store.state.router.downloadedTransientIds),
                      ratchetRing: journal.ratchetRing.value,

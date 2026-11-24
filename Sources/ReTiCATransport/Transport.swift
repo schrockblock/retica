@@ -43,7 +43,7 @@ public struct Transport {
         /// carries the public key of `ring[0]`; inbound SINGLE packets to it are decrypted with the
         /// ring first. Kept across deregistration, as a stamp is.
         public var ownRatchets: [Data: OwnRatchets] = [:]
-        public var learned: [Data: LearnedDestination] = [:]
+        public var learned: SplitDictionary<Data, LearnedDestination> = [:]
         /// Every remote destination a valid announce was heard for (reference
         /// `Identity.known_destinations`) — what `recall(destinationHash:)` reads. Written on each
         /// announce that passes the ingress gate (before the replay check, as reference's
@@ -51,7 +51,7 @@ public struct Transport {
         /// pathless past `Transport.knownDestinationExpiry`, restored by `.rehydrateKnownDestinations`.
         /// Also holds each peer's ratchet (`KnownDestination.ratchet`), which only a fresh announce
         /// (after the replay check) sets; read it with `recallRatchet(destinationHash:now:)`.
-        public var knownDestinations: [Data: KnownDestination] = [:]
+        public var knownDestinations: SplitDictionary<Data, KnownDestination> = [:]
         public var interfaces: [InterfaceID: InterfaceProfile] = [:]
         public var transportIdentity: Identity? = nil
         /// The identity that signs tunnel-synthesis packets (reference signs them with the transport
@@ -87,7 +87,7 @@ public struct Transport {
         /// random_hash). Replaces packetHash dedup for announces: a repeated blob is a replay
         /// (RNS Transport.py:1824 `not random_blob in random_blobs`). Bounded to
         /// `announceBlobRingSize` per destination (RNS MAX_RANDOM_BLOBS).
-        public var announceBlobs: [Data: RingSet] = [:]
+        public var announceBlobs: SplitDictionary<Data, RingSet> = [:]
         /// What recently heard announce bytes were judged to be (reference `announce_valid_cache` and
         /// `announce_invalid_cache`), consulted in place of a parse. See `AnnounceVerdictCache`.
         var announceVerdicts = AnnounceVerdictCache()
@@ -114,7 +114,7 @@ public struct Transport {
         /// announce as a path response (RNS get_cached_packet, Transport.py:2973) — reference
         /// caches the whole PACKET and re-sends it, so the flag rides along there too. GC'd with
         /// the path.
-        public var announceCache: [Data: CachedAnnounce] = [:]
+        public var announceCache: SplitDictionary<Data, CachedAnnounce> = [:]
 
         /// unique_tag (destHash ‖ tag) ring for PATH_REQUEST dedup — a duplicate tagged request is
         /// ignored rather than re-answered (RNS discovery_pr_tags, Transport.py:2924-2934). Bounded
