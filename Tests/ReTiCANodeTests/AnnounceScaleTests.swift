@@ -43,10 +43,16 @@ private func deliveryAnnounce() -> Data {
     return try! packet.packed()
 }
 
-/// A node whose seven tables each hold `rows` rows under random 16-byte keys, built before the
-/// store exists. Each table is filled through a local and written back once.
-@MainActor
-private func makeStore(rows: Int) -> TestStore<LXMFNode.State, LXMFNode.Action> {
+/// A key whose first byte is fixed, so every such key lands in the same piece of a split table.
+private func keyInOnePiece() -> Data {
+    var key = randomKey()
+    key[0] = 0x5A
+    return key
+}
+
+/// A node whose seven tables each hold `rows` rows under 16-byte keys from `key`. Each table is
+/// filled through a local and written back once.
+private func makeNode(rows: Int, key: () -> Data = randomKey) -> LXMFNode.State {
     let ep = TCPEndpoint.State(host: "h", port: 4242, reconnectOnDrop: false)
     var node = LXMFNode.State(identity: Identity(), endpoint: ep)
     let identity = Identity()
@@ -59,18 +65,18 @@ private func makeStore(rows: Int) -> TestStore<LXMFNode.State, LXMFNode.Action> 
     var identities = node.router.knownIdentities
     var paths = node.router.knownPaths
     for i in 0..<rows {
-        learned[randomKey()] = LearnedDestination(
+        learned[key()] = LearnedDestination(
             identity: identity, appData: Data(repeating: 0x81, count: 40), interfaceID: interface,
             hops: 2, nextHop: Data(repeating: 1, count: 16), announceEmitted: UInt64(i), learnedAt: injectedNow)
-        known[randomKey()] = KnownDestination(
+        known[key()] = KnownDestination(
             identity: identity, appData: Data(repeating: 0x81, count: 40), lastHeard: injectedNow,
             linkCost: 12, stampValue: nil, ratchet: Data(repeating: 7, count: 32), ratchetReceived: injectedNow)
-        blobs[randomKey()] = RingSet(capacity: Transport.announceBlobRingSize)
-        cache[randomKey()] = Transport.State.CachedAnnounce(payload: Data([1]), contextFlag: false)
-        peers[randomKey()] = LXMFNode.LearnedPeer(displayName: "Peer \(i)", stampCost: 8,
-                                                  supportsCompression: true, learnedAt: injectedNow)
-        identities[randomKey()] = identity
-        paths.insert(randomKey())
+        blobs[key()] = RingSet(capacity: Transport.announceBlobRingSize)
+        cache[key()] = Transport.State.CachedAnnounce(payload: Data([1]), contextFlag: false)
+        peers[key()] = LXMFNode.LearnedPeer(displayName: "Peer \(i)", stampCost: 8,
+                                            supportsCompression: true, learnedAt: injectedNow)
+        identities[key()] = identity
+        paths.insert(key())
     }
     node.endpoint.transport.learned = learned
     node.endpoint.transport.knownDestinations = known
@@ -79,8 +85,13 @@ private func makeStore(rows: Int) -> TestStore<LXMFNode.State, LXMFNode.Action> 
     node.learnedPeers = peers
     node.router.knownIdentities = identities
     node.router.knownPaths = paths
+    return node
+}
 
-    let store = TestStore(initialState: node) { LXMFNode() } withDependencies: {
+/// The same node in a store, built before the store exists.
+@MainActor
+private func makeStore(rows: Int) -> TestStore<LXMFNode.State, LXMFNode.Action> {
+    let store = TestStore(initialState: makeNode(rows: rows)) { LXMFNode() } withDependencies: {
         $0.date = .constant(injectedNow)
         $0.transportDate = .constant(injectedNow)
         $0.continuousClock = TestClock()
@@ -118,4 +129,79 @@ private func timed(_ body: @MainActor () async -> Void) async -> Duration {
     #expect(large.state.router.knownIdentities.count == rows + announces)
     #expect(large.state.router.knownPaths.count == rows + announces)
     #expect(took < baseline * 5, "\(announces) announces: \(took) at \(rows) rows, \(baseline) at none")
+}
+
+/// One table of the seven: how an announce writes a row into it, and how many rows it holds.
+private struct TableWrite {
+    let name: String
+    let write: (inout LXMFNode.State, Data) -> Void
+    let count: (LXMFNode.State) -> Int
+}
+
+private func timeWrites(_ table: TableWrite, into node: inout LXMFNode.State, keys: [Data]) -> Duration {
+    let clock = ContinuousClock()
+    let start = clock.now
+    for key in keys { table.write(&node, key) }
+    return start.duration(to: clock.now)
+}
+
+/// Each table by itself: a keyed write at 40 000 rows costs no more than one into a table that
+/// holds a single piece's share of those rows.
+///
+/// The test above times a whole announce, which costs about 8 ms in a debug build with empty
+/// tables, against roughly 10 ms for each flat table's copy at 40 000 rows. Its bound of 5 would
+/// therefore still hold with two or three of the seven tables flat again. This one writes each
+/// table directly on a bare `LXMFNode.State`, through the same `@ObservableState` accessors the
+/// reducers go through, so one flat table fails its own line.
+///
+/// The baseline is not an empty table. A write copies the piece it lands in, which at 40 000
+/// rows holds about `rows / 256` of them, and against an empty table that copy alone measured
+/// 1.6 to 3.2 times the cost, as much as the bound. So the baseline holds `rows / 256` rows, all
+/// in one piece, and takes its writes in that piece. A flat table copies every row on each write
+/// and comes out many times over the bound.
+///
+/// Not on the main actor: the test above is, and it suspends at every send, so a second
+/// main-actor test would run inside its timings.
+@Test func announceScaleAKeyedWriteIntoEachTableStaysFlat() {
+    let writes = 1_000
+    let identity = Identity()
+    let learned = LearnedDestination(
+        identity: identity, appData: Data(repeating: 0x81, count: 40), interfaceID: interface,
+        hops: 2, nextHop: Data(repeating: 1, count: 16), announceEmitted: 1, learnedAt: injectedNow)
+    let known = KnownDestination(
+        identity: identity, appData: Data(repeating: 0x81, count: 40), lastHeard: injectedNow,
+        linkCost: 12, stampValue: nil, ratchet: Data(repeating: 7, count: 32), ratchetReceived: injectedNow)
+    let blobs = RingSet(capacity: Transport.announceBlobRingSize)
+    let cached = Transport.State.CachedAnnounce(payload: Data([1]), contextFlag: false)
+    let peer = LXMFNode.LearnedPeer(displayName: "Peer", stampCost: 8, supportsCompression: true,
+                                    learnedAt: injectedNow)
+    let tables = [
+        TableWrite(name: "learned", write: { $0.endpoint.transport.learned[$1] = learned },
+                   count: { $0.endpoint.transport.learned.count }),
+        TableWrite(name: "knownDestinations", write: { $0.endpoint.transport.knownDestinations[$1] = known },
+                   count: { $0.endpoint.transport.knownDestinations.count }),
+        TableWrite(name: "announceBlobs", write: { $0.endpoint.transport.announceBlobs[$1] = blobs },
+                   count: { $0.endpoint.transport.announceBlobs.count }),
+        TableWrite(name: "announceCache", write: { $0.endpoint.transport.announceCache[$1] = cached },
+                   count: { $0.endpoint.transport.announceCache.count }),
+        TableWrite(name: "learnedPeers", write: { $0.learnedPeers[$1] = peer },
+                   count: { $0.learnedPeers.count }),
+        TableWrite(name: "knownIdentities", write: { $0.router.knownIdentities[$1] = identity },
+                   count: { $0.router.knownIdentities.count }),
+        TableWrite(name: "knownPaths", write: { $0.router.knownPaths.insert($1) },
+                   count: { $0.router.knownPaths.count }),
+    ]
+    let share = rows / 256
+    var small = makeNode(rows: share, key: keyInOnePiece)
+    var large = makeNode(rows: rows)
+    for table in tables {
+        let first = (0..<writes).map { _ in keyInOnePiece() }         // built outside the timing
+        let second = (0..<writes).map { _ in randomKey() }
+        let baseline = timeWrites(table, into: &small, keys: first)
+        let took = timeWrites(table, into: &large, keys: second)
+        #expect(table.count(small) == share + writes, "\(table.name)")
+        #expect(table.count(large) == rows + writes, "\(table.name)")
+        #expect(took < baseline * 3,
+                "\(table.name): \(writes) writes took \(took) at \(rows) rows, \(baseline) at \(share)")
+    }
 }
