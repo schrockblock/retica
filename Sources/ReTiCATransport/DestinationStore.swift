@@ -1,0 +1,152 @@
+import Foundation
+import ComposableArchitecture
+
+/// Where a host keeps the destination tables (`Transport.State.knownDestinations`,
+/// `Transport.State.learned`, `LXMFNode.State.learnedPeers`) between launches.
+///
+/// `Transport` and `LXMFNode` call `save` after an announce changes a destination's rows in state,
+/// with those rows as state holds them. The host supplies a store that writes them to disk; the
+/// library's default (and test value) is `inMemory()`, which holds them in memory only.
+///
+/// Contract: `save` must return promptly (a buffering store queues and returns). `flush` returns
+/// once everything saved before it is written. `load` sees everything saved before it.
+public struct DestinationStore: Sendable {
+    /// A learned LXMF peer's advertised parameters (`LXMFNode.LearnedPeer`, which this module cannot
+    /// see; `ReTiCANode` converts).
+    public struct Peer: Equatable, Sendable {
+        public var displayName: String?
+        public var stampCost: Double?
+        public var supportsCompression: Bool
+        public var learnedAt: Date
+
+        public init(displayName: String?, stampCost: Double?, supportsCompression: Bool, learnedAt: Date) {
+            self.displayName = displayName
+            self.stampCost = stampCost
+            self.supportsCompression = supportsCompression
+            self.learnedAt = learnedAt
+        }
+    }
+
+    /// One destination's rows as they stand in state after a change.
+    /// A nil part means "not changed by this save", never a delete.
+    public struct Record: Equatable, Sendable {
+        public var hash: Data
+        public var known: KnownDestination?
+        public var learned: LearnedDestination?
+        public var peer: Peer?
+
+        public init(hash: Data, known: KnownDestination? = nil,
+                    learned: LearnedDestination? = nil, peer: Peer? = nil) {
+            self.hash = hash
+            self.known = known
+            self.learned = learned
+            self.peer = peer
+        }
+
+        /// True when the record carries no part at all.
+        public var isEmpty: Bool { known == nil && learned == nil && peer == nil }
+
+        /// Merges a later save for the same destination into this one, part by part. A part of
+        /// `other` replaces the held one unless it is older (ties take `other`'s): two saves can
+        /// arrive out of order, and the row heard later must win. A nil part in `other` leaves the
+        /// held part as it is. `hash` is not compared; callers key by it.
+        public mutating func absorb(_ other: Record) {
+            if let part = other.known, known.map({ part.lastHeard >= $0.lastHeard }) ?? true {
+                known = part
+            }
+            if let part = other.learned, learned.map({ part.learnedAt >= $0.learnedAt }) ?? true {
+                learned = part
+            }
+            if let part = other.peer, peer.map({ part.learnedAt >= $0.learnedAt }) ?? true {
+                peer = part
+            }
+        }
+
+        /// Drops each part older than its own cut-off. A part exactly at its cut-off is kept.
+        public mutating func expire(_ cutoffs: Cutoffs) {
+            if let learned, learned.learnedAt < cutoffs.learnedBefore { self.learned = nil }
+            if let known, known.lastHeard < cutoffs.knownBefore { self.known = nil }
+            if let peer, peer.learnedAt < cutoffs.peersBefore { self.peer = nil }
+        }
+    }
+
+    /// The times before which each table's rows are dropped: learned by `learnedAt`, known by
+    /// `lastHeard`, peers by `learnedAt`.
+    public struct Cutoffs: Equatable, Sendable {
+        public var learnedBefore: Date
+        public var knownBefore: Date
+        public var peersBefore: Date
+
+        public init(learnedBefore: Date, knownBefore: Date, peersBefore: Date) {
+            self.learnedBefore = learnedBefore
+            self.knownBefore = knownBefore
+            self.peersBefore = peersBefore
+        }
+    }
+
+    public var save: @Sendable (_ records: [Record]) async -> Void
+    public var load: @Sendable (_ hashes: [Data]) async -> [Record]
+    public var expire: @Sendable (_ cutoffs: Cutoffs) async -> Void
+    public var flush: @Sendable () async -> Void
+
+    public init(save: @escaping @Sendable (_ records: [Record]) async -> Void,
+                load: @escaping @Sendable (_ hashes: [Data]) async -> [Record],
+                expire: @escaping @Sendable (_ cutoffs: Cutoffs) async -> Void,
+                flush: @escaping @Sendable () async -> Void) {
+        self.save = save
+        self.load = load
+        self.expire = expire
+        self.flush = flush
+    }
+
+    /// A store that holds the rows in memory only. Guarded by a lock, not an actor, so `save`
+    /// never suspends and an exhaustive `TestStore` never sees its effect still running.
+    public static func inMemory() -> DestinationStore {
+        let table = LockIsolated<[Data: Record]>([:])
+        return DestinationStore(
+            save: { records in
+                table.withValue { table in
+                    for record in records {
+                        if var held = table[record.hash] {
+                            held.absorb(record)
+                            table[record.hash] = held
+                        } else {
+                            table[record.hash] = record
+                        }
+                    }
+                }
+            },
+            load: { hashes in
+                let held = table.value
+                return hashes.compactMap { hash in held[hash].flatMap { $0.isEmpty ? nil : $0 } }
+            },
+            expire: { cutoffs in
+                table.withValue { table in
+                    var kept: [Data: Record] = [:]
+                    for (hash, record) in table {
+                        var record = record
+                        record.expire(cutoffs)
+                        if !record.isEmpty { kept[hash] = record }
+                    }
+                    table = kept
+                }
+            },
+            flush: {}
+        )
+    }
+}
+
+extension DestinationStore: DependencyKey {
+    /// One in-memory store for the process. A host that keeps the rows supplies its own.
+    public static let liveValue = DestinationStore.inMemory()
+    /// A fresh in-memory store each time a test asks.
+    public static var testValue: DestinationStore { .inMemory() }
+}
+
+extension DependencyValues {
+    /// Where `Transport` and `LXMFNode` save changed destination rows (see `DestinationStore`).
+    public var destinationStore: DestinationStore {
+        get { self[DestinationStore.self] }
+        set { self[DestinationStore.self] = newValue }
+    }
+}
