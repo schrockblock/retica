@@ -10,10 +10,11 @@ import ReTiCA
 /// is refreshed by every valid announce and outlives its path (see `Transport.knownDestinationExpiry`),
 /// so a hash heard once can still be recalled after the path is gone.
 ///
-/// **Persistence is the host's job**, as for `LearnedDestination` and `LXMFNode.LearnedPeer`:
-/// reference saves the table to `storagepath/known_destinations` and loads it at start
-/// (Identity.py:177-233); a ReTiCA host saves `Transport.State.knownDestinations` (the public key is
-/// `identity.publicKey`) and restores it with `Transport.Action.rehydrateKnownDestinations`.
+/// **Persistence goes through `DestinationStore`**, as for `LearnedDestination` and
+/// `LXMFNode.LearnedPeer`: reference saves the table to `storagepath/known_destinations` and loads it
+/// at start (Identity.py:177-233). After an announce changes this row, `Transport` emits a Save with
+/// it through the `\.destinationStore` dependency; the host supplies a store that keeps it (the public
+/// key is `identity.publicKey`) and restores it with `Transport.Action.rehydrateKnownDestinations`.
 /// Persist `ratchet` and `ratchetReceived` with the row: without them, the first message to a peer
 /// after a relaunch goes to its identity key until it announces again, and a peer enforcing
 /// ratchets drops it.

@@ -801,6 +801,16 @@ public struct Transport {
     @Dependency(\.randomBytes) var randomBytes
     @Dependency(\.destinationStampGenerator) var destinationStampGenerator
     @Dependency(\.pathRequestStampGenerator) var pathRequestStampGenerator
+    @Dependency(\.destinationStore) var destinationStore
+
+    /// The Save for one destination after an announce changed its rows. Read back from state after
+    /// every write of this reduce, so the record is what the state holds. `withPath` is false when
+    /// the announce did not write the path, so the store's path row is left as it is.
+    func destinationSave(_ state: State, _ hash: Data, withPath: Bool) -> Effect<Action> {
+        let record = DestinationStore.Record(hash: hash, known: state.knownDestinations[hash],
+                                             learned: withPath ? state.learned[hash] : nil)
+        return .run { [destinationStore, record] _ in await destinationStore.save([record]) }
+    }
 
     private enum CancelID: Hashable {
         case announceRetransmit(Data); case maintenance; case announceDrain(InterfaceID)
@@ -1672,8 +1682,10 @@ public struct Transport {
                             state.learned[packet.destinationHash] = candidate
                             state.announceCache[packet.destinationHash] = State.CachedAnnounce(
                                 payload: packet.payload, contextFlag: packet.contextFlag)
-                            return .send(.delegate(.pathConfirmed(destinationHash: packet.destinationHash,
-                                                                  hops: packet.hops)))
+                            return .merge(
+                                .send(.delegate(.pathConfirmed(destinationHash: packet.destinationHash,
+                                                               hops: packet.hops))),
+                                destinationSave(state, packet.destinationHash, withPath: true))
                         }
                         // A path response for a route we hold on a live interface: a transport answers
                         // a path request by resending the announce it cached (RNS Transport.py:928),
@@ -1692,31 +1704,38 @@ public struct Transport {
                         // heard, name, costs). Reference calls no announce handler for a replay
                         // (handlers run only inside `should_add`, RNS 1.6 Transport.py:2579,
                         // 2756-2801).
+                        // The known row was refreshed above (last heard, costs), so every exit from
+                        // here on saves it; the path is not touched.
+                        let knownSave = destinationSave(state, packet.destinationHash, withPath: false)
                         if packet.context == .pathResponse, state.reachableLearned(packet.destinationHash) != nil {
-                            return .send(.delegate(.pathConfirmed(destinationHash: packet.destinationHash,
-                                                                  hops: packet.hops)))
+                            return .merge(
+                                .send(.delegate(.pathConfirmed(destinationHash: packet.destinationHash,
+                                                               hops: packet.hops))),
+                                knownSave)
                         }
                         // REPLAY. A peer/downstream re-broadcast of an announce we are holding is a
                         // same-blob replay. Collaborative suppression: cancel our pending RETRY once
                         // neighbours have propagated it (RNS Transport.py:1774-1791).
                         guard var entry = state.announceTable[packet.destinationHash],
                               packet.transportId != nil    // HEADER_2 re-broadcast (RNS transport_id != None)
-                        else { return .none }
+                        else { return knownSave }
                         if packet.hops == entry.rebroadcastHops {           // a peer re-broadcast
                             entry.localRebroadcasts += 1                     // count always (RNS increments unconditionally)
                             if entry.rebroadcasts >= 1,                      // a retry is pending (RNS IDX_AT_RETRIES > 0)
                                entry.localRebroadcasts >= Transport.announceMaxRebroadcasts {
                                 state.announceTable[packet.destinationHash] = nil
-                                return .cancel(id: CancelID.announceRetransmit(packet.destinationHash))
+                                return .merge(.cancel(id: CancelID.announceRetransmit(packet.destinationHash)),
+                                              knownSave)
                             }
                             state.announceTable[packet.destinationHash] = entry
-                            return .none
+                            return knownSave
                         }
                         if packet.hops == entry.rebroadcastHops + 1, entry.rebroadcasts >= 1 {  // passed on downstream
                             state.announceTable[packet.destinationHash] = nil
-                            return .cancel(id: CancelID.announceRetransmit(packet.destinationHash))
+                            return .merge(.cancel(id: CancelID.announceRetransmit(packet.destinationHash)),
+                                          knownSave)
                         }
-                        return .none
+                        return knownSave
                     }
                     state.announceBlobs[packet.destinationHash] = ring
 
@@ -1745,7 +1764,9 @@ public struct Transport {
                     var effects: [Effect<Action>] = []
                     // Update the path only if this fresh announce improves it, or the current one is
                     // stranded on an interface that is gone.
-                    if strandedRoute || Transport.shouldReplace(state.learned[packet.destinationHash], with: candidate) {
+                    let pathWritten = strandedRoute
+                        || Transport.shouldReplace(state.learned[packet.destinationHash], with: candidate)
+                    if pathWritten {
                         state.learned[packet.destinationHash] = candidate
                         state.announceCache[packet.destinationHash] = State.CachedAnnounce(
                             payload: packet.payload, contextFlag: packet.contextFlag)
@@ -1794,7 +1815,8 @@ public struct Transport {
                             }.cancellable(id: CancelID.announceRetransmit(destHash), cancelInFlight: true))
                         }
                     }
-                    return effects.isEmpty ? .none : .merge(effects)
+                    effects.append(destinationSave(state, packet.destinationHash, withPath: pathWritten))
+                    return .merge(effects)
                 case .data:
                     // A PATH_REQUEST (RNS Transport.py:2894/2939): a PLAIN DATA packet to the
                     // well-known control destination. If we OWN the requested destination, answer with

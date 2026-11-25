@@ -1120,6 +1120,7 @@ public struct LXMFNode {
     @Dependency(\.randomBytes) var randomBytes
     /// The stamp searches the stamp queue runs. Live: `LXStamper` / `LXMFPropagation.pack`.
     @Dependency(\.lxmfStampGenerator) var stampGenerator
+    @Dependency(\.destinationStore) var destinationStore
     public init() {}
 
     public var body: some ReducerOf<Self> {
@@ -1928,11 +1929,15 @@ public struct LXMFNode {
                     if h == LXMessage.deliveryHash(identityHash: learned.identity.hash),
                        let appData = learned.appData,
                        let ann = LXMFAnnounceData.parse(appData) {
-                        state.learnedPeers[h] = LXMFNode.LearnedPeer(
+                        let peer = LXMFNode.LearnedPeer(
                             displayName: ann.displayName,
                             stampCost: ann.stampCost,
                             supportsCompression: ann.supportsCompression,
                             learnedAt: date.now)
+                        state.learnedPeers[h] = peer
+                        // The peer row goes to the store on its own; Transport saved the other two.
+                        let record = DestinationStore.Record(hash: h, peer: DestinationStore.Peer(peer))
+                        effects.append(.run { [destinationStore] _ in await destinationStore.save([record]) })
                     }
                 }
                 // Copies handed over unstamped are taken back, synchronously, before the router hears
@@ -3307,5 +3312,23 @@ extension LXMFNode.State {
             ticket = LXMFNode.Ticket(ticket: newTicket, expires: now + LXMessage.ticketExpiry)
         }
         return .init(LXMessage.fieldTicket, .array([.double(ticket.expires.timeIntervalSince1970), .bin(ticket.ticket)]))
+    }
+}
+
+extension DestinationStore.Peer {
+    /// The store's copy of a learned peer row.
+    public init(_ peer: LXMFNode.LearnedPeer) {
+        self.init(displayName: peer.displayName, stampCost: peer.stampCost,
+                  supportsCompression: peer.supportsCompression, learnedAt: peer.learnedAt)
+    }
+}
+
+extension LXMFNode.State {
+    /// The destination's three rows as state holds them now; a part state does not hold is nil.
+    public func destinationRecord(for hash: Data) -> DestinationStore.Record {
+        DestinationStore.Record(hash: hash,
+                                known: endpoint.transport.knownDestinations[hash],
+                                learned: endpoint.transport.learned[hash],
+                                peer: learnedPeers[hash].map(DestinationStore.Peer.init))
     }
 }
