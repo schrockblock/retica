@@ -575,7 +575,11 @@ public struct LXMFNode {
         ///  • A failure (`deliveryFailed`, `deliveryRejected`) or `deliveryCancelled` never follows
         ///    a success.
         /// So consumers must handle terminals idempotently: a second success changes nothing.
+        @CasePathable
         public enum Delegate: Equatable {
+            /// Working-set destinations a load has just answered for: every requested hash, plus any other
+            /// record applied whose hash is in the working set. Sent after the rows are in state.
+            case destinationsLoaded(Set<Data>)
             /// `method` is how the message arrived: a single packet, a link, or a propagation node
             /// download. With duplicates the first arrival wins (the router's dedup is unchanged).
             case messageReceived(message: LXMessage, signatureValidated: Bool, method: LXMFRouter.DeliveryMethod)
@@ -1219,18 +1223,10 @@ public struct LXMFNode {
                 // clamping makes a future row look maximally FRESH, so it is kept — and re-clamped
                 // against each later `now`, so it is immortal, which is the defect being fixed.
                 // Dropping is cheap: the next announce from that peer repopulates the entry.
-                let now = date.now
                 // Into a local table, written back once: a per-element `state.learnedPeers[hash] =`
                 // copies the whole table each time (see `Transport.rehydrateLearnedDestinations`).
                 var learnedPeers = state.learnedPeers
-                for (hash, peer) in peers {
-                    guard peer.learnedAt.timeIntervalSinceReferenceDate.isFinite,
-                          peer.learnedAt <= now,
-                          now <= peer.learnedAt + LXMFNode.stampCostExpiry
-                    else { continue }
-                    if let live = learnedPeers[hash], live.learnedAt >= peer.learnedAt { continue }
-                    learnedPeers[hash] = peer
-                }
+                Self.restoreLearnedPeers(peers, into: &learnedPeers, now: date.now)
                 state.learnedPeers = learnedPeers
                 return .none
 
@@ -1882,6 +1878,102 @@ public struct LXMFNode {
                 state.router.knownIdentities = knownIdentities
                 return .none
 
+            case let .endpoint(.transport(.destinationsLoaded(requested, records))):
+                // The LXMF half of a load, in the same reduce as Transport's half, so nothing parked
+                // can be released between the two. Transport's Scope has run: `requested` is in the
+                // working set and its rows are in state as the restore rules left them.
+                //
+                // Applied records: the ones Transport took, by its own filter (every record in
+                // full-table mode, the working set's in normal mode). Whether a learned or known row
+                // was kept is read from Transport's tables after its Scope, as the restore arms above
+                // do: a row it dropped (expired, future-dated) is absent unless a live one is there,
+                // and a live row it kept instead is just as good a path and the same identity. Every
+                // read is by a record's hash, so the cost is the chunk's, not the table's.
+                let transport = state.endpoint.transport
+                let workingSet = transport.workingSet
+                let applied = transport.tableMode == .workingSet
+                    ? records.filter { workingSet.contains($0.hash) } : records
+                var peers: [Data: LearnedPeer] = [:]
+                for record in applied {
+                    if let peer = record.peer { peers[record.hash] = LearnedPeer(peer) }
+                }
+                if !peers.isEmpty {
+                    var learnedPeers = state.learnedPeers
+                    Self.restoreLearnedPeers(peers, into: &learnedPeers, now: date.now)
+                    state.learnedPeers = learnedPeers
+                }
+                var knownPaths = state.router.knownPaths
+                var knownIdentities = state.router.knownIdentities
+                var routerChanged = false
+                for record in applied {
+                    if record.learned != nil, let kept = transport.learned[record.hash] {
+                        knownPaths.insert(record.hash)
+                        Self.restoreSenderIdentity(into: &knownIdentities, record.hash, kept.identity)
+                        routerChanged = true
+                    }
+                    if record.known != nil, let kept = transport.knownDestinations[record.hash] {
+                        Self.restoreSenderIdentity(into: &knownIdentities, record.hash, kept.identity)
+                        routerChanged = true
+                    }
+                }
+                if routerChanged {
+                    state.router.knownPaths = knownPaths
+                    state.router.knownIdentities = knownIdentities
+                }
+                // What the load answered: every requested hash, found or not, and any other applied
+                // record in the working set (the full-table load requests nothing). A record outside
+                // the set is applied in full-table mode but is nobody's answer.
+                var answered = requested
+                for record in applied where workingSet.contains(record.hash) { answered.insert(record.hash) }
+                guard !answered.isEmpty else { return .none }
+                // Work parked on a path is released only for a destination the load brought a path
+                // for, as a live `.pathLearned` would. A destination still without one keeps waiting
+                // for its announce (or its wait running out), exactly as before the load.
+                var released: [Effect<Action>] = []
+                for hash in answered.sorted(by: { $0.lexicographicallyPrecedes($1) })
+                where state.endpoint.transport.learned[hash] != nil {
+                    released.append(handOverOnPath(&state, destinationHash: hash,
+                                                   pathEffects: .send(.router(.learnedPath(destinationHash: hash)))))
+                }
+                return .concatenate(released + [.send(.delegate(.destinationsLoaded(answered)))])
+
+            case .endpoint(.transport(.setTableMode(.workingSet))):
+                // Transport rebuilt its tables from the working set; the LXMF tables follow, rebuilt
+                // from the set's members so the cost is the set's, not the table's.
+                let members = state.endpoint.transport.workingSet
+                var learnedPeers = SplitDictionary<Data, LearnedPeer>()
+                var knownPaths = SplitSet<Data>()
+                var knownIdentities = SplitDictionary<Data, Identity>()
+                for hash in members {
+                    if let row = state.learnedPeers[hash] { learnedPeers[hash] = row }
+                    if state.router.knownPaths.contains(hash) { knownPaths.insert(hash) }
+                    if let row = state.router.knownIdentities[hash] { knownIdentities[hash] = row }
+                }
+                state.learnedPeers = learnedPeers
+                state.router.knownPaths = knownPaths
+                state.router.knownIdentities = knownIdentities
+                return .none
+
+            case let .endpoint(.transport(.removeFromWorkingSet(hash))):
+                // Full tables keep every destination's rows, in the set or not (as Transport does).
+                guard state.endpoint.transport.tableMode == .workingSet else { return .none }
+                if state.learnedPeers[hash] != nil {
+                    var learnedPeers = state.learnedPeers
+                    learnedPeers[hash] = nil
+                    state.learnedPeers = learnedPeers
+                }
+                if state.router.knownPaths.contains(hash) {
+                    var knownPaths = state.router.knownPaths
+                    knownPaths.remove(hash)
+                    state.router.knownPaths = knownPaths
+                }
+                if state.router.knownIdentities[hash] != nil {
+                    var knownIdentities = state.router.knownIdentities
+                    knownIdentities[hash] = nil
+                    state.router.knownIdentities = knownIdentities
+                }
+                return .none
+
             case let .endpoint(.delegate(.pathLearned(h, _))):
                 // Synchronous, before the router sees anything for `h` (Transport already holds the
                 // new path: its Scope ran first).
@@ -1940,15 +2032,7 @@ public struct LXMFNode {
                         effects.append(.run { [destinationStore] _ in await destinationStore.save([record]) })
                     }
                 }
-                // Copies handed over unstamped are taken back, synchronously, before the router hears
-                // about the path. Once it has one, its next retry, or a link opened for its queue, would
-                // send them as they are.
-                let (withdraw, restamp) = restampUnsentHandOvers(&state, destinationHash: h)
-                // After the cost above is stored, and after the router has heard about the path. The
-                // searches enter `stampQueue` in the order of these calls (re-stamps first) and run one
-                // at a time.
-                return .concatenate(withdraw, .merge(effects),
-                                    .merge(restamp, handOverWaitingSends(&state, destinationHash: h)))
+                return handOverOnPath(&state, destinationHash: h, pathEffects: .merge(effects))
 
             case let .endpoint(.delegate(.pathConfirmed(h, _))):
                 // An announce already taken arrived again: a hub replaying the announce of the route
@@ -2884,6 +2968,22 @@ public struct LXMFNode {
         knownIdentities[destinationHash] = identity
     }
 
+    /// Restore learned peer rows into `learnedPeers`, the rules of `.rehydrateLearnedPeers` (see the
+    /// arm): a row whose `learnedAt` is non-finite, in the future or older than `stampCostExpiry` is
+    /// dropped, and a restored row never replaces a live one learned at least as recently. The caller
+    /// passes a local copy of the table and assigns it back once.
+    static func restoreLearnedPeers(_ peers: [Data: LearnedPeer],
+                                    into learnedPeers: inout SplitDictionary<Data, LearnedPeer>, now: Date) {
+        for (hash, peer) in peers {
+            guard peer.learnedAt.timeIntervalSinceReferenceDate.isFinite,
+                  peer.learnedAt <= now,
+                  now <= peer.learnedAt + LXMFNode.stampCostExpiry
+            else { continue }
+            if let live = learnedPeers[hash], live.learnedAt >= peer.learnedAt { continue }
+            learnedPeers[hash] = peer
+        }
+    }
+
     /// Copy Transport's CURRENT next hop for `destinationHash` into the router's retry-wait table
     /// (Contract 4: LXMF retry wait = max(10, 4·MTU·8/b)). A wait equal to the default is REMOVED
     /// rather than stored, so on TCP/BLE the router's state never changes.
@@ -3198,6 +3298,20 @@ public struct LXMFNode {
         .cancellable(id: CancelID.peerCostWait(dest), cancelInFlight: true)
     }
 
+    /// `dest` has a path now (an announce, or a load that brought a learned row), and `pathEffects`
+    /// tell the router so. Run after any cost for `dest` is in `learnedPeers`.
+    ///
+    /// Copies handed over unstamped are taken back, synchronously, before the router hears about the
+    /// path. Once it has one, its next retry, or a link opened for its queue, would send them as they
+    /// are. The re-stamps and the waiting sends follow the router hearing about the path; their
+    /// searches enter `stampQueue` in the order of these calls (re-stamps first) and run one at a time.
+    private func handOverOnPath(_ state: inout State, destinationHash dest: Data,
+                                pathEffects: Effect<Action>) -> Effect<Action> {
+        let (withdraw, restamp) = restampUnsentHandOvers(&state, destinationHash: dest)
+        return .concatenate(withdraw, pathEffects,
+                            .merge(restamp, handOverWaitingSends(&state, destinationHash: dest)))
+    }
+
     /// Send everything waiting on `dest`, stamped if a cost is now known. It does not wait again.
     ///
     /// `costMayArriveLater`: the wait ran out with no announce, so a send that goes over unstamped
@@ -3318,6 +3432,14 @@ extension LXMFNode.State {
 extension DestinationStore.Peer {
     /// The store's copy of a learned peer row.
     public init(_ peer: LXMFNode.LearnedPeer) {
+        self.init(displayName: peer.displayName, stampCost: peer.stampCost,
+                  supportsCompression: peer.supportsCompression, learnedAt: peer.learnedAt)
+    }
+}
+
+extension LXMFNode.LearnedPeer {
+    /// A learned peer row from the store's copy.
+    public init(_ peer: DestinationStore.Peer) {
         self.init(displayName: peer.displayName, stampCost: peer.stampCost,
                   supportsCompression: peer.supportsCompression, learnedAt: peer.learnedAt)
     }

@@ -122,7 +122,8 @@ public struct Transport {
         public var tableMode: Transport.TableMode = .full
         /// The destinations whose rows state holds in normal mode: an announce for any other goes to
         /// `DestinationStore.ingest` and changes no state. Joined by `.addToWorkingSet`,
-        /// `.requestPath`, `.requestPathOn` and `.send`; left by `.removeFromWorkingSet`. Kept in
+        /// `.requestPath`, `.requestPathOn` and `.send` (and, outside plain full-table mode,
+        /// `TransportEndpoint`'s `.openLink` and `.openOwnedLink`); left by `.removeFromWorkingSet`. Kept in
         /// full-table mode too, where it filters nothing.
         public var workingSet: Set<Data> = []
         /// Working-set destinations whose rows are being loaded from the store (normal mode only).

@@ -373,9 +373,11 @@ public struct TransportEndpoint {
                 return .send(.transport(.proveSingle(packetHash: h, interfaceID: id, identity: identity)))
 
             case let .openLink(destinationHash):
-                return openLink(state, destinationHash, owner: nil)
+                let joined = joinWorkingSet(state, destinationHash)
+                return .merge(joined, openLink(state, destinationHash, owner: nil))
             case let .openOwnedLink(destinationHash, owner):
-                return openLink(state, destinationHash, owner: owner)
+                let joined = joinWorkingSet(state, destinationHash)
+                return .merge(joined, openLink(state, destinationHash, owner: owner))
 
             // The link verbs (`.sendOverLink`, `.closeLink`, `.registerRequestHandler`, …) are
             // NOT forwarded here: they are aliased straight into the shared `LinkPlane` by
@@ -386,6 +388,20 @@ public struct TransportEndpoint {
                 return wiringRest(&state, action)
             }
         }
+    }
+
+    /// A destination we open a link to joins the working set where its rows have to be loaded (normal
+    /// mode, or during the full-table load), through Transport's own `.addToWorkingSet`, which marks it
+    /// loading and loads it from the store. The link opens from what state holds now.
+    ///
+    /// In plain full-table mode nothing changes: there the set filters nothing, and a host that never
+    /// leaves full-table mode must see `.openLink` exactly as before (no new action, no state change).
+    /// Unlike Transport's `.send`, which joins in every mode.
+    private func joinWorkingSet(_ state: State, _ destinationHash: Data) -> Effect<Action> {
+        guard !state.transport.workingSet.contains(destinationHash),
+              state.transport.tableMode == .workingSet || state.transport.fullTableLoading
+        else { return .none }
+        return .send(.transport(.addToWorkingSet([destinationHash])))
     }
 
     /// `.openLink` / `.openOwnedLink`: a plain link when `owner` is nil.
