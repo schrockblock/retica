@@ -51,8 +51,19 @@ public struct DestinationStore: Sendable {
         /// `other` replaces the held one unless it is older (ties take `other`'s): two saves can
         /// arrive out of order, and the row heard later must win. A nil part in `other` leaves the
         /// held part as it is. `hash` is not compared; callers key by it.
+        ///
+        /// The known part's ratchet is merged on its own terms, as `Transport.restoreKnown` merges it:
+        /// when an incoming known part replaces the held one but carries no ratchet, or a ratchet
+        /// received earlier than the held one, the held ratchet and its receive time are kept. An
+        /// announce without a ratchet does not clear one, so a save made while a destination's rows
+        /// were still loading (state not yet holding the stored ratchet) must not wipe it here.
         public mutating func absorb(_ other: Record) {
-            if let part = other.known, known.map({ part.lastHeard >= $0.lastHeard }) ?? true {
+            if var part = other.known, known.map({ part.lastHeard >= $0.lastHeard }) ?? true {
+                if let held = known, let heldRatchet = held.ratchet, let heldReceived = held.ratchetReceived,
+                   part.ratchet == nil || (part.ratchetReceived ?? .distantPast) < heldReceived {
+                    part.ratchet = heldRatchet
+                    part.ratchetReceived = heldReceived
+                }
                 known = part
             }
             if let part = other.learned, learned.map({ part.learnedAt >= $0.learnedAt }) ?? true {

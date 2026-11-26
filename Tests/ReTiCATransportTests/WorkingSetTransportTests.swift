@@ -55,6 +55,20 @@ func wsGatedStore() -> (store: DestinationStore, release: @Sendable () async -> 
     return (store, { await gate.open() })
 }
 
+/// An in-memory store whose `load` waits FIRST and reads the rows only after `release()`, so a save
+/// made while the load waits is in what it answers. `base` reads the rows without the gate.
+func wsReadAfterReleaseStore() -> (store: DestinationStore, base: DestinationStore,
+                                   release: @Sendable () async -> Void) {
+    let base = DestinationStore.inMemory()
+    let gate = WSGate()
+    var store = base
+    store.load = { hashes in
+        await gate.wait()
+        return await base.load(hashes)
+    }
+    return (store, base, { await gate.open() })
+}
+
 /// `raw` re-sent as a hub's path response (HEADER_2, context PATH_RESPONSE).
 private func wsPathResponse(_ raw: Data) -> Data {
     let orig = Packet(raw: raw)!
@@ -241,6 +255,64 @@ private func wsPathResponse(_ raw: Data) -> Data {
         await full.send(.received(i1, a.raw))
         #expect(full.state.learned[a.hash] != nil)
         #expect(!full.state.announceCache.isEmpty)
+    }
+
+    @Test func workingSetAnAnnounceDuringALoadKeepsTheStoredRatchetInTheStore() async {
+        // stored: emitted 100, ratchet R1. The load waits first and reads after release, so the
+        // announce's save (no ratchet, heard later) lands in the store before the read.
+        let (destinations, base, release) = wsReadAfterReleaseStore()
+        let now = LockIsolated(wsT0)
+        let identity = Identity()
+        let R1 = wsRatchet()
+        let a = wsAnnounce(identity: identity, emitted: 100)
+        await destinations.save([wsStored(identity: identity, hash: a.hash, emitted: 100, hops: 2,
+                                          ratchet: R1, ratchetReceived: wsT0)])
+        let store = await wsTransport(destinations, now: now)
+
+        await store.send(.addToWorkingSet([a.hash]))
+        now.setValue(wsT0 + 60)
+        let newer = wsAnnounce(identity: identity, emitted: 200)
+        await store.send(.received(i1, newer.raw))
+        // Wait until the announce's save is in the store.
+        for _ in 0..<1_000 {
+            if await base.load([a.hash]).first?.known?.lastHeard == wsT0 + 60 { break }
+            await Task.yield()
+        }
+        #expect(await base.load([a.hash]).first?.known?.lastHeard == wsT0 + 60)
+        await release()
+        await store.receive(\.destinationsLoaded)
+        #expect(store.state.learned[a.hash]?.announceEmitted == 200)
+        #expect(store.state.knownDestinations[a.hash]?.ratchet == R1)
+        #expect(await destinations.load([a.hash]).first?.known?.ratchet == R1)
+    }
+
+    @Test func workingSetASendAddsTheDestinationToTheSet() async {
+        let destinations = DestinationStore.inMemory()
+        let now = LockIsolated(wsT0)
+        let store = await wsTransport(destinations, now: now)
+        let hash = Data(repeating: 0x43, count: 16)
+
+        await store.send(.send(destinationHash: hash, plaintext: Data("hi".utf8)))
+        #expect(store.state.workingSet.contains(hash))
+        #expect(store.state.loadingDestinations == [hash])
+        await store.receive(\.destinationsLoaded)
+        #expect(store.state.rowsLoaded(for: hash))
+    }
+
+    @Test func workingSetAbsorbKeepsTheHeldRatchetWhenTheNewerKnownRowHasNone() {
+        let identity = Identity()
+        let R1 = wsRatchet()
+        let hash = Data(repeating: 0x44, count: 16)
+        var held = DestinationStore.Record(
+            hash: hash, known: KnownDestination(identity: identity, appData: nil, lastHeard: wsT0,
+                                                ratchet: R1, ratchetReceived: wsT0))
+        held.absorb(DestinationStore.Record(
+            hash: hash, known: KnownDestination(identity: identity, appData: Data("new".utf8),
+                                                lastHeard: wsT0 + 60)))
+        #expect(held.known?.ratchet == R1)
+        #expect(held.known?.ratchetReceived == wsT0)
+        #expect(held.known?.lastHeard == wsT0 + 60)
+        #expect(held.known?.appData == Data("new".utf8))
     }
 
     @Test func workingSetALoadedRecordForARemovedHashIsIgnored() async {
