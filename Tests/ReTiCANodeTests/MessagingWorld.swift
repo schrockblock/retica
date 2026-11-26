@@ -139,6 +139,8 @@ struct SavedSession {
 private struct Tapped<Base: Reducer>: Reducer {
     let base: Base
     let tap: @Sendable (Base.Action) -> Void
+    /// Sees the state after the base has reduced each action.
+    var after: @Sendable (Base.State) -> Void = { _ in }
 
     var body: some Reducer<Base.State, Base.Action> {
         Reduce { _, action in
@@ -146,6 +148,10 @@ private struct Tapped<Base: Reducer>: Reducer {
             return .none
         }
         base
+        Reduce { state, _ in
+            after(state)
+            return .none
+        }
     }
 }
 
@@ -446,7 +452,8 @@ final class MessagingWorld {
         let journal = Messenger.Journal()
         let wiring = port.wiring
         let store = TestStore(initialState: state) {
-            Tapped(base: LXMFNode()) { action in journal.record(action) }
+            Tapped(base: LXMFNode(), tap: { action in journal.record(action) },
+                   after: { state in journal.sampleAttempts(state.router.pendingDeliveries) })
         } withDependencies: {
             wiring.apply(&$0)
         }
@@ -713,8 +720,12 @@ final class MessagingWorld {
                                           plane: port == AutoInterfaceWire.defaultDataPort ? .data : .unicastDiscovery,
                                           source: source, sourceScope: nic.index, payload: payload)
                     }
-                    receiver.lanHeardFrom[sender.name, default: 0] += 1
-                    receiver.wiring.lanSessions.value.last?.yield(event)
+                    // Counted only when the receiver's session takes it: a stopped AutoInterface's
+                    // session is finished, and a datagram yielded to it is dropped, not received.
+                    if let session = receiver.wiring.lanSessions.value.last,
+                       case .enqueued = session.yield(event) {
+                        receiver.lanHeardFrom[sender.name, default: 0] += 1
+                    }
                 }
                 await Task.megaYield()
             }
@@ -728,7 +739,6 @@ final class MessagingWorld {
         var announced = false
         for node in messengers {
             await node.store.skipReceivedActions(strict: false)
-            node.sampleAttempts()
             // ReTiCAMsgr's outbound hold: on while no interface is connected, off when one is
             // (AppFeature `applyOutboundHold`), in the order the interfaces went and came.
             if node.holdsOutboundWhileDisconnected {
@@ -970,6 +980,19 @@ final class Messenger {
         /// Every DATA or LINKREQUEST packet that reached this client's Transport, with its
         /// destination and the interface it came in on, in order (`Messenger.arrivalMedia`).
         let arrivals = LockIsolated<[(destination: Data, interface: InterfaceID)]>([])
+        /// The highest attempt count the router held for each message's delivery copy, by message
+        /// hash, sampled after every action the node reduces (`Messenger.attemptsCounted(for:)`).
+        let mostAttempts = LockIsolated<[Data: Int]>([:])
+
+        func sampleAttempts(_ pending: [LXMFRouter.DeliveryKey: LXMFRouter.PendingDelivery]) {
+            var seen: [Data: Int] = [:]
+            for (key, delivery) in pending where key.leg == .delivery { seen[key.messageHash] = delivery.attempts }
+            guard !seen.isEmpty else { return }
+            let now = seen
+            mostAttempts.withValue { most in
+                for (hash, attempts) in now { most[hash] = max(most[hash] ?? 0, attempts) }
+            }
+        }
 
         func record(_ action: LXMFNode.Action) {
             switch action {
@@ -1044,21 +1067,11 @@ final class Messenger {
     /// one connects, as ReTiCAMsgr does (`holdOutbound`).
     var holdsOutboundWhileDisconnected = false
     fileprivate var upInterfaces: Set<InterfaceID> = []
-    /// The highest attempt count the router held for each message's delivery copy, by message hash,
-    /// sampled every time the world runs the network (`attemptsCounted(for:)`).
-    fileprivate var mostAttempts: [Data: Int] = [:]
-
-    fileprivate func sampleAttempts() {
-        for (key, pending) in store.state.router.pendingDeliveries where key.leg == .delivery {
-            mostAttempts[key.messageHash] = max(mostAttempts[key.messageHash] ?? 0, pending.attempts)
-        }
-    }
 
     /// The most attempts the router counted for `message`'s delivery copy (to the recipient, not the
-    /// propagated copy) while it was pending, as last seen when the world ran the network. 0 when it
-    /// was never seen pending.
-    func attemptsCounted(for message: Data) -> Int { mostAttempts[message] ?? 0 }
-
+    /// propagated copy) while it was pending, sampled after every action the node reduced, so an
+    /// attempt that is counted and confirmed inside one drain is seen. 0 when it was never pending.
+    func attemptsCounted(for message: Data) -> Int { journal.mostAttempts.value[message] ?? 0 }
     /// How many DATA or LINKREQUEST packets have reached this client so far: a mark for
     /// `arrivalMedia(since:)`.
     var arrivalMark: Int { journal.arrivals.value.count }
@@ -1498,7 +1511,26 @@ extension MessagingWorld {
         return count
     }
 
-    /// LAN datagrams that reached `node` from `sender`, ever.
+    /// DATA and LINKREQUEST packets for `destination` that the node wrote at or after `since`
+    /// (virtual time since the world began), on any medium: to its TCP connections (as
+    /// `packetsWrittenToHub`) and as LAN unicast data datagrams, lost ones included. For a message
+    /// sent as one packet these are its copies; for one that needs a link, its link requests (the
+    /// link's own packets are addressed to the link, not the destination).
+    func packetsSent(by node: Messenger, to destination: Data, since: Duration) -> Int {
+        var count = packetsWrittenToHub(by: node, to: destination, since: since)
+        let datagrams = node.port.wiring.lanOut.value
+        let times = node.port.wiring.lanOutAt.value
+        for (datagram, at) in zip(datagrams, times) where at >= since {
+            guard case let .unicast(_, port, payload) = datagram, port == AutoInterfaceWire.defaultDataPort,
+                  let packet = Packet(raw: payload), packet.destinationHash == destination,
+                  packet.packetType == .data || packet.packetType == .linkRequest else { continue }
+            count += 1
+        }
+        return count
+    }
+
+    /// LAN datagrams that reached `node` from `sender`, ever: handed to a live AutoInterface session
+    /// of `node`'s. A datagram sent while `node`'s AutoInterface is stopped (`stopLAN`) is not counted.
     func lanDatagramsReceived(by node: Messenger, from sender: Messenger) -> Int {
         node.port.lanHeardFrom[sender.name, default: 0]
     }

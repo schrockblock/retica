@@ -91,6 +91,25 @@ import Foundation
         await world.shutDown()
     }
 
+    /// `lanDatagramsReceived` counts only what a live AutoInterface session took (final review F8):
+    /// after alice stops her LAN, bob still sends on it, and nothing more is counted as reaching her.
+    /// The first half shows bob's datagrams are counted while she is live, so the second cannot pass
+    /// because the counter counts nothing.
+    @Test func aStoppedLANReceiverIsNotCountedAsHearingAnything() async {
+        let (world, alice, bob, _) = await twoOnBothMedia()
+        let beforeLive = world.lanDatagramsReceived(by: alice, from: bob)
+        await world.advance(seconds: 30, step: 5)
+        let live = world.lanDatagramsReceived(by: alice, from: bob)
+        #expect(live > beforeLive, "while alice's LAN is live, bob's datagrams reach her")
+
+        await world.stopLAN(alice)
+        let atStop = world.lanDatagramsReceived(by: alice, from: bob)
+        await world.advance(seconds: 30, step: 5)
+        #expect(world.lanDatagramsReceived(by: alice, from: bob) == atStop,
+                "nothing reaches alice's stopped AutoInterface")
+        await world.shutDown()
+    }
+
     /// The counterpart that shows `packetsWrittenToHub` counts: with bob reachable only through the
     /// hub, alice's message to him is written to it.
     @Test func aMessageToANodeOffTheLANIsWrittenToTheHub() async {
