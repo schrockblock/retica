@@ -1,0 +1,387 @@
+import Testing
+import Foundation
+@testable import ReTiCANode
+@testable import ReTiCA
+@testable import ReTiCATransport
+
+// A message I send arrives by whichever interface currently reaches the recipient, and a path that
+// stopped working does not block the others. The pair here is AutoInterface (the LAN) and the hub
+// TCP uplink.
+//
+// Topology for every scenario: alice and bob on [.uplink, .lan], one relay, one propagation node on
+// the relay, both clients using the node, `fallbackToPropagation: true`. Each scenario first asserts
+// its starting route, so a setup that silently routes by the other medium fails instead of passing.
+//
+// Outcomes: `LXMFNode` may report two successes for one message, `deliveryConfirmed` and
+// `propagationAccepted`, when the fallback copy was already handed to the node before the delivery
+// copy was confirmed (its documented contract, LXMFNode.swift:574-582). An "arrives" scenario
+// therefore asserts that the message was confirmed and never failed, not that confirmed was the
+// only outcome.
+//
+// Times are virtual seconds from the send. Each pinned bound is the measured time, and its comment
+// names the timer that sets it. A bound over 60 s for a recipient the hub reaches throughout would
+// be a finding.
+
+/// IS-1: what the person sees, and why (see the Task 2 report).
+private let staleLANShortMessage = """
+    IS-1: a short message to bob, who is on the hub throughout, is only stored on the node (at 20 s) \
+    and never reaches him directly; the opportunistic retry resends on the LAN route it holds and \
+    asks for no path while knownPaths holds bob (LXMFRouter.swift:1147-1155), Transport sends each \
+    copy into the departed LAN peer (Transport.swift:1307) or, once the peer's interface is gone, \
+    fails it .interfaceUnavailable (Transport.swift:1275-1278), and nothing consumes that \
+    .sendFailed (TransportEndpoint.swift:710-711)
+    """
+
+@Suite(.timeLimit(.minutes(20))) @MainActor struct InterfaceSwitchingTests {
+
+    /// The production network with both clients on the LAN and the uplink, quiet.
+    private func network(beforeLaunch: (MessagingWorld, Messenger, Messenger) -> Void = { _, _, _ in })
+        async -> (world: MessagingWorld, net: ProductionNetwork) {
+        let world = MessagingWorld()
+        let net = await world.production(clientMedia: [.uplink, .lan],
+                                         beforeLaunch: { alice, bob in beforeLaunch(world, alice, bob) })
+        await world.quiet()
+        return (world, net)
+    }
+
+    /// The `auto:` interfaces (one per LAN peer) the node's Transport holds.
+    private func autoInterfaces(of node: Messenger) -> Int {
+        node.store.state.endpoint.transport.interfaces.keys.filter { $0.rawValue.hasPrefix("auto:") }.count
+    }
+
+    /// What one send came to.
+    private struct Sent {
+        let hash: Data
+        /// Virtual time from the send until `until` held; nil when it never did within the wait.
+        let took: Duration?
+        /// `recipient.arrivalMark` at the send.
+        let mark: Int
+    }
+
+    /// Alice sends `size` to `recipient`, and the world runs until the app is told the message was
+    /// confirmed, up to `upTo` seconds (well past the 60 s that would be a finding).
+    private func sendUntilConfirmed(_ size: MessageSize, from alice: Messenger, to recipient: Messenger,
+                                    in world: MessagingWorld, upTo: Int = 120) async -> Sent {
+        await send(size, from: alice, to: recipient, in: world, upTo: upTo) { alice.outcomes(of: $0).isConfirmed($0) }
+    }
+
+    private func send(_ size: MessageSize, from alice: Messenger, to recipient: Messenger,
+                      in world: MessagingWorld, upTo: Int, until done: @escaping (Data) -> Bool) async -> Sent {
+        let mark = recipient.arrivalMark
+        let start = world.elapsed
+        let hash = await alice.send(alice.text(size, to: recipient), to: recipient, fallbackToPropagation: true)
+        let held = await world.advance(upTo: upTo, until: { done(hash) })
+        return Sent(hash: hash, took: held ? world.elapsed - start : nil, mark: mark)
+    }
+
+    private func seconds(_ d: Duration?) -> String {
+        guard let d else { return "never" }
+        return "\(Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18) s"
+    }
+
+    // MARK: The first path goes down cleanly (the interface reports down)
+
+    /// Alice's AutoInterface stops (as iOS stops it in the background), so her LAN route to bob is
+    /// stranded at once and she is told; bob is still on both. The message goes by the hub.
+    @Test(arguments: [MessageSize.tiny, .resource])
+    func whenTheSendersLANGoesDownTheMessageGoesByTheHub(size: MessageSize) async throws {
+        let (world, net) = await network()
+        let (alice, bob) = (net.alice, net.bob)
+        try #require(world.routeMedium(from: alice, to: bob) == .lan)
+
+        await world.stopLAN(alice)
+        try #require(autoInterfaces(of: alice) == 0, "alice's LAN peers went down at alice")
+
+        let sent = await sendUntilConfirmed(size, from: alice, to: bob, in: world)
+        print("MEASURE whenTheSendersLANGoesDown \(size) took \(seconds(sent.took)) outcomes \(alice.outcomes(of: sent.hash))")
+        // `.resource`: 0 s, no timer. The link's stale-route gate fails at once (`.pathStale`,
+        // TransportEndpoint.swift:426), the router parks and asks for a path, and the hub's answer
+        // re-homes the stranded route (Transport.swift:1761-1773) in the same instant; the park's
+        // own timer (`pathRequestWaitSeconds`, 7 s) never runs out.
+        withKnownIssue(Comment(rawValue: staleLANShortMessage)) {
+            #expect(alice.outcomes(of: sent.hash).isConfirmed(sent.hash))
+            #expect(bob.inbox.count == 1)
+            #expect(bob.arrivalMedia(since: sent.mark) == [.uplink], "it travelled by the hub")
+            #expect((sent.took ?? .seconds(9999)) <= .seconds(1))
+        } when: { size == .tiny }
+
+        await world.advance(seconds: 90, step: 5)
+        withKnownIssue(Comment(rawValue: staleLANShortMessage)) {
+            #expect(bob.inbox.count == 1, "once")
+        } when: { size == .tiny }
+        #expect(!alice.outcomes(of: sent.hash).contains(.failed(sent.hash)))
+        await world.shutDown()
+    }
+
+    /// The opposite direction: alice's hub socket drops and stays down; bob is still on the LAN.
+    @Test(arguments: [MessageSize.tiny, .resource])
+    func whenTheSendersHubSocketDropsTheMessageGoesByTheLAN(size: MessageSize) async throws {
+        let (world, net) = await network()
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+        try #require(world.routeMedium(from: alice, to: bob) == .lan)
+
+        world.dropUplink(of: alice, redialable: false)
+        await world.advance(seconds: 2)
+        try #require(alice.store.state.endpoint.transport.interfaces[alice.relaySlotID] == nil,
+                     "alice's hub interface is down")
+
+        let start = world.elapsed
+        let sent = await sendUntilConfirmed(size, from: alice, to: bob, in: world)
+        print("MEASURE whenTheSendersHubSocketDrops \(size) took \(seconds(sent.took)) outcomes \(alice.outcomes(of: sent.hash))")
+        #expect(alice.outcomes(of: sent.hash) == [.confirmed(sent.hash)])
+        #expect(bob.inbox.count == 1)
+        #expect(bob.arrivalMedia(since: sent.mark) == [.lan], "it travelled by the LAN")
+        #expect(!alice.hadToLookForRecipient(of: sent.hash), "the app never showed \"Looking for them\"")
+        #expect(world.pathRequestsSent(by: alice, for: bob.address, since: start) == 0,
+                "the LAN route alice held was enough: she never asked for another")
+        // 0 s, no timer: the LAN route is live and the first transmission arrives.
+        #expect((sent.took ?? .seconds(9999)) <= .seconds(1))
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(bob.inbox.count == 1, "once")
+        #expect(node.storedCount == 0, "nothing was stored on the node")
+        await world.shutDown()
+    }
+
+    // MARK: The first path is up but the peer has left it (no interface-down event at the sender)
+
+    /// Bob leaves the LAN and alice sends at once, while her AutoInterface still holds bob as a peer
+    /// (inside the 22 s peering timeout). Bob is on the hub the whole time.
+    @Test(arguments: [MessageSize.tiny, .resource])
+    func aRecipientWhoLeftTheLANButIsOnTheHubStillGetsTheMessage(size: MessageSize) async throws {
+        let (world, net) = await network()
+        let (alice, bob) = (net.alice, net.bob)
+        try #require(world.routeMedium(from: alice, to: bob) == .lan)
+
+        world.leaveLAN(bob)
+        let sent = await sendUntilConfirmed(size, from: alice, to: bob, in: world)
+        print("MEASURE aRecipientWhoLeftTheLANButIsOnTheHub \(size) took \(seconds(sent.took)) outcomes \(alice.outcomes(of: sent.hash))")
+        // `.resource`: 30 s = two link establishment timeouts (`LinkTiming.defaultEstablishmentTimeout`,
+        // 15 s, LinkTiming.swift:14). The first link request goes into the LAN; at 15 s it times
+        // out and the router asks for a path, but bob's LAN peer is still registered (evicted
+        // 22-26 s after he left), so the hub's answer, a copy of the announce the LAN route came
+        // from, keeps the LAN route (Transport.swift:1804-1808) and the second link goes into the
+        // LAN too. It times out at 30 s, after the eviction, and the next answer re-homes the
+        // stranded route onto the hub (Transport.swift:1761-1773).
+        withKnownIssue(Comment(rawValue: staleLANShortMessage)) {
+            #expect(alice.outcomes(of: sent.hash).isConfirmed(sent.hash))
+            #expect(bob.inbox.count == 1)
+            #expect(bob.arrivalMedia(since: sent.mark) == [.uplink], "it travelled by the hub")
+            #expect((sent.took ?? .seconds(9999)) <= .seconds(31))
+        } when: { size == .tiny }
+
+        await world.advance(seconds: 90, step: 5)
+        withKnownIssue(Comment(rawValue: staleLANShortMessage)) {
+            #expect(bob.inbox.count == 1, "once")
+        } when: { size == .tiny }
+        #expect(!alice.outcomes(of: sent.hash).contains(.failed(sent.hash)))
+        await world.shutDown()
+    }
+
+    /// Bob left the LAN a minute ago: alice's AutoInterface has evicted him (22-26 s), so her LAN
+    /// route is stranded. Separates "the timeout already fired" from "the timeout still running".
+    @Test(arguments: [MessageSize.tiny, .resource])
+    func aRecipientWhoLeftTheLANLongAgoGetsTheMessageByTheHub(size: MessageSize) async throws {
+        let (world, net) = await network()
+        let (alice, bob) = (net.alice, net.bob)
+        try #require(world.routeMedium(from: alice, to: bob) == .lan)
+
+        world.leaveLAN(bob)
+        await world.advance(seconds: 60, step: 5)
+        try #require(autoInterfaces(of: alice) == 0, "alice evicted bob's LAN peer")
+        try #require(world.routeMedium(from: alice, to: bob) == .lan, "the stranded route is still the LAN's")
+
+        let sent = await sendUntilConfirmed(size, from: alice, to: bob, in: world)
+        print("MEASURE aRecipientWhoLeftTheLANLongAgo \(size) took \(seconds(sent.took)) outcomes \(alice.outcomes(of: sent.hash))")
+        // `.resource`: 0 s, no timer, as when the sender's own LAN went down: the stale-route gate
+        // fails the link at once and the hub's answer re-homes the stranded route.
+        withKnownIssue(Comment(rawValue: staleLANShortMessage)) {
+            #expect(alice.outcomes(of: sent.hash).isConfirmed(sent.hash))
+            #expect(bob.inbox.count == 1)
+            #expect(bob.arrivalMedia(since: sent.mark) == [.uplink], "it travelled by the hub")
+            #expect((sent.took ?? .seconds(9999)) <= .seconds(1))
+        } when: { size == .tiny }
+
+        await world.advance(seconds: 90, step: 5)
+        withKnownIssue(Comment(rawValue: staleLANShortMessage)) {
+            #expect(bob.inbox.count == 1, "once")
+        } when: { size == .tiny }
+        #expect(!alice.outcomes(of: sent.hash).contains(.failed(sent.hash)))
+        await world.shutDown()
+    }
+
+    /// Bob quits: he is on neither medium. The message is stored on the node, never failed.
+    @Test(arguments: [MessageSize.tiny, .resource])
+    func aRecipientWhoLeftBothIsStoredOnTheNodeNotFailed(size: MessageSize) async throws {
+        let (world, net) = await network()
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+        try #require(world.routeMedium(from: alice, to: bob) == .lan)
+
+        await world.quit(bob)
+        let sent = await send(size, from: alice, to: bob, in: world, upTo: 120) { !alice.outcomes(of: $0).isEmpty }
+        print("MEASURE aRecipientWhoLeftBoth \(size) took \(seconds(sent.took)) outcomes \(alice.outcomes(of: sent.hash)) stored \(node.storedCount)")
+        #expect(alice.outcomes(of: sent.hash) == [.acceptedByPropagationNode(sent.hash)])
+        #expect(node.storedCount == 1)
+        // The hand-off to the node comes at the third counted attempt
+        // (`LXMFDelivery.propagationFallbackAfterAttempts`, 3). `.tiny`: 20 s, two retry waits
+        // (`LXMFDelivery.retryWaitSeconds`, 10 s). `.resource`: 30 s, two link establishment
+        // timeouts (15 s, LinkTiming.swift:14) into the LAN peer that is still registered.
+        let bound: Duration = size == .tiny ? .seconds(20) : .seconds(30)
+        #expect((sent.took ?? .seconds(9999)) <= bound)
+
+        await world.advance(seconds: 1800, step: 30)
+        #expect(!alice.outcomes(of: sent.hash).contains(.failed(sent.hash)), "never failed")
+        #expect(alice.outcomes(of: sent.hash) == [.acceptedByPropagationNode(sent.hash)])
+        #expect(node.storedCount == 1)
+        await world.shutDown()
+    }
+
+    // MARK: The peer moved to the other interface
+
+    /// Alice knows bob only through the hub (he came up off the LAN). Bob then joins the LAN and his
+    /// hub socket drops for good. The message reaches him on the LAN.
+    @Test(arguments: [MessageSize.tiny, .resource])
+    func aRecipientWhoMovedFromTheHubToTheLANIsReachedOnTheLAN(size: MessageSize) async throws {
+        let (world, net) = await network(beforeLaunch: { world, _, bob in world.leaveLAN(bob) })
+        let (alice, bob) = (net.alice, net.bob)
+        try #require(world.routeMedium(from: alice, to: bob) == .uplink)
+
+        world.rejoinLAN(bob)
+        await world.advance(seconds: 10, step: 5)
+        world.dropUplink(of: bob, redialable: false)
+        await world.advance(seconds: 2)
+
+        let sent = await sendUntilConfirmed(size, from: alice, to: bob, in: world)
+        print("MEASURE aRecipientWhoMoved \(size) took \(seconds(sent.took)) outcomes \(alice.outcomes(of: sent.hash))")
+        #expect(alice.outcomes(of: sent.hash) == [.confirmed(sent.hash)])
+        #expect(bob.inbox.count == 1)
+        #expect(bob.arrivalMedia(since: sent.mark) == [.lan], "it travelled by the LAN")
+        // 0 s, no timer: bob's host announced on the new LAN peer (ReTiCAMsgr's announce on
+        // `.interfaceConnected`), a newer emission than the hub's, so the route was already the LAN's.
+        #expect((sent.took ?? .seconds(9999)) <= .seconds(1))
+
+        await world.advance(seconds: 90, step: 5)
+        #expect(bob.inbox.count == 1, "once")
+        await world.shutDown()
+    }
+
+    // MARK: The first path comes back mid-send
+
+    /// Bob leaves the LAN, alice sends, and 3 s later bob is back on the LAN. Delivered once, the
+    /// attempts are not spent twice, and no link is left behind.
+    @Test(arguments: [MessageSize.tiny, .resource])
+    func whenTheLANComesBackMidSendTheMessageArrivesOnce(size: MessageSize) async throws {
+        let (world, net) = await network()
+        let (alice, bob) = (net.alice, net.bob)
+        try #require(world.routeMedium(from: alice, to: bob) == .lan)
+
+        world.leaveLAN(bob)
+        let start = world.elapsed
+        let hash = await alice.send(alice.text(size, to: bob), to: bob, fallbackToPropagation: true)
+        await world.advance(seconds: 3)
+        world.rejoinLAN(bob)
+        let confirmed = await world.advance(upTo: 120, until: { alice.outcomes(of: hash).isConfirmed(hash) })
+        let took = confirmed ? world.elapsed - start : nil
+        print("MEASURE whenTheLANComesBack \(size) took \(seconds(took)) outcomes \(alice.outcomes(of: hash)) attempts \(alice.attemptsCounted(for: hash))")
+        #expect(alice.outcomes(of: hash) == [.confirmed(hash)])
+        #expect(bob.inbox.count == 1)
+        #expect((1...5).contains(alice.attemptsCounted(for: hash)), "attempts counted: \(alice.attemptsCounted(for: hash))")
+        // Back within 3 s, so neither side ever evicted the other's LAN peer. `.tiny`: 10 s, the
+        // first retry wait (`LXMFDelivery.retryWaitSeconds`). `.resource`: 15 s, one link
+        // establishment timeout (LinkTiming.swift:14); the hub's answer to the path request that
+        // follows keeps the LAN route (Transport.swift:1804-1808), now working again.
+        let bound: Duration = size == .tiny ? .seconds(10) : .seconds(15)
+        #expect((took ?? .seconds(9999)) <= bound)
+
+        await world.advance(seconds: 60, step: 5)
+        print("MEASURE whenTheLANComesBack \(size) openLinks \(alice.openLinks(to: bob.address))")
+        #expect(alice.openLinks(to: bob.address) <= 1)
+        #expect(bob.inbox.count == 1, "once")
+        #expect(alice.outcomes(of: hash) == [.confirmed(hash)])
+        await world.shutDown()
+    }
+
+    // MARK: Cost guards
+
+    /// One run of the flap guard: five tiny messages, one a minute, over 5 minutes, with bob flapping
+    /// on the LAN or not. Returns alice's full announces in those minutes, every message's outcomes,
+    /// and what the flap did.
+    private func fiveMinutesOfSends(flapping: Bool) async throws
+        -> (fullAnnounces: Int, outcomes: [[MessagingEvent]], hashes: [Data], evidence: MessagingWorld.FlapEvidence?) {
+        let (world, net) = await network()
+        let (alice, bob) = (net.alice, net.bob)
+        try #require(world.routeMedium(from: alice, to: bob) == .lan)
+
+        let fullBefore = world.announcesSent(by: alice).full
+        var hashes: [Data] = []
+        let tick: (Int) async -> Void = { passed in
+            if passed % 60 == 0 { hashes.append(await alice.send("hi", to: bob, fallbackToPropagation: true)) }
+        }
+        var evidence: MessagingWorld.FlapEvidence?
+        if flapping {
+            evidence = await world.flapLAN(bob, every: 10, for: 300, tick: tick)
+        } else {
+            for passed in stride(from: 0, to: 300, by: 10) {
+                await tick(passed)
+                await world.advance(seconds: 10, step: 5)
+            }
+        }
+        let fullAnnounces = world.announcesSent(by: alice).full - fullBefore
+        await world.advance(upTo: 120, until: { hashes.allSatisfy { !alice.outcomes(of: $0).isEmpty } })
+        let outcomes = hashes.map { alice.outcomes(of: $0) }
+        await world.shutDown()
+        return (fullAnnounces, outcomes, hashes, evidence)
+    }
+
+    /// Bob leaves and rejoins the LAN every 10 s for 5 minutes (off 10 s, on 10 s, so never long
+    /// enough for the 22 s peering timeout) while on the hub throughout; alice sends one tiny
+    /// message a minute. Every message is confirmed, and alice sends no more full announces than in
+    /// the same 5 minutes without the flapping.
+    @Test func aRecipientFlappingOnTheLANEveryTenSecondsCostsNoExtraAnnouncesOrFailedSends() async throws {
+        let steady = try await fiveMinutesOfSends(flapping: false)
+        let flapping = try await fiveMinutesOfSends(flapping: true)
+        print("MEASURE flapping steady \(steady.fullAnnounces) flapping \(flapping.fullAnnounces) evidence \(String(describing: flapping.evidence)) outcomes \(flapping.outcomes)")
+        try #require(flapping.evidence == MessagingWorld.FlapEvidence(offWindows: 15, silentOffWindows: 15),
+                     "bob was off the LAN 15 times, and nothing of his reached the LAN in any of them")
+        #expect(steady.hashes.count == 5 && flapping.hashes.count == 5)
+        for (hash, outcomes) in zip(steady.hashes, steady.outcomes) { #expect(outcomes == [.confirmed(hash)]) }
+        for (hash, outcomes) in zip(flapping.hashes, flapping.outcomes) {
+            #expect(outcomes.isConfirmed(hash), "every message confirmed while flapping")
+            #expect(!outcomes.contains(.failed(hash)))
+        }
+        #expect(flapping.fullAnnounces <= steady.fullAnnounces)
+    }
+
+    /// Bob leaves the LAN and his hub socket drops: alice's LAN route is stale and nothing reaches
+    /// bob. With one (Resource-sized) message pending, alice's path requests for bob over 30
+    /// minutes are bounded.
+    @Test func aStaleLANPathDoesNotMakeTheSenderLookForTheRecipientForever() async throws {
+        let (world, net) = await network()
+        let (alice, bob) = (net.alice, net.bob)
+        try #require(world.routeMedium(from: alice, to: bob) == .lan)
+
+        world.leaveLAN(bob)
+        world.dropUplink(of: bob, redialable: false)
+        let start = world.elapsed
+        let hash = await alice.send(alice.text(.resource, to: bob), to: bob, fallbackToPropagation: true)
+        await world.advance(seconds: 240, step: 5)
+        let early = world.pathRequestsSent(by: alice, for: bob.address, since: start)
+        await world.advance(seconds: 1800 - 240, step: 30)
+        let requests = world.pathRequestsSent(by: alice, for: bob.address, since: start)
+        print("MEASURE aStaleLANPath requests \(requests) early \(early) outcomes \(alice.outcomes(of: hash))")
+        // 6, all within 75 s. One path request per failed link (each a 15 s establishment timeout,
+        // LinkTiming.swift:14), until the destination's establishment budget is spent
+        // (`LXMFDelivery.maxAttempts`, 5; the give-up at LXMFRouter.swift:1189-1190). The first
+        // goes out on both interfaces, the LAN peer still being registered at 15 s; the rest on
+        // the uplink only. None after the give-up.
+        #expect(requests == 6)
+        #expect(early == requests, "none after the first 4 minutes")
+        #expect(alice.outcomes(of: hash) == [.acceptedByPropagationNode(hash)])
+        await world.shutDown()
+    }
+}
+
+private extension Array where Element == MessagingEvent {
+    /// The app was told this message was confirmed (whatever else it was told).
+    func isConfirmed(_ hash: Data) -> Bool { contains(.confirmed(hash)) }
+}

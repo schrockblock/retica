@@ -25,7 +25,8 @@ import ComposableArchitecture
 //
 // Faults: `unplug`/`plug` a node, or `loseNextFrames(from:)`. Per medium: `leaveLAN`/`rejoinLAN`
 // take one node off the LAN while its TCP sockets stay up, `dropUplink(of:redialable:)` fails its
-// hub socket while the LAN stays up.
+// hub socket while the LAN stays up, `stopLAN` stops a node's AutoInterface (the node IS told: its
+// LAN peers go down at once), `flapLAN` takes a node off the LAN and back on a fixed period.
 //
 // What the LAN model does not do: there is ONE LAN segment, and every node on it hears every other
 // (no partial reachability between three nodes: A hears B and B hears C but A does not hear C);
@@ -263,6 +264,8 @@ private struct Wiring: Sendable {
     let sockets: [String: Socket]
     let nic: AutoNIC
     let lanOut = LockIsolated<[AutoDatagram]>([])
+    /// The virtual time (since the world began) each datagram in `lanOut` was written, same index.
+    let lanOutAt = LockIsolated<[Duration]>([])
     let lanSessions = LockIsolated<[AsyncStream<AutoSocketEvent>.Continuation]>([])
     let clock: TestClock<Duration>
     let epoch: TestClock<Duration>.Instant
@@ -303,11 +306,19 @@ private struct Wiring: Sendable {
             },
             rebind: { _ in }, unbind: { _ in },
             sendMulticast: { _, token, _ in
-                lanOut.withValue { $0.append(.multicast(token: token)) }
+                let at = epoch.duration(to: clock.now)
+                lanOut.withValue {
+                    $0.append(.multicast(token: token))
+                    lanOutAt.withValue { $0.append(at) }
+                }
                 return .sent
             },
             sendUnicast: { addr, _, port, datagram in
-                lanOut.withValue { $0.append(.unicast(addr: addr, port: port, datagram: datagram)) }
+                let at = epoch.duration(to: clock.now)
+                lanOut.withValue {
+                    $0.append(.unicast(addr: addr, port: port, datagram: datagram))
+                    lanOutAt.withValue { $0.append(at) }
+                }
                 return .sent
             },
             stop: { lanSessions.value.last?.finish() })
@@ -717,6 +728,7 @@ final class MessagingWorld {
         var announced = false
         for node in messengers {
             await node.store.skipReceivedActions(strict: false)
+            node.sampleAttempts()
             // ReTiCAMsgr's outbound hold: on while no interface is connected, off when one is
             // (AppFeature `applyOutboundHold`), in the order the interfaces went and came.
             if node.holdsOutboundWhileDisconnected {
@@ -955,10 +967,17 @@ final class Messenger {
         let floodedHeard = LockIsolated<[Data: Set<Data>]>([:])
         /// Every `propagationTransferStateChanged` the app was told, in order.
         let syncReports = LockIsolated<[LXMFRouter.TransferReport]>([])
+        /// Every DATA or LINKREQUEST packet that reached this client's Transport, with its
+        /// destination and the interface it came in on, in order (`Messenger.arrivalMedia`).
+        let arrivals = LockIsolated<[(destination: Data, interface: InterfaceID)]>([])
 
         func record(_ action: LXMFNode.Action) {
             switch action {
-            case let .endpoint(.transport(.received(_, raw))):
+            case let .endpoint(.transport(.received(id, raw))):
+                if let packet = Packet(raw: raw), packet.packetType == .data || packet.packetType == .linkRequest {
+                    let destination = packet.destinationHash
+                    arrivals.withValue { $0.append((destination, id)) }
+                }
                 guard let packet = Packet(raw: raw), packet.packetType == .announce,
                       packet.context != .pathResponse, packet.payload.count >= 84 else { break }
                 // Announce payload: public key (64), name hash (10), random hash (10), ...
@@ -1025,6 +1044,40 @@ final class Messenger {
     /// one connects, as ReTiCAMsgr does (`holdOutbound`).
     var holdsOutboundWhileDisconnected = false
     fileprivate var upInterfaces: Set<InterfaceID> = []
+    /// The highest attempt count the router held for each message's delivery copy, by message hash,
+    /// sampled every time the world runs the network (`attemptsCounted(for:)`).
+    fileprivate var mostAttempts: [Data: Int] = [:]
+
+    fileprivate func sampleAttempts() {
+        for (key, pending) in store.state.router.pendingDeliveries where key.leg == .delivery {
+            mostAttempts[key.messageHash] = max(mostAttempts[key.messageHash] ?? 0, pending.attempts)
+        }
+    }
+
+    /// The most attempts the router counted for `message`'s delivery copy (to the recipient, not the
+    /// propagated copy) while it was pending, as last seen when the world ran the network. 0 when it
+    /// was never seen pending.
+    func attemptsCounted(for message: Data) -> Int { mostAttempts[message] ?? 0 }
+
+    /// How many DATA or LINKREQUEST packets have reached this client so far: a mark for
+    /// `arrivalMedia(since:)`.
+    var arrivalMark: Int { journal.arrivals.value.count }
+
+    /// The media on which DATA or LINKREQUEST packets addressed to this client's delivery destination
+    /// reached it after `mark` (a single-packet message is DATA, a link opens with a LINKREQUEST):
+    /// the media a message to it travelled by.
+    func arrivalMedia(since mark: Int) -> Set<Medium> {
+        let arrivals = journal.arrivals.value.dropFirst(mark)
+        return Set(arrivals.filter { $0.destination == address }.compactMap { medium(of: $0.interface) })
+    }
+
+    /// The medium of one of this client's interfaces, nil for one that is none of its media.
+    func medium(of id: InterfaceID) -> Medium? {
+        if id.rawValue.hasPrefix("auto:") { return .lan }
+        if port.media.contains(.uplink), id == relaySlotID { return .uplink }
+        if port.media.contains(.hub), id.rawValue == "tcp:\(name)" { return .hub }
+        return nil
+    }
 
     fileprivate func takeInterfaceChanges() -> [(InterfaceID, Bool)] {
         journal.interfaceChanges.withValue { changes in
@@ -1449,6 +1502,71 @@ extension MessagingWorld {
     func lanDatagramsReceived(by node: Messenger, from sender: Messenger) -> Int {
         node.port.lanHeardFrom[sender.name, default: 0]
     }
+
+    /// The host stops the node's AutoInterface, as ReTiCAMsgr does on iOS when it goes to the
+    /// background (`.auto(.stop)`): every LAN peer is reported down AT THE NODE at once
+    /// (`TransportEndpoint` `.auto(.interface(.stop))` → `disconnectAllAutoPeers`), and it neither
+    /// sends nor hears anything on the LAN from now on. Its TCP sockets are untouched. The OTHER
+    /// nodes are told nothing and evict it after the peering timeout (22-26 s).
+    func stopLAN(_ node: Messenger) async {
+        await node.store.send(.endpoint(.auto(.stop)))
+        await settle()
+    }
+
+    /// Path requests for `destination` the node wrote at or after `since` (virtual time since the
+    /// world began), to any of its TCP connections or as LAN unicast data datagrams, lost ones
+    /// included.
+    func pathRequestsSent(by node: Messenger, for destination: Data, since: Duration = .zero) -> Int {
+        func isRequest(_ raw: Data) -> Bool {
+            guard let packet = Packet(raw: raw) else { return false }
+            return packet.destinationHash == Transport.pathRequestDestinationHash
+                && Data(packet.payload.prefix(16)) == destination
+        }
+        var count = 0
+        for socket in node.port.wiring.sockets.values {
+            for (frame, at) in socket.out.value where at >= since {
+                var deframer = HDLCDeframer()
+                count += deframer.ingest(frame).filter(isRequest).count
+            }
+        }
+        let datagrams = node.port.wiring.lanOut.value
+        let times = node.port.wiring.lanOutAt.value
+        for (datagram, at) in zip(datagrams, times) where at >= since {
+            if case let .unicast(_, port, payload) = datagram, port == AutoInterfaceWire.defaultDataPort,
+               isRequest(payload) { count += 1 }
+        }
+        return count
+    }
+
+    /// What `flapLAN` saw: how many times the node was off the LAN, and in how many of those
+    /// windows no LAN datagram of its reached any node (the fault really cut it off).
+    struct FlapEvidence: Equatable { var offWindows: Int; var silentOffWindows: Int }
+
+    /// For `seconds` of virtual time, `node` leaves the LAN, `period` seconds later rejoins it,
+    /// `period` seconds later leaves again, and so on (off for the first `period`). `tick` is called
+    /// at the start of every `period`, with the seconds passed since the flapping began, before the
+    /// time passes. Time passes in `step`-second steps.
+    func flapLAN(_ node: Messenger, every period: Int, for seconds: Int, step: Int = 5,
+                 tick: (Int) async -> Void) async -> FlapEvidence {
+        var evidence = FlapEvidence(offWindows: 0, silentOffWindows: 0)
+        func heardFromNode() -> Int { ports.reduce(0) { $0 + $1.lanHeardFrom[node.name, default: 0] } }
+        var passed = 0
+        var off = true
+        while passed < seconds {
+            if off { leaveLAN(node) } else { rejoinLAN(node) }
+            await tick(passed)
+            let heardBefore = heardFromNode()
+            await advance(seconds: period, step: step)
+            if off {
+                evidence.offWindows += 1
+                if heardFromNode() == heardBefore { evidence.silentOffWindows += 1 }
+            }
+            passed += period
+            off.toggle()
+        }
+        rejoinLAN(node)
+        return evidence
+    }
 }
 
 extension MessagingWorld {
@@ -1481,9 +1599,15 @@ struct ProductionNetwork { let alice: Messenger, bob: Messenger, node: Propagati
 
 extension MessagingWorld {
     /// All four online, clients introduced, both clients using `node`. `ratchets` applies to both clients.
-    func production(ratchets: Bool = true) async -> ProductionNetwork {
-        let alice = messenger("alice", on: [.uplink], ratchets: ratchets)
-        let bob = messenger("bob", on: [.uplink], ratchets: ratchets)
+    ///
+    /// `clientMedia`: what alice and bob sit on (the node is always on an uplink only).
+    /// `beforeLaunch` runs once both clients exist and before anyone is online: the place to take
+    /// one off a medium from the start.
+    func production(ratchets: Bool = true, clientMedia: Set<Medium> = [.uplink],
+                    beforeLaunch: (Messenger, Messenger) -> Void = { _, _ in }) async -> ProductionNetwork {
+        let alice = messenger("alice", on: clientMedia, ratchets: ratchets)
+        let bob = messenger("bob", on: clientMedia, ratchets: ratchets)
+        beforeLaunch(alice, bob)
         let node = propagationHost("node", on: [.uplink])
         let relay = self.relay()
         await relay.comeOnline()
