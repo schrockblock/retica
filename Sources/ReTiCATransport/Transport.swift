@@ -116,6 +116,25 @@ public struct Transport {
         /// the path.
         public var announceCache: SplitDictionary<Data, CachedAnnounce> = [:]
 
+        /// Full tables (the default: every heard destination is held in state) or normal mode (state
+        /// holds the working set's rows only; see `workingSet`). In normal mode `announceCache`, which
+        /// only a relay reads, is not written.
+        public var tableMode: Transport.TableMode = .full
+        /// The destinations whose rows state holds in normal mode: an announce for any other goes to
+        /// `DestinationStore.ingest` and changes no state. Joined by `.addToWorkingSet`,
+        /// `.requestPath`, `.requestPathOn` and `.send`; left by `.removeFromWorkingSet`. Kept in
+        /// full-table mode too, where it filters nothing.
+        public var workingSet: Set<Data> = []
+        /// Working-set destinations whose rows are being loaded from the store (normal mode only).
+        public var loadingDestinations: Set<Data> = []
+
+        /// True in full-table mode; in normal mode, when `hash` is in the working set and its load has
+        /// returned.
+        public func rowsLoaded(for hash: Data) -> Bool {
+            guard tableMode == .workingSet else { return true }
+            return workingSet.contains(hash) && !loadingDestinations.contains(hash)
+        }
+
         /// unique_tag (destHash ‖ tag) ring for PATH_REQUEST dedup — a duplicate tagged request is
         /// ignored rather than re-answered (RNS discovery_pr_tags, Transport.py:2924-2934). Bounded
         /// (auto-evicts oldest at capacity), so no separate GC pass.
@@ -723,6 +742,19 @@ public struct Transport {
         /// identity key. Reference `Destination.enforce_ratchets` (Destination.py:600-611). Ignored
         /// unless ratchets are enabled on it, as reference returns False then.
         case setEnforceRatchets(destinationHash: Data, Bool)
+        /// Choose full-table or normal mode (`State.tableMode`).
+        case setTableMode(Transport.TableMode)
+        /// Add destinations to the working set. In normal mode each new one is loaded from the store
+        /// (`State.loadingDestinations` until `.destinationsLoaded`); in full-table mode nothing loads.
+        case addToWorkingSet(Set<Data>)
+        /// Take a destination out of the working set. In normal mode its path, known row and announce
+        /// blobs leave state, and its later announces go to the store.
+        case removeFromWorkingSet(Data)
+        /// The store answered a load for `requested`: they join the working set and stop loading, and
+        /// the known and learned parts of `records` are restored with the rules of
+        /// `.rehydrateKnownDestinations` and `.rehydrateLearnedDestinations`. In normal mode a record
+        /// for a hash outside the working set is ignored.
+        case destinationsLoaded(requested: Set<Data>, records: [DestinationStore.Record])
         case delegate(Delegate)
 
         @CasePathable
@@ -795,6 +827,10 @@ public struct Transport {
             case ratchetsChanged(destinationHash: Data, ring: [Data])
         }
     }
+
+    /// Whether state holds every heard destination's rows (`full`, the default) or only the working
+    /// set's (`workingSet`, normal mode). See `State.tableMode`.
+    public enum TableMode: Equatable, Sendable { case full, workingSet }
 
     @Dependency(\.transportDate) var date
     @Dependency(\.continuousClock) var clock
@@ -1173,11 +1209,80 @@ public struct Transport {
                 return .none
             }
 
+            // Put `hashes` in the working set. In normal mode the new ones are marked as loading and
+            // loaded from the store, answered by one `.destinationsLoaded`; in full-table mode, or when
+            // none is new, there is no effect. Each set is copied out, changed and assigned once.
+            func joinWorkingSet(_ hashes: Set<Data>, _ state: inout State) -> Effect<Action> {
+                let new = hashes.subtracting(state.workingSet)
+                guard !new.isEmpty else { return .none }
+                var workingSet = state.workingSet
+                workingSet.formUnion(new)
+                state.workingSet = workingSet
+                guard state.tableMode == .workingSet else { return .none }
+                var loading = state.loadingDestinations
+                loading.formUnion(new)
+                state.loadingDestinations = loading
+                return .run { [destinationStore] send in
+                    let records = await destinationStore.load(Array(new))
+                    await send(.destinationsLoaded(requested: new, records: records))
+                }
+            }
+
+            // `.send`: encrypt `plaintext` to a learned destination and send it as one packet.
+            func sendSingle(_ destinationHash: Data, _ plaintext: Data, _ receiptToken: Data?,
+                            _ state: inout State) -> Effect<Action> {
+                guard let entry = state.learned[destinationHash] else {
+                    return .send(.delegate(.sendFailed(destinationHash: destinationHash,
+                                                       reason: .notLearned)))
+                }
+                guard state.reachableLearned(destinationHash) != nil else {
+                    return .send(.delegate(.sendFailed(destinationHash: destinationHash,
+                                                       reason: .interfaceUnavailable)))
+                }
+                // To the destination's ratchet while one is fresh, as reference `Destination.encrypt`
+                // does for every SINGLE destination (Destination.py:694-708).
+                let ciphertext = entry.identity.encrypt(
+                    plaintext, ratchet: state.recallRatchet(destinationHash: destinationHash, now: date.now))
+                let packet: Packet
+                if let nh = entry.relayNextHop(toward: destinationHash) {
+                    // Destination is reached via a relay → send HEADER_2 to the next hop.
+                    packet = Packet(headerType: .header2, packetType: .data, transportType: .transport,
+                                    destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                                    destinationHash: destinationHash, transportId: nh, payload: ciphertext)
+                } else {
+                    // Directly reachable, or a local client of the next hop → HEADER_1
+                    // (`LearnedDestination.relayNextHop`).
+                    packet = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
+                                    destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                                    destinationHash: destinationHash, transportId: nil, payload: ciphertext)
+                }
+                guard let raw = try? packet.packed() else {
+                    return .send(.delegate(.sendFailed(destinationHash: destinationHash,
+                                                       reason: .tooLarge)))
+                }
+                if let receiptToken {
+                    let hopTimeout = Transport.receiptTimeoutPerHop * Double(max(1, entry.hops))
+                    Transport.recordReceipt(State.PendingReceipt(
+                        packetHash: packet.packetHash, token: receiptToken, identity: entry.identity,
+                        expiresAt: date.now.addingTimeInterval(Transport.receiptTimeoutBase + hopTimeout)),
+                                            in: &state)
+                }
+                return .send(.delegate(.transmit(entry.interfaceID, raw)))
+            }
+
+            // A path request of ours: the destination joins the working set (so the answer is taken
+            // into state in normal mode), then the request goes out.
+            func requestPath(_ destinationHash: Data, on interface: InterfaceID?,
+                             _ state: inout State) -> Effect<Action> {
+                let joined = joinWorkingSet([destinationHash], &state)
+                return .merge(joined, sendPathRequest(destinationHash, on: interface, &state))
+            }
+
             // A path request of ours for `destinationHash`, on `interface` only or (nil) on every
             // interface. RNS 1.6.0 request_path (Transport.py:3685-3722): payload = destHash + sender
             // ID + tag, always 48 bytes (Transport.py:3699), a fresh tag each time (:3700).
-            func requestPath(_ destinationHash: Data, on interface: InterfaceID?,
-                             _ state: inout State) -> Effect<Action> {
+            func sendPathRequest(_ destinationHash: Data, on interface: InterfaceID?,
+                                 _ state: inout State) -> Effect<Action> {
                 // Record this request so that an arriving path-response announce for this destination
                 // is exempt from ingress-control holding (RNS Transport.path_requests). This is the
                 // LOCAL gate entry (leaf+relay); discoveryPathRequests is relay-only. It is set BEFORE
@@ -1359,8 +1464,7 @@ public struct Transport {
 
             case let .rehydrateLearnedDestinations(destinations):
                 // Restore and sweep in one pass. See the action's declaration for the full
-                // rationale. Short form: drop expired, drop future-dated, never overwrite fresher.
-                let now = date.now
+                // rationale, and `Transport.restoreLearned` for the rules.
                 // Into a local table, written back once. Every `state.learned[hash] = …` would
                 // copy the whole table: the `@ObservableState` accessors keep the old value alive
                 // while a property is mutated, so copy-on-write never finds the storage unique and
@@ -1368,77 +1472,15 @@ public struct Transport {
                 // minute at launch, with the main thread blocked throughout). The local copy is
                 // unique after its first mutation, so the loop is linear. Same pattern below.
                 var learned = state.learned
-                for (hash, candidate) in destinations {
-                    // Drop non-finite or future-dated timestamps — they would be unexpired forever
-                    // (future) or fail open (NaN: `now <= nan` evaluates to true). See the action
-                    // declaration for why clamping to now does not work.
-                    guard candidate.learnedAt.timeIntervalSinceReferenceDate.isFinite,
-                          candidate.learnedAt <= now,
-                          now <= candidate.learnedAt + Transport.pathExpiry
-                    else { continue }
-                    // Never overwrite a fresher live entry.
-                    if let live = learned[hash], live.learnedAt >= candidate.learnedAt { continue }
-                    learned[hash] = candidate
-                }
+                Transport.restoreLearned(destinations, into: &learned, now: date.now)
                 state.learned = learned
                 return .none
 
             case let .rehydrateKnownDestinations(destinations):
-                let now = date.now
                 // A local table for the same reason as `.rehydrateLearnedDestinations`.
                 var knownDestinations = state.knownDestinations
-                for (hash, candidate) in destinations {
-                    guard candidate.lastHeard.timeIntervalSinceReferenceDate.isFinite,
-                          candidate.lastHeard <= now,
-                          now.timeIntervalSince(candidate.lastHeard) <= Transport.knownDestinationExpiry
-                    else { continue }
-                    // Our own destinations are never remembered from announces (see `.received`),
-                    // so a stored row for one is foreign data: it must not shadow the local identity.
-                    guard state.localDestinations[hash] == nil else { continue }
-                    // The ratchet goes to `Identity.encrypt`, whose agreement is force-unwrapped, so
-                    // restored bytes face the check `Announce.parse` applies to announced ones; and a
-                    // ratchet is kept only with a finite, not future, unexpired receive time. A ratchet
-                    // failing either is dropped and the row kept (its destination is then encrypted to
-                    // by identity key until it announces a ratchet).
-                    var ratchet: Data? = nil
-                    var ratchetReceived: Date? = nil
-                    if let restored = candidate.ratchet, let received = candidate.ratchetReceived,
-                       received <= now, Transport.ratchetIsFresh(received: received, now: now),
-                       Identity.isUsableRatchet(restored) {
-                        ratchet = restored
-                        ratchetReceived = received
-                    }
-                    // The ratchet is merged on its own terms, whichever entry wins: an announce without a
-                    // ratchet does not clear one (Identity.py:726), so the entry that was heard last need
-                    // not hold the newest ratchet. The ratchet received later wins, the live one on a
-                    // tie. A live ratchet without a receive time counts as expired and loses.
-                    let live = knownDestinations[hash]
-                    var keptRatchet = live?.ratchet
-                    var keptReceived = live?.ratchetReceived
-                    let restoredIsNewer: Bool = {
-                        guard let ratchetReceived else { return false }
-                        guard keptRatchet != nil, let keptReceived else { return true }
-                        return ratchetReceived > keptReceived
-                    }()
-                    if let ratchet, restoredIsNewer {
-                        keptRatchet = ratchet
-                        keptReceived = ratchetReceived
-                    }
-                    if var live, live.lastHeard >= candidate.lastHeard {
-                        if live.ratchet != keptRatchet || live.ratchetReceived != keptReceived {
-                            live.ratchet = keptRatchet
-                            live.ratchetReceived = keptReceived
-                            knownDestinations[hash] = live
-                        }
-                        continue
-                    }
-                    // Public-only, whatever the host handed back: this table never holds a private key.
-                    guard let publicOnly = Identity(publicKey: candidate.identity.publicKey) else { continue }
-                    knownDestinations[hash] = KnownDestination(
-                        identity: publicOnly, appData: candidate.appData, lastHeard: candidate.lastHeard,
-                        linkCost: candidate.linkCost, stampValue: candidate.stampValue,
-                        ratchet: keptRatchet, ratchetReceived: keptReceived)
-                }
+                Transport.restoreKnown(destinations, into: &knownDestinations,
+                                       localDestinations: state.localDestinations, now: date.now)
                 state.knownDestinations = knownDestinations
                 return .none
 
@@ -1556,6 +1598,18 @@ public struct Transport {
                         else { return .none }
                         return .send(.delegate(.ownAnnounceEchoed(destinationHash: packet.destinationHash,
                                                                   interfaceID: interfaceID)))
+                    }
+                    // Normal mode: an announce for a destination outside the working set is handed to
+                    // the store, which validates it and writes its rows off the main thread. Nothing
+                    // here checks it and no state changes: no verdict, no ingress count, no replay
+                    // ring, no relay, no delegate. Before the verdict lookup on purpose, so no
+                    // signature is checked on the main thread for such a destination.
+                    if state.tableMode == .workingSet, !state.workingSet.contains(packet.destinationHash) {
+                        let ingest = AnnounceIngest(
+                            raw: plain, interfaceID: interfaceID,
+                            requiredStampValue: state.resolvedDestinationCost(on: interfaceID),
+                            enforceStamp: state.enforceStamps, receivedAt: date.now)
+                        return .run { [destinationStore] _ in await destinationStore.ingest(ingest) }
                     }
                     // Enforcing, an announce below the receiving interface's destination cost
                     // (`resolvedDestinationCost(on:)`) stops here: not learned, not
@@ -1680,8 +1734,11 @@ public struct Transport {
                             // 1270), so it cannot tell the copy from a new announce; this table
                             // still can.
                             state.learned[packet.destinationHash] = candidate
-                            state.announceCache[packet.destinationHash] = State.CachedAnnounce(
-                                payload: packet.payload, contextFlag: packet.contextFlag)
+                            // Normal mode keeps no announce cache (only a relay answers from it).
+                            if state.tableMode == .full {
+                                state.announceCache[packet.destinationHash] = State.CachedAnnounce(
+                                    payload: packet.payload, contextFlag: packet.contextFlag)
+                            }
                             return .merge(
                                 .send(.delegate(.pathConfirmed(destinationHash: packet.destinationHash,
                                                                hops: packet.hops))),
@@ -1768,8 +1825,10 @@ public struct Transport {
                         || Transport.shouldReplace(state.learned[packet.destinationHash], with: candidate)
                     if pathWritten {
                         state.learned[packet.destinationHash] = candidate
-                        state.announceCache[packet.destinationHash] = State.CachedAnnounce(
-                            payload: packet.payload, contextFlag: packet.contextFlag)
+                        if state.tableMode == .full {
+                            state.announceCache[packet.destinationHash] = State.CachedAnnounce(
+                                payload: packet.payload, contextFlag: packet.contextFlag)
+                        }
                         effects.append(.concatenate(
                             .send(.delegate(.pathLearned(destinationHash: packet.destinationHash,
                                                          hops: packet.hops))),
@@ -2315,43 +2374,10 @@ public struct Transport {
                 return .merge(effects)
 
             case let .send(destinationHash, plaintext, receiptToken):
-                guard let entry = state.learned[destinationHash] else {
-                    return .send(.delegate(.sendFailed(destinationHash: destinationHash,
-                                                       reason: .notLearned)))
-                }
-                guard state.reachableLearned(destinationHash) != nil else {
-                    return .send(.delegate(.sendFailed(destinationHash: destinationHash,
-                                                       reason: .interfaceUnavailable)))
-                }
-                // To the destination's ratchet while one is fresh, as reference `Destination.encrypt`
-                // does for every SINGLE destination (Destination.py:694-708).
-                let ciphertext = entry.identity.encrypt(
-                    plaintext, ratchet: state.recallRatchet(destinationHash: destinationHash, now: date.now))
-                let packet: Packet
-                if let nh = entry.relayNextHop(toward: destinationHash) {
-                    // Destination is reached via a relay → send HEADER_2 to the next hop.
-                    packet = Packet(headerType: .header2, packetType: .data, transportType: .transport,
-                                    destinationType: .single, context: .none, contextFlag: false, hops: 0,
-                                    destinationHash: destinationHash, transportId: nh, payload: ciphertext)
-                } else {
-                    // Directly reachable, or a local client of the next hop → HEADER_1
-                    // (`LearnedDestination.relayNextHop`).
-                    packet = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
-                                    destinationType: .single, context: .none, contextFlag: false, hops: 0,
-                                    destinationHash: destinationHash, transportId: nil, payload: ciphertext)
-                }
-                guard let raw = try? packet.packed() else {
-                    return .send(.delegate(.sendFailed(destinationHash: destinationHash,
-                                                       reason: .tooLarge)))
-                }
-                if let receiptToken {
-                    let hopTimeout = Transport.receiptTimeoutPerHop * Double(max(1, entry.hops))
-                    Transport.recordReceipt(State.PendingReceipt(
-                        packetHash: packet.packetHash, token: receiptToken, identity: entry.identity,
-                        expiresAt: date.now.addingTimeInterval(Transport.receiptTimeoutBase + hopTimeout)),
-                                            in: &state)
-                }
-                return .send(.delegate(.transmit(entry.interfaceID, raw)))
+                // The destination joins the working set (loaded in normal mode); the packet is sent
+                // from what state holds now.
+                let joined = joinWorkingSet([destinationHash], &state)
+                return .merge(joined, sendSingle(destinationHash, plaintext, receiptToken, &state))
 
             case let .announce(destinationHash, appData, interface, quiet):
                 // A quiet announce is for one hub: without an interface it is ignored, app data
@@ -2538,9 +2564,165 @@ public struct Transport {
                 state.ownRatchets[destinationHash]?.enforce = enforce
                 return .none
 
+            case let .setTableMode(mode):
+                state.tableMode = mode
+                return .none
+
+            case let .addToWorkingSet(hashes):
+                return joinWorkingSet(hashes, &state)
+
+            case let .removeFromWorkingSet(hash):
+                if state.workingSet.contains(hash) {
+                    var workingSet = state.workingSet
+                    workingSet.remove(hash)
+                    state.workingSet = workingSet
+                }
+                if state.loadingDestinations.contains(hash) {
+                    var loading = state.loadingDestinations
+                    loading.remove(hash)
+                    state.loadingDestinations = loading
+                }
+                // Full tables keep every destination's rows, in the set or not.
+                guard state.tableMode == .workingSet else { return .none }
+                if state.learned[hash] != nil {
+                    var learned = state.learned
+                    learned[hash] = nil
+                    state.learned = learned
+                }
+                if state.knownDestinations[hash] != nil {
+                    var knownDestinations = state.knownDestinations
+                    knownDestinations[hash] = nil
+                    state.knownDestinations = knownDestinations
+                }
+                if state.announceBlobs[hash] != nil {
+                    var announceBlobs = state.announceBlobs
+                    announceBlobs[hash] = nil
+                    state.announceBlobs = announceBlobs
+                }
+                return .none
+
+            case let .destinationsLoaded(requested, records):
+                if !requested.isSubset(of: state.workingSet) {
+                    var workingSet = state.workingSet
+                    workingSet.formUnion(requested)
+                    state.workingSet = workingSet
+                }
+                if !state.loadingDestinations.isDisjoint(with: requested) {
+                    var loading = state.loadingDestinations
+                    loading.subtract(requested)
+                    state.loadingDestinations = loading
+                }
+                // In normal mode only the working set's rows are held.
+                let workingSet = state.workingSet
+                let applied = state.tableMode == .workingSet
+                    ? records.filter { workingSet.contains($0.hash) } : records
+                var learnedRows: [Data: LearnedDestination] = [:]
+                var knownRows: [Data: KnownDestination] = [:]
+                for record in applied {
+                    if let learned = record.learned { learnedRows[record.hash] = learned }
+                    if let known = record.known { knownRows[record.hash] = known }
+                }
+                // Through the restore rules: expired and future-dated rows are dropped, a fresher
+                // live row (an announce heard while the load ran) is never overwritten, and the
+                // ratchet is merged on its own terms.
+                let now = date.now
+                if !learnedRows.isEmpty {
+                    var learned = state.learned
+                    Transport.restoreLearned(learnedRows, into: &learned, now: now)
+                    state.learned = learned
+                }
+                if !knownRows.isEmpty {
+                    var knownDestinations = state.knownDestinations
+                    Transport.restoreKnown(knownRows, into: &knownDestinations,
+                                           localDestinations: state.localDestinations, now: now)
+                    state.knownDestinations = knownDestinations
+                }
+                return .none
+
             case .delegate:
                 return .none
             }
+        }
+    }
+
+    /// Restore learned rows into `learned`, the rules of `.rehydrateLearnedDestinations`: a row whose
+    /// `learnedAt` is non-finite, in the future or older than `pathExpiry` is dropped, and a restored
+    /// row never replaces a live one learned at least as recently. The caller passes a local copy of
+    /// the table and assigns it back once.
+    static func restoreLearned(_ destinations: [Data: LearnedDestination],
+                               into learned: inout SplitDictionary<Data, LearnedDestination>, now: Date) {
+        for (hash, candidate) in destinations {
+            // Drop non-finite or future-dated timestamps — they would be unexpired forever
+            // (future) or fail open (NaN: `now <= nan` evaluates to true). See the action
+            // declaration for why clamping to now does not work.
+            guard candidate.learnedAt.timeIntervalSinceReferenceDate.isFinite,
+                  candidate.learnedAt <= now,
+                  now <= candidate.learnedAt + Transport.pathExpiry
+            else { continue }
+            // Never overwrite a fresher live entry.
+            if let live = learned[hash], live.learnedAt >= candidate.learnedAt { continue }
+            learned[hash] = candidate
+        }
+    }
+
+    /// Restore known rows into `known`, the rules of `.rehydrateKnownDestinations` (see its
+    /// declaration): expired, non-finite or future rows are dropped, a row keyed by a local
+    /// destination is ignored, a live row heard at least as recently is kept, and the ratchet is
+    /// merged on its own terms. The caller passes a local copy of the table and assigns it back once.
+    static func restoreKnown(_ destinations: [Data: KnownDestination],
+                             into knownDestinations: inout SplitDictionary<Data, KnownDestination>,
+                             localDestinations: [Data: Destination], now: Date) {
+        for (hash, candidate) in destinations {
+            guard candidate.lastHeard.timeIntervalSinceReferenceDate.isFinite,
+                  candidate.lastHeard <= now,
+                  now.timeIntervalSince(candidate.lastHeard) <= Transport.knownDestinationExpiry
+            else { continue }
+            // Our own destinations are never remembered from announces (see `.received`),
+            // so a stored row for one is foreign data: it must not shadow the local identity.
+            guard localDestinations[hash] == nil else { continue }
+            // The ratchet goes to `Identity.encrypt`, whose agreement is force-unwrapped, so
+            // restored bytes face the check `Announce.parse` applies to announced ones; and a
+            // ratchet is kept only with a finite, not future, unexpired receive time. A ratchet
+            // failing either is dropped and the row kept (its destination is then encrypted to
+            // by identity key until it announces a ratchet).
+            var ratchet: Data? = nil
+            var ratchetReceived: Date? = nil
+            if let restored = candidate.ratchet, let received = candidate.ratchetReceived,
+               received <= now, Transport.ratchetIsFresh(received: received, now: now),
+               Identity.isUsableRatchet(restored) {
+                ratchet = restored
+                ratchetReceived = received
+            }
+            // The ratchet is merged on its own terms, whichever entry wins: an announce without a
+            // ratchet does not clear one (Identity.py:726), so the entry that was heard last need
+            // not hold the newest ratchet. The ratchet received later wins, the live one on a
+            // tie. A live ratchet without a receive time counts as expired and loses.
+            let live = knownDestinations[hash]
+            var keptRatchet = live?.ratchet
+            var keptReceived = live?.ratchetReceived
+            let restoredIsNewer: Bool = {
+                guard let ratchetReceived else { return false }
+                guard keptRatchet != nil, let keptReceived else { return true }
+                return ratchetReceived > keptReceived
+            }()
+            if let ratchet, restoredIsNewer {
+                keptRatchet = ratchet
+                keptReceived = ratchetReceived
+            }
+            if var live, live.lastHeard >= candidate.lastHeard {
+                if live.ratchet != keptRatchet || live.ratchetReceived != keptReceived {
+                    live.ratchet = keptRatchet
+                    live.ratchetReceived = keptReceived
+                    knownDestinations[hash] = live
+                }
+                continue
+            }
+            // Public-only, whatever the host handed back: this table never holds a private key.
+            guard let publicOnly = Identity(publicKey: candidate.identity.publicKey) else { continue }
+            knownDestinations[hash] = KnownDestination(
+                identity: publicOnly, appData: candidate.appData, lastHeard: candidate.lastHeard,
+                linkCost: candidate.linkCost, stampValue: candidate.stampValue,
+                ratchet: keptRatchet, ratchetReceived: keptReceived)
         }
     }
 
