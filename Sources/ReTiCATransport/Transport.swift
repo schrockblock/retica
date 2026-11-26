@@ -126,7 +126,8 @@ public struct Transport {
         /// `TransportEndpoint`'s `.openLink` and `.openOwnedLink`); left by `.removeFromWorkingSet`. Kept in
         /// full-table mode too, where it filters nothing.
         public var workingSet: Set<Data> = []
-        /// Working-set destinations whose rows are being loaded from the store (normal mode only).
+        /// Working-set destinations whose rows are being loaded from the store by key (in normal
+        /// mode, and during the full-table load, `fullTableLoading`).
         public var loadingDestinations: Set<Data> = []
         /// True from `.setTableMode(.full)` out of normal mode until every stored row has been paged
         /// into state (`.fullTableLoadFinished`). Meanwhile the mode is already `.full` (announces take
@@ -766,7 +767,9 @@ public struct Transport {
         /// `.fullTableLoaded`.
         case fullTableLoadFinished
         /// Add destinations to the working set. In normal mode each new one is loaded from the store
-        /// (`State.loadingDestinations` until `.destinationsLoaded`); in full-table mode nothing loads.
+        /// (`State.loadingDestinations` until `.destinationsLoaded`), and so is each new one while
+        /// the full-table load runs (`State.fullTableLoading`), whose pages could come too late; in
+        /// full-table mode with no load running nothing loads.
         case addToWorkingSet(Set<Data>)
         /// Take a destination out of the working set. In normal mode its path, known row and announce
         /// blobs leave state, and its later announces go to the store.
@@ -3109,8 +3112,8 @@ public struct Transport {
     static let maintenanceTickInterval: TimeInterval = 60
     /// Records per `.destinationsLoaded` in the full-table load, and hashes per keyed load: each
     /// restored known row rebuilds its `Identity` (about 45 µs on an iPhone 13 mini), so 64 keep one
-    /// reduce well under 8 ms.
-    static let fullTableChunk = 64
+    /// reduce well under 8 ms. Public so a host restoring its own rows at launch can use the same size.
+    public static let fullTableChunk = 64
     /// Above this many rows (`learned` plus `knownDestinations`), `.maintenanceTick` sweeps the
     /// destination tables a slice at a time; at or below it, whole, as before.
     static let sweepWholeTableLimit = 2_000

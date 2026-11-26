@@ -397,6 +397,10 @@ public struct TransportEndpoint {
     /// In plain full-table mode nothing changes: there the set filters nothing, and a host that never
     /// leaves full-table mode must see `.openLink` exactly as before (no new action, no state change).
     /// Unlike Transport's `.send`, which joins in every mode.
+    ///
+    /// This matters for a host of a bare `TransportEndpoint`. Under `LXMFNode`, `LoadGate` has
+    /// already joined the destination (and held the open until its load landed), so here it is
+    /// already in the set and nothing more is sent.
     private func joinWorkingSet(_ state: State, _ destinationHash: Data) -> Effect<Action> {
         guard !state.transport.workingSet.contains(destinationHash),
               state.transport.tableMode == .workingSet || state.transport.fullTableLoading

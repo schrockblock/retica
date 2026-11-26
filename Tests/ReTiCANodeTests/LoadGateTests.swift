@@ -159,6 +159,68 @@ private func send(_ store: TestStoreOf<LXMFNode>, to hash: Data, _ text: String)
         #expect(store.state.heldForLoad.isEmpty)
     }
 
+    @Test func loadGateASyncAfterAHeldPropagationNodeChangeGoesToTheNewNode() async {
+        let (destinations, release) = wsGatedStore()
+        await destinations.save([wsPropagationNodeRecord()])
+        let store = await wsNode(destinations)
+
+        // The app's pair on a node change: the change is held for the node's rows, so the sync,
+        // sent right after it, must wait behind it rather than run against no node.
+        await store.send(.setPropagationNode(destinationHash: pnHash))
+        await store.send(.syncFromPropagationNode)
+        #expect(store.state.heldForLoad[pnHash]?.count == 2)
+        #expect(!store.state.router.pendingDownloadFromPN)
+        await release()
+        await store.receive(\.delegate.destinationsLoaded, timeout: .seconds(5))
+        #expect(await wsEventually(store) {
+            store.state.router.outboundPropagationNode == pnHash && store.state.router.pendingDownloadFromPN
+        })
+        #expect(store.state.router.propagationTransferState.isInProgress)
+        #expect(store.state.heldForLoad.isEmpty)
+    }
+
+    @Test func loadGateAPropagatedSendWaitsForAnUnloadedPropagationNode() async {
+        // A store that answers at once for every destination but the propagation node, whose load
+        // waits for `gate`.
+        let base = DestinationStore.inMemory()
+        let gate = WSGate()
+        var destinations = base
+        destinations.load = { hashes in
+            let records = await base.load(hashes)
+            if hashes.contains(pnHash) { await gate.wait() }
+            return records
+        }
+        let x = Identity()
+        let xHash = wsHash(x)
+        await base.save([wsDeliveryRecord(of: x), wsPropagationNodeRecord()])
+        // The propagation stamp cost each propagated copy is packed at; the pack then hangs.
+        let costs = LockIsolated<[Double]>([])
+        let stamps = LXMFStampGenerator(
+            deliveryStamp: { _, _ in Data(repeating: 0, count: 32) },
+            propagationPack: { _, _, _, _, cost in
+                costs.withValue { $0.append(cost) }
+                while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+                return nil
+            })
+        let store = await wsNode(destinations, stamps: stamps)
+
+        // The recipient is loaded; the node it is sent through is not.
+        await store.send(.endpoint(.transport(.addToWorkingSet([xHash]))))
+        #expect(await wsEventually(store, 5) { store.state.endpoint.transport.rowsLoaded(for: xHash) })
+        await store.send(.setPropagationNode(destinationHash: pnHash))
+        await store.send(.sendViaPropagation(destinationHash: xHash, title: Data(), content: Data("via pn".utf8)))
+        #expect(store.state.heldForLoad[pnHash]?.count == 2)
+        #expect(store.state.runningStampJob == nil)
+        #expect(costs.value.isEmpty)
+
+        await gate.open()
+        // Not dropped, and stamped at the new node's advertised cost (2), not the default (16).
+        #expect(await wsEventually(store) { costs.value == [2] })
+        #expect(store.state.router.outboundPropagationNode == pnHash)
+        #expect(store.state.runningStampJob?.message.destinationHash == xHash)
+        #expect(store.state.heldForLoad.isEmpty)
+    }
+
     @Test func loadGateNothingIsHeldInFullMode() async {
         let (destinations, release) = wsGatedStore()
         let xHash = wsHash(Identity())

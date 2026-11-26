@@ -1137,32 +1137,55 @@ public struct LXMFNode {
     /// its sender is unknown): none is dropped.
     static let heldInboundLimit = 64
 
-    /// The destination whose rows `action`'s decision reads, when `LoadGate` must wait for them to
+    /// The destinations whose rows `action`'s decision reads, when `LoadGate` must wait for them to
     /// load before running it: the recipient of a send, the node of a propagation-node change or
-    /// sync, the far end of a link or path request, the sender of an inbound message. Nil for every
-    /// other action, and for our own destinations.
-    static func loadDependency(of action: Action, in state: State) -> Data? {
-        let hash: Data?
+    /// sync, the far end of a link or path request, the sender of an inbound message. A propagated
+    /// send (`.sendViaPropagation`, `.sendMessage` with the fallback) reads two: its recipient's key
+    /// and the propagation node's stamp cost and transfer limit. Empty for every other action; our
+    /// own destinations are never listed.
+    ///
+    /// "The propagation node" is `pendingPropagationNode`: a node change the gate holds counts as
+    /// made, so a sync or a propagated copy sent after it waits for that node's rows and runs after
+    /// the change (it is queued behind the held change), not against the node being replaced.
+    static func loadDependencies(of action: Action, in state: State) -> [Data] {
+        let hashes: [Data?]
         switch action {
-        case let .send(destinationHash, _, _, _): hash = destinationHash
-        case let .sendMessage(message, _): hash = message.destinationHash
-        case let .sendViaPropagation(destinationHash, _, _): hash = destinationHash
-        case let .setPropagationNode(destinationHash): hash = destinationHash
-        case .syncFromPropagationNode: hash = state.router.outboundPropagationNode
-        case let .endpoint(.send(destinationHash, _, _)): hash = destinationHash
-        case let .endpoint(.openLink(destinationHash)): hash = destinationHash
-        case let .endpoint(.openOwnedLink(destinationHash, _)): hash = destinationHash
-        case let .endpoint(.requestPath(destinationHash)): hash = destinationHash
-        case let .endpoint(.requestPathOn(_, destinationHash)): hash = destinationHash
-        case let .endpoint(.transport(.send(destinationHash, _, _))): hash = destinationHash
-        case let .endpoint(.transport(.requestPath(destinationHash))): hash = destinationHash
-        case let .endpoint(.transport(.requestPathOn(_, destinationHash))): hash = destinationHash
-        case let .router(.send(message, _)): hash = message.destinationHash
-        case let .router(routerAction): hash = LXMFRouter.sender(of: routerAction)
-        default: hash = nil
+        case let .send(destinationHash, _, _, _): hashes = [destinationHash]
+        case let .sendMessage(message, fallbackToPropagation):
+            hashes = fallbackToPropagation ? [message.destinationHash, pendingPropagationNode(state)]
+                                           : [message.destinationHash]
+        case let .sendViaPropagation(destinationHash, _, _):
+            hashes = [destinationHash, pendingPropagationNode(state)]
+        case let .setPropagationNode(destinationHash): hashes = [destinationHash]
+        case .syncFromPropagationNode: hashes = [pendingPropagationNode(state)]
+        case let .endpoint(.send(destinationHash, _, _)): hashes = [destinationHash]
+        case let .endpoint(.openLink(destinationHash)): hashes = [destinationHash]
+        case let .endpoint(.openOwnedLink(destinationHash, _)): hashes = [destinationHash]
+        case let .endpoint(.requestPath(destinationHash)): hashes = [destinationHash]
+        case let .endpoint(.requestPathOn(_, destinationHash)): hashes = [destinationHash]
+        case let .endpoint(.transport(.send(destinationHash, _, _))): hashes = [destinationHash]
+        case let .endpoint(.transport(.requestPath(destinationHash))): hashes = [destinationHash]
+        case let .endpoint(.transport(.requestPathOn(_, destinationHash))): hashes = [destinationHash]
+        case let .router(.send(message, _)): hashes = [message.destinationHash]
+        case let .router(routerAction): hashes = [LXMFRouter.sender(of: routerAction)]
+        default: hashes = []
         }
-        guard let hash, state.endpoint.transport.localDestinations[hash] == nil else { return nil }
-        return hash
+        return hashes.compactMap { hash in
+            guard let hash, state.endpoint.transport.localDestinations[hash] == nil else { return nil }
+            return hash
+        }
+    }
+
+    /// The propagation node work sent now is for: the node of a `.setPropagationNode` that
+    /// `LoadGate` holds, else the router's. With more than one change held (each for a node not yet
+    /// loaded), the one released last (highest hash, `LoadGate.release`'s order) is taken.
+    static func pendingPropagationNode(_ state: State) -> Data? {
+        var held: Data?
+        for (destination, queue) in state.heldForLoad {
+            guard queue.contains(where: { if case .setPropagationNode = $0 { return true }; return false }) else { continue }
+            if held.map({ $0.lexicographicallyPrecedes(destination) }) ?? true { held = destination }
+        }
+        return held ?? state.router.outboundPropagationNode
     }
 
     /// `.cancelOutbound`'s test for a message still in its stamp search (or waiting for its

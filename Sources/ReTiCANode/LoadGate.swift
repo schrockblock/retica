@@ -4,7 +4,7 @@ import ReTiCA
 import ReTiCATransport
 
 /// Decide after the load. Wraps `LXMFNode`'s reducer: an action whose decision reads a destination's
-/// rows (`LXMFNode.loadDependency`) runs only once those rows are in state.
+/// rows (`LXMFNode.loadDependencies`) runs only once those rows are in state.
 ///
 /// In normal mode (and during the full-table load) a destination's rows are in state only once it is
 /// in the working set and its load has returned (`Transport.State.rowsLoaded(for:)`). Deciding before
@@ -15,9 +15,17 @@ import ReTiCATransport
 /// inside the reduce of that `.destinationsLoaded`, after the node has applied the loaded rows.
 ///
 /// - A queue that exists takes every later action for its destination, so order is kept.
+/// - A propagation-node change that is held counts as made (`LXMFNode.pendingPropagationNode`): a
+///   sync or propagated send after it is queued behind it and waits for the new node's rows, and
+///   when the change is released the router takes it before the work behind it runs.
 /// - In full-table mode with no load running every destination's rows are loaded: nothing is held.
 /// - At most `LXMFNode.heldInboundLimit` inbound messages are held; one more goes to the node at
-///   once, as it would without the gate. Nothing is dropped.
+///   once, as it would without the gate. Nothing is dropped. Such a message can overtake its own
+///   sender's held ones, and is delivered unvalidated when that sender is unknown to state.
+/// - The sender of an inbound message joins the working set (and stays in it for the session)
+///   whether or not the message proves to be from them: the source hash is read before any
+///   signature is checked, so a forged source joins too. The cost is one row load per forged
+///   sender; the set is not shrunk during a session.
 /// - A held path request is dropped when the load brought a usable path (`reachableLearned`): the
 ///   destination needs no network request.
 /// - `.cancelOutbound` for a held send removes the send and reports the cancel at once (`cancelHeld`).
@@ -41,13 +49,17 @@ struct LoadGate<Base: Reducer<LXMFNode.State, LXMFNode.Action>>: Reducer {
         if case let .cancelOutbound(messageHash) = action, !state.heldForLoad.isEmpty {
             return cancelHeld(&state, messageHash: messageHash, cancel: action)
         }
-        guard let hash = LXMFNode.loadDependency(of: action, in: state) else {
+        // An action that reads two destinations (a propagated send: recipient and node) joins the
+        // first one with a queue, so it keeps its place behind earlier work for it (a held node
+        // change above all), else the first not loaded. Released, it passes through the gate again
+        // (`release`), so it waits there for the other one if that is still unloaded.
+        let dependencies = LXMFNode.loadDependencies(of: action, in: state)
+        guard let hash = dependencies.first(where: { state.heldForLoad[$0] != nil })
+                ?? dependencies.first(where: { !state.endpoint.transport.rowsLoaded(for: $0) })
+        else {
             return base.reduce(into: &state, action: action)
         }
         let queued = state.heldForLoad[hash] != nil
-        guard queued || !state.endpoint.transport.rowsLoaded(for: hash) else {
-            return base.reduce(into: &state, action: action)
-        }
         if Self.isInbound(action), Self.heldInboundCount(state) >= LXMFNode.heldInboundLimit {
             return base.reduce(into: &state, action: action)
         }
@@ -117,7 +129,15 @@ struct LoadGate<Base: Reducer<LXMFNode.State, LXMFNode.Action>>: Reducer {
             state.heldForLoad = held
             for action in queue {
                 if Self.isPathRequest(action), state.endpoint.transport.reachableLearned(hash) != nil { continue }
-                effects.append(base.reduce(into: &state, action: action))
+                // Through the gate again: an action reading a second destination still unloaded
+                // (a propagated send's node) waits for it now.
+                effects.append(reduce(into: &state, action: action))
+                // The node change reaches the router through an effect, after this reduce, but the
+                // work released after it here (a propagated send) reads the router's node now: the
+                // router takes the change at once. The effect's copy then finds it made (a no-op).
+                if case let .setPropagationNode(node) = action {
+                    effects.append(base.reduce(into: &state, action: .router(.setOutboundPropagationNode(node))))
+                }
             }
         }
         return .merge(effects)
