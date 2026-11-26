@@ -42,6 +42,28 @@ private let staleLANShortMessage = """
     withKnownIssue(Comment(rawValue: staleLANShortMessage)) { body() } when: { size == .tiny }
 }
 
+/// IS-1, its push manifestation (the user's reported bug): what the person sees, and why (see the
+/// Task 3 report). Comes off when the fix for stale LAN paths lands.
+private let staleLANToSleepingPhone = """
+    IS-1 (push): a short message to bob, whose phone is asleep (off the LAN, hub socket closed, \
+    the hub holding his dormant slot), never reaches the hub, so nothing is pushed; it is only \
+    stored on the node (at 20 s), and bob sees nothing when he opens the app; alice's opportunistic \
+    retry resends on the LAN route it holds and asks for no path while knownPaths holds bob \
+    (LXMFRouter.swift:1147-1155), Transport sends each copy into the departed LAN peer \
+    (Transport.swift:1307) or, once the peer is evicted, fails it .interfaceUnavailable \
+    (Transport.swift:1275-1278), and nothing consumes that .sendFailed (TransportEndpoint.swift:710-711); \
+    ReTiCA never removes a route whose interface went (Transport.swift:1411-1427), where reference RNS \
+    culls it within 5 s (Transport.py:1141-1144, tables_cull_interval :345) and LXMF's next retry, \
+    finding no path, asks for one (LXMRouter.py:3113-3118), or drops and rediscovers a path two \
+    attempts failed on (:3120-3135), and the hub's answer routes the message to the push interface
+    """
+
+/// One expectation of the reported-bug scenario's `.tiny` case, wrapped as IS-1 (push). Each gets its
+/// own wrapper, so a fix that makes any one pass fails the test instead of hiding behind the others.
+@MainActor private func expectStaleToSleeping(_ body: () -> Void) {
+    withKnownIssue(Comment(rawValue: staleLANToSleepingPhone)) { body() }
+}
+
 @Suite(.timeLimit(.minutes(20))) @MainActor struct InterfaceSwitchingTests {
 
     /// The production network with both clients on the LAN and the uplink, quiet.
@@ -404,6 +426,156 @@ private let staleLANShortMessage = """
         #expect(early == requests, "none after the first 4 minutes")
         #expect(alice.outcomes(of: hash) == [.acceptedByPropagationNode(hash)])
         await world.shutDown()
+    }
+
+    // MARK: The reported bug: a sleeping phone whose LAN path is stale
+
+    /// The user's report: alice on a Mac (stays awake and on both media) sends to bob's phone, which
+    /// has gone to sleep. Bob was on the LAN, so that is where alice's route to him is. Asleep, his
+    /// phone is off the LAN and its hub socket is closed; the hub keeps his dormant interface and
+    /// pushes what it is given for him. The message must reach the hub, which pushes it; bob opens
+    /// the app, the pushed packet is handed in, and alice is told it was delivered. A message too
+    /// long for one packet cannot be pushed (it needs a link), so it is stored on the node and bob
+    /// collects it when he returns.
+    ///
+    /// `asleep`: `.justNow` sends while alice's AutoInterface still holds bob as a LAN peer (it
+    /// evicts him 22-26 s after he left; the peer's interface stays UP until then). Neither side
+    /// is told anything. `.longEnoughToBeEvicted` sends a minute later, when the peer is gone and
+    /// alice's route to bob is stranded on an interface that no longer exists.
+    ///
+    /// The harness stands for the hub this way. `pushedPackets(for:)` is what the relay wrote for
+    /// bob while he was unreachable. The relay is never told that bob's socket closed, so it still
+    /// routes to bob's slot, as the push hub routes to his dormant interface. In rns-push
+    /// (`rns_push/`, branch `rns-1.6`, b841395):
+    /// - a bound client's closed connection goes dormant and stays attached to Transport
+    ///   (interface.py:161-172, :176-202);
+    /// - the hub keeps a 1-hop path through it (`ensure_push_path`, interface.py:102-140), re-pinned
+    ///   every 10 s (`repin_paths`, :562-570);
+    /// - what Transport hands the dormant interface for the bound destination, if it is DATA or
+    ///   LINKREQUEST, is queued as a push, LINKREQUEST silent (`process_outgoing`, interface.py:217-226;
+    ///   `PUSHABLE_TYPES` :23);
+    /// - the dispatcher sends it if the destination is registered and under its rate limit
+    ///   (dispatcher.py:156-171).
+    /// So a DATA packet for bob that reaches the hub is a push. rns-push 825f58a (re-pin a bound
+    /// client's path when any interface leaves Transport) is the hub-side twin of this bug, for the
+    /// hub's own LAN peer of the phone. It does not bear on this scenario: here the packet never
+    /// leaves alice for the hub.
+    ///
+    /// `.tiny` is wrapped as IS-1 (see `staleLANToSleepingPhone`), each expectation on its own. The
+    /// wrappers come off when the fix for stale LAN paths lands (Task 0 found none on any branch,
+    /// 2026-11-26).
+    @Test(arguments: [MessageSize.tiny, .resource], SleepingPhone.allCases)
+    func aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushed(size: MessageSize, asleep: SleepingPhone) async throws {
+        let (world, net) = await network()
+        let (alice, bob, node, relay) = (net.alice, net.bob, net.node, net.relay)
+        try #require(world.routeMedium(from: alice, to: bob) == .lan)
+
+        // Bob's phone goes to sleep.
+        world.leaveLAN(bob)
+        await bob.background()
+        try #require(bob.store.state.endpoint.transport.interfaces[bob.relaySlotID] == nil, "bob's hub socket is closed")
+        if asleep == .longEnoughToBeEvicted {
+            await world.advance(seconds: 60, step: 5)
+            try #require(autoInterfaces(of: alice) == 0, "alice evicted bob's LAN peer")
+        } else {
+            try #require(autoInterfaces(of: alice) == 1, "alice still holds bob's LAN peer")
+        }
+        try #require(world.routeMedium(from: alice, to: bob) == .lan, "alice's route to bob is still the LAN's")
+        try #require(relay.store.state.learned[bob.address]?.interfaceID == bob.slotAtRelay,
+                     "the hub still routes to bob's (dormant) slot")
+
+        let start = world.elapsed
+        let text = alice.text(size, to: bob)
+        let hash = await alice.send(text, to: bob, fallbackToPropagation: true)
+
+        switch size {
+        case .tiny:
+            let pushedInTime = await world.advance(upTo: 120, until: { !world.pushedPackets(for: bob).isEmpty })
+            let took = pushedInTime ? world.elapsed - start : nil
+            print("MEASURE asleep \(size) \(asleep) pushed after \(seconds(took)) hubWrites \(world.packetsWrittenToHub(by: alice, to: bob.address, since: start)) pathRequests \(world.pathRequestsSent(by: alice, for: bob.address, since: start)) knownPath \(alice.store.state.router.knownPaths.contains(bob.address)) outcomes \(alice.outcomes(of: hash))")
+            // The bound is what reference RNS/LXMF meets (derived in the Task 2 report, fix round 1):
+            // `.justNow`: ≤ 31 s. Its copies at 0 s and about 12 s (`DELIVERY_RETRY_WAIT` 10 s,
+            // LXMRouter.py:39, on the next 4 s pass, `PROCESSING_INTERVAL` :38) go on the LAN path it
+            // still holds (AutoInterface `PEERING_TIMEOUT` 22 s, AutoInterface.py:61). At the 3rd
+            // attempt, about 24 s, it drops and rediscovers a path two attempts failed on
+            // (:3120-3135), or, once the peer is evicted and the path culled (5 s,
+            // Transport.py:1141-1144, :345), asks for one (:3113-3118). The hub answers from its
+            // standing path, and the next pass sends (`attempt_due`, :2014). About 28 s.
+            // `.longEnoughToBeEvicted`: ≤ 5 s. The path was culled 5 s after the eviction, so at the
+            // send reference has none, asks at once (LXMRouter.py:2105-2108) and sends on the next
+            // 4 s pass after the answer.
+            let bound: Duration = asleep == .justNow ? .seconds(31) : .seconds(5)
+            expectStaleToSleeping { #expect(world.pushedPackets(for: bob).count >= 1, "the hub pushed it") }
+            expectStaleToSleeping { #expect((took ?? .seconds(9999)) <= bound) }
+
+            // Bob opens the app: the pushed packets are handed in as his hub socket comes back.
+            await bob.foreground(injecting: world.pushedPackets(for: bob, includingLinkRequests: true))
+            await world.advance(upTo: 30, until: { alice.outcomes(of: hash).isConfirmed(hash) })
+            print("MEASURE asleep \(size) \(asleep) after foreground inbox \(bob.inbox.count) outcomes \(alice.outcomes(of: hash))")
+            expectStaleToSleeping { #expect(bob.inbox.count == 1, "bob sees it when he opens the app") }
+            expectStaleToSleeping { #expect(alice.outcomes(of: hash).isConfirmed(hash), "alice is told it was delivered") }
+
+            await world.advance(seconds: 90, step: 5)
+            expectStaleToSleeping { #expect(bob.inbox.count == 1, "once") }
+            #expect(!alice.outcomes(of: hash).contains(.failed(hash)))
+
+        default:
+            let decided = await world.advance(upTo: 120, until: { !alice.outcomes(of: hash).isEmpty })
+            let took = decided ? world.elapsed - start : nil
+            print("MEASURE asleep \(size) \(asleep) outcome after \(seconds(took)) outcomes \(alice.outcomes(of: hash)) stored \(node.storedCount) pushed \(world.pushedPackets(for: bob).count) pushedWithLinkRequests \(world.pushedPackets(for: bob, includingLinkRequests: true).count)")
+            #expect(alice.outcomes(of: hash) == [.acceptedByPropagationNode(hash)])
+            #expect(node.storedCount == 1, "stored on the node once")
+            #expect(world.pushedPackets(for: bob).isEmpty, "nothing of it can be pushed as a packet")
+            #expect(!world.pushedPackets(for: bob, includingLinkRequests: true).isEmpty,
+                    "alice's link requests reached the hub: the route left the stale LAN path")
+            // 30 s in both: the hand-off to the node comes at the 3rd attempt
+            // (`LXMFDelivery.propagationFallbackAfterAttempts`, 3), after two link establishment
+            // timeouts (`LinkTiming.defaultEstablishmentTimeout`, 15 s, LinkTiming.swift:14).
+            // `.justNow`: links 1 and 2 go into the LAN peer that is still registered. The hub's
+            // answer to the path request after the first keeps the LAN route
+            // (Transport.swift:1804-1808); after the eviction, the next answer re-homes the
+            // stranded route onto the hub, and the 3rd link request (30 s) is the one the hub
+            // pushes. `.longEnoughToBeEvicted`: the stale-route gate fails the first link at once,
+            // the hub's answer re-homes the route, and all three link requests (0, 15, 30 s) go to
+            // the hub, which pushes them silently; nobody answers.
+            #expect((took ?? .seconds(9999)) <= .seconds(30))
+
+            // Bob opens the app as soon as the message is stored (the pushed link requests are
+            // handed in too) and syncs.
+            await bob.foreground(injecting: world.pushedPackets(for: bob, includingLinkRequests: true))
+            await bob.sync()
+            await world.advance(upTo: 300, until: { bob.inbox.count >= 1 })
+            print("MEASURE asleep \(size) \(asleep) collected at \(seconds(world.elapsed - start)) outcomes \(alice.outcomes(of: hash))")
+            #expect(bob.inbox == [Received(content: text, from: alice.address, validated: true, method: .propagated)],
+                    "bob collects it from the node")
+
+            await world.advance(seconds: 90, step: 5)
+            print("MEASURE asleep \(size) \(asleep) 90 s later inbox \(bob.inbox.map(\.method)) served \(node.servedCount) outcomes \(alice.outcomes(of: hash)) linksToBobsDestination \(bob.store.state.endpoint.linkPlane.links.filter { $0.destinationHash == bob.address }.count)")
+            #expect(bob.inbox.count == 1, "once")
+            #expect(node.servedCount == 1, "collected from the node once")
+            #expect(node.storedCount == 1)
+            // Alice's delivery copy still has attempts left when bob returns (a later link reaches
+            // him over the hub), so she is also told `.confirmed`: the two-successes
+            // contract in the header (LXMFNode.swift:574-582). Bob still sees it once.
+            #expect(alice.outcomes(of: hash).contains(.acceptedByPropagationNode(hash)))
+            #expect(!alice.outcomes(of: hash).contains(.failed(hash)), "never failed")
+        }
+        await world.shutDown()
+    }
+}
+
+/// How long bob's phone has been asleep when alice sends.
+enum SleepingPhone: CaseIterable, Sendable, CustomTestStringConvertible {
+    /// Alice sends at once: her AutoInterface still holds bob as a LAN peer (evicted 22-26 s later).
+    case justNow
+    /// Alice sends a minute later: she has evicted bob's LAN peer, so her route to him is stranded.
+    case longEnoughToBeEvicted
+
+    var testDescription: String {
+        switch self {
+        case .justNow: "justNow"
+        case .longEnoughToBeEvicted: "longEnoughToBeEvicted"
+        }
     }
 }
 
