@@ -42,13 +42,23 @@ private let staleLANShortMessage = """
     withKnownIssue(Comment(rawValue: staleLANShortMessage)) { body() } when: { size == .tiny }
 }
 
-/// IS-1, its push manifestation (the user's reported bug): what the person sees, and why (see the
-/// Task 3 report). Comes off when the fix for stale LAN paths lands.
+/// IS-1, its push manifestation (the user's reported bug): what is lost, and why (see the Task 3
+/// report). Comes off when the fix for stale LAN paths lands.
+///
+/// What it costs, narrowed to the evidence: the packet itself is never pushed, and alice is never
+/// shown "delivered". The message still reaches bob through the node copy stored at 20 s:
+/// ReTiCAMsgr syncs from the propagation node on every hub (TCP-client) connect, so on opening
+/// the app (AppFeature.swift:2021-2026, :343, app abfea3a); and rns-push sends a "propagated
+/// arrival" push if its `propagation_store` watcher watches that node's lxmd store
+/// (interface.py:397-399, store_watch.py:11-12, dispatcher.py:71-74, :91-92, :147-151), which is
+/// unverified for the deployed hub. Neither is modelled here: `foreground(injecting:)` does not
+/// sync, so bob's empty inbox after opening the app is partly the harness.
 private let staleLANToSleepingPhone = """
     IS-1 (push): a short message to bob, whose phone is asleep (off the LAN, hub socket closed, \
-    the hub holding his dormant slot), never reaches the hub, so nothing is pushed; it is only \
-    stored on the node (at 20 s), and bob sees nothing when he opens the app; alice's opportunistic \
-    retry resends on the LAN route it holds and asks for no path while knownPaths holds bob \
+    the hub holding his dormant slot), never reaches the hub, so the packet is never pushed and \
+    alice is never told it was delivered; it falls back to the node (stored at 20 s), from which \
+    bob gets it on his next sync or a propagated-arrival push if the hub watches that node \
+    (neither modelled here); alice's opportunistic retry resends on the LAN route it holds and asks for no path while knownPaths holds bob \
     (LXMFRouter.swift:1147-1155), Transport sends each copy into the departed LAN peer \
     (Transport.swift:1307) or, once the peer is evicted, fails it .interfaceUnavailable \
     (Transport.swift:1275-1278), and nothing consumes that .sendFailed (TransportEndpoint.swift:710-711); \
@@ -512,7 +522,7 @@ private let staleLANToSleepingPhone = """
             await bob.foreground(injecting: world.pushedPackets(for: bob, includingLinkRequests: true))
             await world.advance(upTo: 30, until: { alice.outcomes(of: hash).isConfirmed(hash) })
             print("MEASURE asleep \(size) \(asleep) after foreground inbox \(bob.inbox.count) outcomes \(alice.outcomes(of: hash))")
-            expectStaleToSleeping { #expect(bob.inbox.count == 1, "bob sees it when he opens the app") }
+            expectStaleToSleeping { #expect(bob.inbox.count == 1, "the pushed packet delivers it") }
             expectStaleToSleeping { #expect(alice.outcomes(of: hash).isConfirmed(hash), "alice is told it was delivered") }
 
             await world.advance(seconds: 90, step: 5)
@@ -537,7 +547,8 @@ private let staleLANToSleepingPhone = """
             // stranded route onto the hub, and the 3rd link request (30 s) is the one the hub
             // pushes. `.longEnoughToBeEvicted`: the stale-route gate fails the first link at once,
             // the hub's answer re-homes the route, and all three link requests (0, 15, 30 s) go to
-            // the hub, which pushes them silently; nobody answers.
+            // the hub, which pushes them silently; nobody answers (a pushed LINKREQUEST is reported
+            // and not acted on, by design: lib dbf878c).
             #expect((took ?? .seconds(9999)) <= .seconds(30))
 
             // Bob opens the app as soon as the message is stored (the pushed link requests are
