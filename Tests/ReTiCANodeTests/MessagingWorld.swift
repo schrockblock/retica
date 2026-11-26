@@ -10,32 +10,74 @@ import ComposableArchitecture
 // MARK: - A small simulated network of real nodes
 //
 // Support for `MessagingIntegrationTests` and `AnnounceAndPathIntegrationTests`. Each node is a REAL
-// `LXMFNode`, `LXMFServiceNode` or relaying `TransportEndpoint` store; only the sockets are
-// replaced. Everything a node writes is carried to the other nodes by the world, so a test never
-// bridges a frame by hand and never names an internal action: it drives a node the way the host
-// app does and reads back what the host app would be told.
+// `LXMFNode`, `LXMFServiceNode` or relaying `TransportEndpoint` store; only the sockets, radios and
+// adapters are replaced. Everything a node writes is carried to the other nodes by the world, so a
+// test never bridges a frame by hand and never names an internal action: it drives a node the way
+// the host app does and reads back what the host app would be told.
 //
-// Three media, and a node may sit on any of them:
+// Every interface kind ReTiCA has is a medium, and a node may sit on any set of them. Each runs the
+// library's REAL endpoint and interface reducer for that kind; only the driver under it (socket,
+// radio, adapter) is the world's.
 //  - `.hub`: a shared TCP segment. Every node on it hears every other directly; nothing relays.
 //  - `.uplink`: a TCP connection to the world's relay (`MessagingWorld.relay`), a real transport
 //    node. Nodes on uplinks reach each other only THROUGH it: it rebroadcasts their announces,
 //    answers path requests from what it has heard, and forwards their packets and links.
 //  - `.lan`: AutoInterface. Multicast discovery reaches every node on the LAN, unicast reaches the
 //    node holding that link-local address.
+//  - `.tcpServer`: a node's TCP listener (`TCPServerEndpoint` over a world `TCPListener`) and the
+//    nodes that dial it (`messenger(_:on:dialing:)`, a `TCPEndpoint` slot `tcp:<listener>`). A dial
+//    is accepted while the listener listens and both are on the medium, refused otherwise.
+//  - `.ble`: `BLEEndpoint` / `BLEInterface` over a world BLE adapter. Every node on BLE that is in
+//    range is reported discovered (at most once per 5 s per peer, as the FCB adapter's scan does);
+//    the real interface reads the identity, opens a GATT channel (the peer sees an inbound channel
+//    and the handshake write), fragments at MTU 185 and resolves duplicate channels itself.
+//  - `.meshtastic(preset:)`, `.rnode`, `.meshCore`: one shared channel each (a Meshtastic preset is
+//    a channel of its own): everything a node puts on the air is heard by every other node on that
+//    channel that is in range. The real interfaces fragment and pace on the world's clock:
+//    Meshtastic one 200-byte fragment per preset delay (0.4-15 s), MeshCore 148-byte fragments at
+//    least 2.5 s apart (at most 473 bit/s, `WorldRadio.meshCoreParams`). An RNode carries whole
+//    packets; the world's RNode holds each for its airtime at the params' bitrate (3 125 bit/s)
+//    before it is heard and before the next goes out (stop-and-wait).
 //
-// Faults: `unplug`/`plug` a node, or `loseNextFrames(from:)`. Per medium: `leaveLAN`/`rejoinLAN`
-// take one node off the LAN while its TCP sockets stay up, `dropUplink(of:redialable:)` fails its
-// hub socket while the LAN stays up, `stopLAN` stops a node's AutoInterface (the node IS told: its
-// LAN peers go down at once), `flapLAN` takes a node off the LAN and back on a fixed period.
+// Faults: `unplug`/`plug` a node (every medium at once), or `loseNextFrames(from:)` (TCP only). On
+// every medium the same three (see "Faults on every medium" below): `take`/`putBack` (the interface
+// goes down and the node is told), `silence`/`restore` (out of reach, the interface stays up),
+// `flap`. `changeNetwork` is the Wi-Fi to cellular change under an uplink. The older names remain:
+// `leaveLAN`/`rejoinLAN` = silence/restore on `.lan`, `stopLAN` = take off `.lan`, `flapLAN` =
+// flap on `.lan`, `dropUplink(of:redialable:)` fails the hub socket (the client redials if built
+// with `reconnectingUplinks`).
+//
+// What the TCP model does not do: a socket never notices on its own that its peer is gone (only
+// `changeNetwork` models the keepalive giving up), so `silence` on TCP lasts for ever; the relay's
+// end of an uplink is never told of a drop; a refused dial is refused at once (a dial into a silent
+// network would wait out its 15 s connect timeout); `DialRoute` (Wi-Fi versus cellular dials) is not
+// modelled.
 //
 // What the LAN model does not do: there is ONE LAN segment, and every node on it hears every other
-// (no partial reachability between three nodes: A hears B and B hears C but A does not hear C);
-// no Wi-Fi to cellular change (a node's addresses never change, nothing re-dials on another
-// network); and `leaveLAN` raises NO interface-down event at the node. The node's AutoInterface
-// stays up and learns the peer is gone only as production does, by the peer's discovery packets
-// stopping (peering timeout 22 s, found by a 4 s job, so 22-26 s later).
+// (no partial reachability between three nodes: A hears B and B hears C but A does not hear C); a
+// node's addresses never change (`changeNetwork` takes it off the LAN, no more); and `leaveLAN`
+// raises NO interface-down event at the node. The node's AutoInterface stays up and learns the peer
+// is gone only as production does, by the peer's discovery packets stopping (peering timeout 22 s,
+// found by a 4 s job, so 22-26 s later).
+//
+// What the BLE model does not do: L2CAP (every node is GATT-only, `l2capEnabled: false`), throughput
+// or write back-pressure (fragments arrive at once), and the link-layer supervision timeout. Out of
+// range (`silence`) a real link drops within seconds and the channel closes; here a silenced
+// channel stays open for as long as the silence lasts, so `silence` on BLE stands only for a fade
+// shorter than that timeout. Use `take` for a peer that has really gone. The adapter's peer limit,
+// greylist and duplicate rule are the real interface's.
+//
+// What the radio model does not do: collisions, CSMA and duty-cycle limits (two nodes may transmit
+// at once and both are heard), packet loss short of `silence`, partial range (one node hears every
+// other on the channel), hops through other radios (no Meshtastic rebroadcast, no MeshCore repeater),
+// signal reports (RSSI/SNR nil), REQ retransmission (nothing is lost, so none is asked for),
+// MeshCore BIND (one channel, never rebound), and the radio's own LoRa airtime on Meshtastic and
+// MeshCore (their pacing is the interface's, which covers it). The RNode airtime is bitrate-only
+// (no preamble or header symbols).
+//
 // Restarts: `relaunch(_:restoring:)` ends a client's process and starts a new one with the same
-// identity, handing back whatever the test chooses of what the host had saved.
+// identity, handing back whatever the test chooses of what the host had saved. A relaunched node
+// keeps its radio ids, BLE token and listener (they are derived from its name).
 
 /// What the host app is told about a message.
 enum MessagingEvent: Equatable, Sendable {
@@ -64,7 +106,58 @@ struct Received: Equatable, Sendable {
     var method: LXMFRouter.DeliveryMethod
 }
 
-enum Medium: Hashable, Sendable { case hub, uplink, lan }
+enum Medium: Hashable, Sendable, CustomTestStringConvertible {
+    /// A shared TCP segment (every node a `TCPEndpoint` slot; nothing relays).
+    case hub
+    /// A TCP connection to the world's relay.
+    case uplink
+    /// AutoInterface.
+    case lan
+    /// TCP to a node's listener: the listening node runs `TCPServerEndpoint` (one `tcpserver:<conn>`
+    /// interface per accepted connection), the dialing node a `TCPEndpoint` slot `tcp:<listener>`.
+    case tcpServer
+    /// BLE (`BLEEndpoint` over a world BLE adapter): one `ble:<token>` interface per connected peer.
+    case ble
+    /// A Meshtastic radio on `preset` (`MeshtasticEndpoint`): one shared channel per preset.
+    case meshtastic(preset: MeshtasticPreset)
+    /// An RNode (`RNodeEndpoint`): one shared LoRa channel.
+    case rnode
+    /// A MeshCore radio (`MeshCoreEndpoint`): one shared channel.
+    case meshCore
+
+    /// Every kind of interface ReTiCA has, once each (Meshtastic on its fastest preset, so a case
+    /// costs least): what a test that must cover every medium runs over.
+    static let everyKind: [Medium] = [.hub, .uplink, .lan, .tcpServer, .ble, .meshtastic(preset: .shortTurbo),
+                                      .rnode, .meshCore]
+
+    /// The radio media: one shared channel each, paced on the virtual clock.
+    var isRadio: Bool {
+        switch self {
+        case .meshtastic, .rnode, .meshCore: true
+        case .hub, .uplink, .lan, .tcpServer, .ble: false
+        }
+    }
+
+    var testDescription: String {
+        switch self {
+        case .hub: "hub"
+        case .uplink: "uplink"
+        case .lan: "lan"
+        case .tcpServer: "tcpServer"
+        case .ble: "ble"
+        case let .meshtastic(preset): "meshtastic(\(preset))"
+        case .rnode: "rnode"
+        case .meshCore: "meshCore"
+        }
+    }
+}
+
+/// A Meshtastic modem preset, by its raw `Config.LoRaConfig.ModemPreset` value (the keys of
+/// `MeshtasticModemPreset.delayTable`).
+enum MeshtasticPreset: Int, Hashable, Sendable, CaseIterable {
+    case longFast = 0, longSlow = 1, mediumSlow = 3, mediumFast = 4, shortSlow = 5, shortFast = 6,
+         longModerate = 7, shortTurbo = 8
+}
 
 /// A message size named by the total `LXMessage.packed.count` it produces.
 enum MessageSize: Int, CaseIterable, Sendable, CustomTestStringConvertible {
@@ -160,6 +253,143 @@ private enum AutoDatagram: Sendable {
     case unicast(addr: String, port: UInt16, datagram: Data)
 }
 
+/// One node's radio of one kind, as its driver sees it: the sessions the interface started, and
+/// what it put on the air.
+private final class RadioLink<Event: Sendable>: Sendable {
+    /// What a started session reports at once: the radio finished its handshake.
+    let online: Event
+    /// What the radio reports when the phone loses it (`MessagingWorld.take`).
+    let offline: Event
+    private let sessions = LockIsolated<[AsyncStream<Event>.Continuation]>([])
+    /// While set the node is off this radio: a session it starts stays unconnected.
+    let taken = LockIsolated(false)
+    /// What the node sent, each frame with the virtual time it went on the air.
+    let out = LockIsolated<[(frame: Data, at: Duration)]>([])
+
+    init(online: Event, offline: Event) {
+        self.online = online
+        self.offline = offline
+    }
+
+    func start() -> AsyncStream<Event> {
+        let (stream, continuation) = AsyncStream<Event>.makeStream()
+        sessions.withValue { $0.append(continuation) }
+        if !taken.value { continuation.yield(online) }
+        return stream
+    }
+
+    func stop() { sessions.value.last?.finish() }
+
+    /// Hands the node's live session `event`. False when no session takes it.
+    @discardableResult
+    func deliver(_ event: Event) -> Bool {
+        guard let session = sessions.value.last, case .enqueued = session.yield(event) else { return false }
+        return true
+    }
+
+    func record(_ frame: Data, at: Duration) { out.withValue { $0.append((frame, at)) } }
+}
+
+/// A call the BLE interface made on its driver.
+private enum BLECall: Sendable {
+    case readIdentity(BLEPeerHandle)
+    case openChannel(BLEPeerHandle)
+    case send(BLEChannelID, [Data])
+    case close(BLEChannelID)
+    case stop
+}
+
+/// One node's BLE adapter, as its driver sees it.
+private final class BLELink: Sendable {
+    /// How every other node's adapter names this one (one handle per node, the same for all).
+    let handle: BLEPeerHandle
+    /// The 16-byte token the node serves and sends as its handshake.
+    let token: Data
+    private let sessions = LockIsolated<[AsyncStream<BLEDriverEvent>.Continuation]>([])
+    /// A session is running (started and not stopped).
+    let live = LockIsolated(false)
+    /// Every driver call, with the virtual time it was made.
+    let calls = LockIsolated<[(call: BLECall, at: Duration)]>([])
+
+    init(handle: BLEPeerHandle, token: Data) {
+        self.handle = handle
+        self.token = token
+    }
+
+    func start() -> AsyncStream<BLEDriverEvent> {
+        let (stream, continuation) = AsyncStream<BLEDriverEvent>.makeStream()
+        sessions.withValue { $0.append(continuation) }
+        live.setValue(true)
+        continuation.yield(.ready)
+        return stream
+    }
+
+    func stop(at: Duration) {
+        live.setValue(false)
+        record(.stop, at: at)
+        sessions.value.last?.finish()
+    }
+
+    @discardableResult
+    func deliver(_ event: BLEDriverEvent) -> Bool {
+        guard let session = sessions.value.last, case .enqueued = session.yield(event) else { return false }
+        return true
+    }
+
+    func record(_ call: BLECall, at: Duration) { calls.withValue { $0.append((call, at)) } }
+}
+
+/// One node's TCP listener, as its `TCPListener` dependency sees it.
+private final class ListenerLink: Sendable {
+    private let sessions = LockIsolated<[AsyncStream<TCPListenerEvent>.Continuation]>([])
+    /// Listening (started and not stopped).
+    let live = LockIsolated(false)
+    /// Framed bytes the node wrote to an accepted connection, with the virtual time.
+    let sends = LockIsolated<[(conn: TCPConnID, frame: Data, at: Duration)]>([])
+    let closes = LockIsolated<[TCPConnID]>([])
+    let stops = LockIsolated(0)
+
+    func listen() -> AsyncStream<TCPListenerEvent> {
+        let (stream, continuation) = AsyncStream<TCPListenerEvent>.makeStream()
+        sessions.withValue { $0.append(continuation) }
+        live.setValue(true)
+        continuation.yield(.started)
+        return stream
+    }
+
+    func stop() {
+        live.setValue(false)
+        stops.withValue { $0 += 1 }
+        sessions.value.last?.finish()
+    }
+
+    @discardableResult
+    func deliver(_ event: TCPListenerEvent) -> Bool {
+        guard let session = sessions.value.last, case .enqueued = session.yield(event) else { return false }
+        return true
+    }
+}
+
+/// The radio and BLE settings every node of the world uses.
+enum WorldRadio {
+    /// RNode LoRa settings: SF 8, 125 kHz, CR 4:5, 3 125 bit/s (`RNodeLoRaParams.bitrate`).
+    static let rnodeParams = RNodeLoRaParams(frequencyHz: 869_525_000, bandwidthHz: 125_000, txPowerDBm: 14,
+                                             spreadingFactor: 8, codingRate: 5)
+    /// MeshCore LoRa settings: SF 7, 250 kHz, CR 4:5, so the fragment delay is its 2.5 s floor and the
+    /// rate its 473 bit/s ceiling (`MeshCoreLinkPacing`).
+    static let meshCoreParams = MeshCoreLinkParams(spreadingFactor: 7, bandwidthHz: 250_000, codingRate: 5)
+    /// The GATT MTU every BLE channel opens with (an iPhone central's usual ATT MTU).
+    static let bleMTU = 185
+    /// The BLE adapter reports a peer it still sees advertising at most this often
+    /// (`FCBDriverAdapter.discoveryCooldown`).
+    static let bleDiscoveryCooldown: Duration = .seconds(5)
+
+    /// How long an RNode takes to put `bytes` on the air at `rnodeParams`.
+    static func rnodeAirtime(_ bytes: Int) -> Duration {
+        .nanoseconds(Int64(bytes) * 8 * 1_000_000_000 / Int64(rnodeParams.bitrate))
+    }
+}
+
 /// One mock TCP connection of one node.
 private final class Socket: Sendable {
     enum Role: Sendable, Equatable {
@@ -169,6 +399,8 @@ private final class Socket: Sendable {
         case uplink
         /// The relay's connection to the client of that name.
         case downlink(String)
+        /// A dialer's connection to the TCP listener of the node of that name (`.tcpServer`).
+        case listener(String)
     }
 
     static let port: UInt16 = 4242
@@ -178,6 +410,18 @@ private final class Socket: Sendable {
     let out = LockIsolated<[(frame: Data, at: Duration)]>([])
     /// Whether the connection is down: nothing written to it arrives, nothing reaches it.
     let down = LockIsolated(false)
+    /// A `.listener` socket's dials (true) and closes (false), in the order the node made them. The
+    /// world answers each dial when it carries it: accepted, or refused.
+    let dials = LockIsolated<[Bool]>([])
+
+    /// The medium this connection is part of.
+    var medium: Medium {
+        switch role {
+        case .segment: .hub
+        case .uplink, .downlink: .uplink
+        case .listener: .tcpServer
+        }
+    }
 
     private struct Channel {
         var stream: AsyncStream<TCPEvent>
@@ -199,7 +443,19 @@ private final class Socket: Sendable {
     /// The node dials. The first dial gets the stream the world has been feeding since launch; a
     /// redial (after a drop) gets a fresh connection, which is up as soon as it opens.
     func open() -> AsyncStream<TCPEvent> {
-        channel.withValue { channel in
+        if case .listener = role {
+            // A dial to a listener is answered by the world (`MessagingWorld.carryDials`): every
+            // dial gets a fresh connection, connected only once the listener accepts it.
+            return channel.withValue { channel in
+                let (stream, input) = AsyncStream<TCPEvent>.makeStream()
+                channel.stream = stream
+                channel.input = input
+                down.setValue(false)
+                dials.withValue { $0.append(true) }
+                return stream
+            }
+        }
+        return channel.withValue { channel in
             channel.opens += 1
             if channel.opens == 1 { return channel.stream }
             let (stream, input) = AsyncStream<TCPEvent>.makeStream()
@@ -209,6 +465,11 @@ private final class Socket: Sendable {
             down.setValue(false)
             return stream
         }
+    }
+
+    /// The node closed the connection (`TCPConnection.close`).
+    func close() {
+        if case .listener = role { dials.withValue { $0.append(false) } }
     }
 
     /// `TCPClientInterface.State.connectionKey` of the client that owns this socket.
@@ -247,21 +508,61 @@ final class NetworkPort {
     /// The next this-many link-packet proofs (`PROOF` packets with no context) this node writes are
     /// lost on the way (`MessagingWorld.loseNextPacketProofs`).
     fileprivate var packetProofsToLose = 0
-    /// While set, no LAN datagram leaves this node or reaches it (`MessagingWorld.leaveLAN`). Its
-    /// TCP sockets and its AutoInterface are untouched, and the node is told nothing.
-    fileprivate var offLAN = false
-    /// LAN datagrams delivered to this node, by the name of the node that sent them.
-    fileprivate var lanHeardFrom: [String: Int] = [:]
+    /// The node of this name whose TCP listener this node dials (`.tcpServer`); nil: it listens.
+    let dialsListener: String?
+    /// Media on which nothing leaves this node or reaches it (`MessagingWorld.silence`). Its
+    /// interfaces stay up and the node is told nothing.
+    fileprivate var silenced: Set<Medium> = []
+    /// Media this node was taken off (`MessagingWorld.take`): its interfaces there reported down.
+    fileprivate var taken: Set<Medium> = []
+    /// What reached this node on each medium, by the name of the node that sent it: frames on TCP,
+    /// datagrams on the LAN, packets' fragments on BLE, frames on a radio.
+    fileprivate var heard: [Medium: [String: Int]] = [:]
+    /// Radio frames already carried, by medium.
+    fileprivate var radioCarried: [Medium: Int] = [:]
+    /// BLE driver calls already carried.
+    fileprivate var bleCarried = 0
+    /// TCP-listener sends, closes and stops already carried.
+    fileprivate var listenerSendsCarried = 0
+    fileprivate var listenerClosesCarried = 0
+    fileprivate var listenerStopsCarried = 0
+    /// Dials and closes already carried, by `.listener` socket key.
+    fileprivate var dialsCarried: [String: Int] = [:]
+    /// `changeNetwork`: when (virtual time since the world began) the uplink socket's keepalive
+    /// gives up and the node is told it dropped.
+    fileprivate var uplinkDiesAt: Duration?
 
-    fileprivate init(name: String, media: Set<Medium>, uplinkTo: String, isRelay: Bool, wiring: Wiring) {
+    /// While set, no LAN datagram leaves this node or reaches it (`MessagingWorld.leaveLAN`).
+    fileprivate var offLAN: Bool { silenced.contains(.lan) }
+
+    fileprivate init(name: String, media: Set<Medium>, uplinkTo: String, isRelay: Bool, dialsListener: String?,
+                     wiring: Wiring) {
         self.name = name
         self.media = media
         self.uplinkTo = uplinkTo
         self.isRelay = isRelay
+        self.dialsListener = dialsListener
         self.wiring = wiring
     }
 
     fileprivate var reachable: Bool { online && plugged }
+
+    /// Whether this node can hear and be heard on `medium` now.
+    fileprivate func onAir(_ medium: Medium) -> Bool {
+        reachable && media.contains(medium) && !silenced.contains(medium) && !taken.contains(medium)
+    }
+
+    /// Whether this node runs a TCP listener.
+    fileprivate var listens: Bool { media.contains(.tcpServer) && dialsListener == nil }
+
+    /// Its Meshtastic medium, if it has one.
+    fileprivate var meshtasticMedium: Medium? {
+        media.first { if case .meshtastic = $0 { true } else { false } }
+    }
+
+    fileprivate func noteHeard(on medium: Medium, from sender: String) {
+        heard[medium, default: [:]][sender, default: 0] += 1
+    }
 }
 
 /// The mock sockets of one node. Sendable, so the dependency closures can hold it.
@@ -279,8 +580,54 @@ private struct Wiring: Sendable {
     let reconnectOnDrop: Bool
     /// Draws made so far by every node of the world, for `randomBytes`.
     let draws: LockIsolated<UInt64>
+    /// The node's radios, BLE adapter and TCP listener. Each exists for every node; only the slots
+    /// its media give it ever use them.
+    let mesh: RadioLink<MeshtasticDriverEvent>
+    let core: RadioLink<MeshCoreDriverEvent>
+    let rnode: RadioLink<RNodeDriverEvent>
+    let ble: BLELink
+    let listener: ListenerLink
+    /// The node's radio (one per device: the Meshtastic, MeshCore and RNode slots all use it).
+    let radioID: UUID
+    /// Its Meshtastic node number and MeshCore key prefix.
+    let meshNodeNum: UInt32
+    let corePrefix: Data
+    let corePacketID: UInt16
 
     var linkLocal: String { nic.linkLocals[0] }
+
+    /// Ids, keys and tokens for the node named `name`, derived from the name so a relaunched node
+    /// (same device) keeps them.
+    init(name: String, sockets: [String: Socket], nic: AutoNIC, preset: MeshtasticPreset?, clock: TestClock<Duration>,
+         epoch: TestClock<Duration>.Instant, reconnectOnDrop: Bool, draws: LockIsolated<UInt64>) {
+        self.sockets = sockets
+        self.nic = nic
+        self.clock = clock
+        self.epoch = epoch
+        self.reconnectOnDrop = reconnectOnDrop
+        self.draws = draws
+        let seed = Data(SHA256.hash(data: Data("node:\(name)".utf8)))
+        func uuid(_ bytes: Data) -> UUID {
+            let b = Array(bytes.prefix(16))
+            return UUID(uuid: (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                               b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]))
+        }
+        radioID = uuid(seed)
+        meshNodeNum = seed.dropFirst(16).prefix(4).reduce(0) { $0 << 8 | UInt32($1) }
+        corePrefix = Data(seed.dropFirst(20).prefix(4))
+        corePacketID = seed.dropFirst(24).prefix(2).reduce(0) { $0 << 8 | UInt16($1) }
+        let bleSeed = Data(SHA256.hash(data: Data("ble:\(name)".utf8)))
+        ble = BLELink(handle: BLEPeerHandle(id: uuid(bleSeed)), token: Data(bleSeed.dropFirst(16).prefix(16)))
+        listener = ListenerLink()
+        mesh = RadioLink(online: .connected(myNodeNum: meshNodeNum, modemPreset: preset?.rawValue),
+                         offline: .disconnected(reason: "radio link lost"))
+        core = RadioLink(online: .connected(selfPrefix: corePrefix, publicKey: corePrefix + Data(seed.prefix(28)),
+                                            params: WorldRadio.meshCoreParams),
+                         offline: .disconnected(reason: "radio link lost"))
+        rnode = RadioLink(online: .connected(RNodeRadioReport(firmwareMajor: 1, firmwareMinor: 74, platform: 0x80,
+                                                              params: WorldRadio.rnodeParams)),
+                          offline: .disconnected(reason: "radio link lost"))
+    }
 
     /// One TCP-client slot per socket.
     var tcpClients: IdentifiedArrayOf<TCPEndpoint.State> {
@@ -301,7 +648,7 @@ private struct Wiring: Sendable {
                     let at = epoch.duration(to: clock.now)
                     socket.out.withValue { $0.append((frame, at)) }
                 },
-                close: { })
+                close: { socket.close() })
         })
         values.autoInterfaceDriver = AutoInterfaceDriver(
             interfaces: { [nic] },
@@ -333,6 +680,55 @@ private struct Wiring: Sendable {
             let d = epoch.duration(to: clock.now).components
             return MessagingWorld.base.addingTimeInterval(Double(d.seconds) + Double(d.attoseconds) / 1e18)
         }
+        let at: @Sendable () -> Duration = { epoch.duration(to: clock.now) }
+        // Radios: the real interfaces pace and fragment on the world's clock; the drivers only carry.
+        let mesh = mesh, core = core, rnode = rnode, ble = ble, listener = listener
+        values.meshtasticDriver = MeshtasticDriver(
+            start: { _ in mesh.start() },
+            send: { frame in
+                mesh.record(frame, at: at())
+                return true
+            },
+            stop: { mesh.stop() })
+        values.meshtasticClock = clock
+        values.meshtasticDate = now
+        let packetID = corePacketID
+        values.meshCoreDriver = MeshCoreDriver(
+            start: { _ in core.start() },
+            send: { datagram in
+                core.record(datagram, at: at())
+                return true
+            },
+            removeChannel: { true },
+            stop: { core.stop() })
+        values.meshCoreClock = clock
+        values.meshCoreDate = now
+        values.meshCoreRandom = MeshCoreRandom(packetID: { packetID }, bindDelay: { .seconds(3) })
+        // An RNode carries whole packets; its firmware holds each for its airtime, so the driver's
+        // send returns (and the packet is heard) only once that time has passed.
+        values.rnodeDriver = RNodeDriver(
+            start: { _ in rnode.start() },
+            send: { packet in
+                do { try await clock.sleep(for: WorldRadio.rnodeAirtime(packet.count)) } catch { return false }
+                rnode.record(packet, at: at())
+                return true
+            },
+            stop: { rnode.stop() })
+        values.bleDriver = BLEDriver(
+            start: { _ in ble.start() },
+            readIdentity: { ble.record(.readIdentity($0), at: at()) },
+            openChannel: { ble.record(.openChannel($0), at: at()) },
+            openL2CAPChannel: { handle, _ in ble.record(.openChannel(handle), at: at()) },
+            send: { channel, fragments in ble.record(.send(channel, fragments), at: at()) },
+            closeChannel: { ble.record(.close($0), at: at()) },
+            disconnect: { _ in },
+            stop: { ble.stop(at: at()) })
+        values.bleDate = now
+        values.tcpListener = TCPListener(
+            listen: { _ in listener.listen() },
+            send: { conn, frame in listener.sends.withValue { $0.append((conn, frame, at())) } },
+            close: { conn in listener.closes.withValue { $0.append(conn) } },
+            stop: { listener.stop() })
         values.continuousClock = clock
         values.date = now
         values.transportDate = now
@@ -378,6 +774,16 @@ final class MessagingWorld {
     /// Per client name: packets the relay wrote to that client's connection while it was not
     /// reachable, oldest first.
     private var missedByRelay: [String: [Data]] = [:]
+    /// Open TCP connections to listeners: by the listener's name, the dialer's port and socket by
+    /// connection id; and each `.listener` socket's current connection.
+    private var serverConns: [String: [UInt64: (dialer: NetworkPort, socket: Socket)]] = [:]
+    private var socketConns: [ObjectIdentifier: (listener: String, conn: UInt64)] = [:]
+    private var connsIssued: UInt64 = 0
+    /// Open BLE channels: each end by its id, with the node it belongs to and the other end.
+    private var bleChannels: [BLEChannelID: (owner: NetworkPort, twin: BLEChannelID)] = [:]
+    private var bleChannelsIssued = 0
+    /// When each node's adapter last reported each other node discovered ("seer>seen").
+    private var bleLastDiscovered: [String: Duration] = [:]
 
     init() { epoch = clock.now }
 
@@ -397,7 +803,11 @@ final class MessagingWorld {
     }
 
     private func makePort(_ name: String, _ media: Set<Medium>, linkLocal: String, uplinkTo: String = "relay",
-                          relayClients: [String]? = nil, reconnectOnDrop: Bool = false) -> NetworkPort {
+                          relayClients: [String]? = nil, reconnectOnDrop: Bool = false,
+                          dialing listener: String? = nil) -> NetworkPort {
+        precondition(media.filter { if case .meshtastic = $0 { true } else { false } }.count <= 1,
+                     "a node has one Meshtastic radio")
+        precondition(listener == nil || media.contains(.tcpServer), "dialing a listener needs .tcpServer")
         var sockets: [Socket] = []
         if let relayClients {
             sockets = relayClients.map { Socket(role: .downlink($0), host: $0) }
@@ -405,20 +815,37 @@ final class MessagingWorld {
         } else {
             if media.contains(.hub) { sockets.append(Socket(role: .segment, host: name)) }
             if media.contains(.uplink) { sockets.append(Socket(role: .uplink, host: uplinkTo)) }
+            if let listener { sockets.append(Socket(role: .listener(listener), host: listener)) }
         }
-        let wiring = Wiring(sockets: Dictionary(uniqueKeysWithValues: sockets.map { ($0.key, $0) }),
-                            nic: AutoNIC(name: "en0", index: 4, linkLocals: [linkLocal]),
+        var preset: MeshtasticPreset?
+        for case let .meshtastic(p) in media { preset = p }
+        let wiring = Wiring(name: name, sockets: Dictionary(uniqueKeysWithValues: sockets.map { ($0.key, $0) }),
+                            nic: AutoNIC(name: "en0", index: 4, linkLocals: [linkLocal]), preset: preset,
                             clock: clock, epoch: epoch, reconnectOnDrop: reconnectOnDrop,
                             draws: draws)
         let port = NetworkPort(name: name, media: media, uplinkTo: uplinkTo, isRelay: relayClients != nil,
-                               wiring: wiring)
+                               dialsListener: listener, wiring: wiring)
         ports.append(port)
         return port
     }
 
     private func endpoint(_ port: NetworkPort) -> TransportEndpoint.State {
-        TransportEndpoint.State(tcpClients: port.wiring.tcpClients,
-                                auto: port.media.contains(.lan) ? AutoEndpoint.State() : nil)
+        let wiring = port.wiring
+        return TransportEndpoint.State(
+            tcpClients: wiring.tcpClients,
+            tcpServer: port.listens ? TCPServerEndpoint.State(port: Socket.port) : nil,
+            ble: port.media.contains(.ble) ? BLEEndpoint.State(localIdentity: wiring.ble.token, l2capEnabled: false) : nil,
+            meshtastic: port.meshtasticMedium.map { _ in
+                MeshtasticEndpoint.State(config: MeshtasticDriverConfig(radio: wiring.radioID))
+            },
+            meshCore: port.media.contains(.meshCore)
+                ? MeshCoreEndpoint.State(config: MeshCoreDriverConfig(radio: wiring.radioID,
+                                                                      channelSecret: Data(repeating: 0x22, count: 16)))
+                : nil,
+            rnode: port.media.contains(.rnode)
+                ? RNodeEndpoint.State(config: RNodeDriverConfig(radio: wiring.radioID, params: WorldRadio.rnodeParams))
+                : nil,
+            auto: port.media.contains(.lan) ? AutoEndpoint.State() : nil)
     }
 
     /// A messaging client, not yet online. `configure` sets what the host would have set before
@@ -432,21 +859,28 @@ final class MessagingWorld {
     /// `via` names the relay an `.uplink` client connects to. With `quietAnnounces`, the host allows
     /// quiet announces on that uplink at every launch (`.setQuietAnnouncesAllowed`), as ReTiCAMsgr
     /// does for a hub that binds path responses.
+    ///
+    /// On `.tcpServer` the client listens, unless `dialing` names the node whose listener it dials
+    /// (create and launch the listener first).
     func messenger(_ name: String, on media: Set<Medium> = [.hub], via relay: String = "relay",
+                   dialing listener: String? = nil,
                    ratchets: Bool = false, reconnectingUplinks: Bool = false, announcesOnReconnect: Bool = true,
                    quietAnnounces: Bool = false,
                    configure: @escaping (inout LXMFNode.State) -> Void = { _ in }) -> Messenger {
-        makeMessenger(name, identity: Identity(), media: media, uplinkTo: relay, linkLocal: newLinkLocal(),
+        makeMessenger(name, identity: Identity(), media: media, uplinkTo: relay, dialing: listener,
+                      linkLocal: newLinkLocal(),
                       ratchets: ratchets, reconnects: reconnectingUplinks,
                       announcesOnReconnect: announcesOnReconnect, quietAnnounces: quietAnnounces,
                       configure: configure)
     }
 
     private func makeMessenger(_ name: String, identity: Identity, media: Set<Medium>, uplinkTo: String,
+                               dialing listener: String?,
                                linkLocal: String, ratchets: Bool, reconnects: Bool, announcesOnReconnect: Bool,
                                quietAnnounces: Bool,
                                configure: @escaping (inout LXMFNode.State) -> Void) -> Messenger {
-        let port = makePort(name, media, linkLocal: linkLocal, uplinkTo: uplinkTo, reconnectOnDrop: reconnects)
+        let port = makePort(name, media, linkLocal: linkLocal, uplinkTo: uplinkTo, reconnectOnDrop: reconnects,
+                            dialing: listener)
         var state = LXMFNode.State(identity: identity, endpoint: endpoint(port))
         configure(&state)
         let journal = Messenger.Journal()
@@ -536,6 +970,26 @@ final class MessagingWorld {
         // LAN peers must find each other before an announce can reach anyone.
         if nodes.contains(where: { $0.port.media.contains(.lan) }) { await advance(seconds: 5) }
         await introduce()
+        // A radio paces what it sends, so the announces take virtual time to cross.
+        let crossing = nodes.map { Self.introductionSeconds($0.port.media) }.max() ?? 0
+        if crossing > 0 { await advance(seconds: crossing) }
+    }
+
+    /// Seconds a node's launch and introduction announces (four, queued back to back) take to cross
+    /// its slowest paced medium: zero on TCP and the LAN.
+    static func introductionSeconds(_ media: Set<Medium>) -> Int {
+        media.map { medium -> Int in
+            switch medium {
+            case .hub, .uplink, .lan, .tcpServer: 0
+            case .ble: 2
+            // One fragment an announce, one fragment per preset delay.
+            case let .meshtastic(preset):
+                4 * MeshtasticModemPreset.fragmentDelayMilliseconds(preset.rawValue) / 1000 + 2
+            // Two fragments an announce, 2.5 s apart.
+            case .meshCore: 22
+            case .rnode: 4
+            }
+        }.max() ?? 0
     }
 
     /// Every client online announces its delivery destination. A relay rebroadcasts after a short
@@ -570,7 +1024,7 @@ final class MessagingWorld {
     private func replace(_ old: Messenger) async -> Messenger {
         await quit(old)
         return makeMessenger(old.name, identity: old.identity, media: old.port.media, uplinkTo: old.port.uplinkTo,
-                             linkLocal: old.port.wiring.linkLocal, ratchets: old.ratchets,
+                             dialing: old.port.dialsListener, linkLocal: old.port.wiring.linkLocal, ratchets: old.ratchets,
                              reconnects: old.reconnects, announcesOnReconnect: old.announcesOnReconnect,
                              quietAnnounces: old.quietAnnounces, configure: old.configure)
     }
@@ -626,19 +1080,23 @@ final class MessagingWorld {
     // MARK: Running
 
     /// Where a frame written to `socket` by `sender` arrives.
-    private func destinations(of socket: Socket, from sender: NetworkPort) -> [Socket] {
+    private func destinations(of socket: Socket, from sender: NetworkPort) -> [(port: NetworkPort, socket: Socket)] {
         switch socket.role {
         case .segment:
-            return ports.filter { $0 !== sender && $0.reachable }
-                .compactMap { port in port.wiring.sockets.values.first { $0.role == .segment } }
+            return ports.filter { $0 !== sender && $0.onAir(.hub) }
+                .compactMap { port in port.wiring.sockets.values.first { $0.role == .segment }.map { (port, $0) } }
         case .uplink:
             return ports.filter { $0.isRelay && $0.name == socket.host && $0.reachable }
-                .compactMap { $0.wiring.sockets[Socket.downlinkKey(sender.name)] }
+                .compactMap { port in port.wiring.sockets[Socket.downlinkKey(sender.name)].map { (port, $0) } }
         case let .downlink(client):
             // The client may itself be a relay (`relay(_:uplinkTo:)`).
-            return ports.filter { $0.name == client && $0.reachable && $0.uplinkTo == sender.name }
-                .compactMap { $0.wiring.sockets[Socket.uplinkKey(sender.name)] }
-                .filter { !$0.down.value }
+            return ports.filter { $0.name == client && $0.reachable && $0.uplinkTo == sender.name
+                && !$0.silenced.contains(.uplink) && !$0.taken.contains(.uplink) }
+                .compactMap { port in port.wiring.sockets[Socket.uplinkKey(sender.name)].map { (port, $0) } }
+                .filter { !$0.socket.down.value }
+        case .listener:
+            // Carried to the listener by connection (`carry`), not to a socket.
+            return []
         }
     }
 
@@ -655,6 +1113,8 @@ final class MessagingWorld {
     private func carry() async -> Bool {
         var moved = false
         for sender in ports where !sender.outputHeld {
+            if carryNetworkChange(of: sender) { moved = true }
+            if carryDials(of: sender) { moved = true }
             for socket in sender.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
                 let frames = socket.out.value
                 while sender.carried[socket.key, default: 0] < frames.count {
@@ -665,7 +1125,8 @@ final class MessagingWorld {
                         sender.framesToLose -= 1
                         continue
                     }
-                    guard sender.reachable, !socket.down.value else { continue }
+                    guard sender.reachable, !socket.down.value, !sender.silenced.contains(socket.medium),
+                          !sender.taken.contains(socket.medium) else { continue }
                     if sender.packetProofsToLose > 0 {
                         var deframer = HDLCDeframer()
                         let isPacketProof = deframer.ingest(frame).contains {
@@ -676,6 +1137,17 @@ final class MessagingWorld {
                             sender.packetProofsToLose -= 1
                             continue
                         }
+                    }
+                    if case let .listener(name) = socket.role {
+                        // To the listener, on this socket's connection, if it has one.
+                        guard let current = socketConns[ObjectIdentifier(socket)],
+                              let target = ports.first(where: { $0.name == name && $0.listens }),
+                              target.onAir(.tcpServer) else { continue }
+                        if target.wiring.listener.deliver(.data(TCPConnID(current.conn), frame)) {
+                            target.noteHeard(on: .tcpServer, from: sender.name)
+                        }
+                        await Task.megaYield()
+                        continue
                     }
                     if socket.role == .uplink, let deafUntil = sender.deafUntil, writtenAt < deafUntil { continue }
                     if socket.role == .uplink,
@@ -693,8 +1165,9 @@ final class MessagingWorld {
                         var deframer = HDLCDeframer()
                         missedByRelay[client, default: []].append(contentsOf: deframer.ingest(carriedFrame))
                     }
-                    for destination in receivers {
+                    for (receiver, destination) in receivers {
                         destination.input.yield(.data(carriedFrame))
+                        receiver.noteHeard(on: socket.medium, from: sender.name)
                     }
                     await Task.megaYield()
                 }
@@ -724,10 +1197,213 @@ final class MessagingWorld {
                     // session is finished, and a datagram yielded to it is dropped, not received.
                     if let session = receiver.wiring.lanSessions.value.last,
                        case .enqueued = session.yield(event) {
-                        receiver.lanHeardFrom[sender.name, default: 0] += 1
+                        receiver.noteHeard(on: .lan, from: sender.name)
                     }
                 }
                 await Task.megaYield()
+            }
+            if await carryListener(of: sender) { moved = true }
+            if await carryRadios(of: sender) { moved = true }
+            if await carryBLE(of: sender) { moved = true }
+        }
+        if carryBLEDiscovery() { moved = true }
+        return moved
+    }
+
+    /// `changeNetwork`: once the uplink's keepalive has given up, the node is told the socket died.
+    private func carryNetworkChange(of sender: NetworkPort) -> Bool {
+        guard let dies = sender.uplinkDiesAt, elapsed >= dies else { return false }
+        sender.uplinkDiesAt = nil
+        sender.silenced.remove(.uplink)
+        dropSocket(of: sender)
+        return true
+    }
+
+    /// Answer each dial a `.listener` socket made, in order, and close the connection it replaces or
+    /// ends. A dial is accepted when the listener is listening and both nodes are on the medium; it
+    /// is refused otherwise (the client is told at once, as a refused connection is).
+    private func carryDials(of sender: NetworkPort) -> Bool {
+        var moved = false
+        for socket in sender.wiring.sockets.values {
+            guard case let .listener(name) = socket.role else { continue }
+            let dials = socket.dials.value
+            var index = sender.dialsCarried[socket.key, default: 0]
+            while index < dials.count {
+                let opening = dials[index]
+                index += 1
+                moved = true
+                if let current = socketConns.removeValue(forKey: ObjectIdentifier(socket)) {
+                    serverConns[current.listener]?[current.conn] = nil
+                    ports.first { $0.name == current.listener && $0.listens }?
+                        .wiring.listener.deliver(.closed(TCPConnID(current.conn), reason: nil))
+                }
+                guard opening else { continue }
+                if let target = ports.first(where: { $0.name == name && $0.listens }),
+                   target.wiring.listener.live.value, target.onAir(.tcpServer), sender.onAir(.tcpServer) {
+                    connsIssued += 1
+                    serverConns[name, default: [:]][connsIssued] = (sender, socket)
+                    socketConns[ObjectIdentifier(socket)] = (name, connsIssued)
+                    target.wiring.listener.deliver(.accepted(TCPConnID(connsIssued)))
+                    socket.input.yield(.connected)
+                } else {
+                    socket.input.yield(.disconnected(reason: "connection refused"))
+                }
+            }
+            sender.dialsCarried[socket.key] = index
+        }
+        return moved
+    }
+
+    /// What a listening node wrote to its accepted connections, and the connections it closed or
+    /// lost with a stop.
+    private func carryListener(of sender: NetworkPort) async -> Bool {
+        guard sender.listens else { return false }
+        var moved = false
+        let link = sender.wiring.listener
+        let sends = link.sends.value
+        while sender.listenerSendsCarried < sends.count {
+            let (conn, frame, _) = sends[sender.listenerSendsCarried]
+            sender.listenerSendsCarried += 1
+            moved = true
+            guard sender.onAir(.tcpServer), let entry = serverConns[sender.name]?[conn.rawValue],
+                  entry.dialer.onAir(.tcpServer) else { continue }
+            entry.socket.input.yield(.data(frame))
+            entry.dialer.noteHeard(on: .tcpServer, from: sender.name)
+            await Task.megaYield()
+        }
+        let closes = link.closes.value
+        while sender.listenerClosesCarried < closes.count {
+            let conn = closes[sender.listenerClosesCarried]
+            sender.listenerClosesCarried += 1
+            moved = true
+            guard let entry = serverConns[sender.name]?.removeValue(forKey: conn.rawValue) else { continue }
+            socketConns[ObjectIdentifier(entry.socket)] = nil
+            entry.socket.input.yield(.disconnected(reason: "closed by the server"))
+        }
+        let stops = link.stops.value
+        if sender.listenerStopsCarried < stops {
+            sender.listenerStopsCarried = stops
+            moved = true
+            // A stopped listener drops every accepted connection: each dialer is told.
+            for entry in (serverConns.removeValue(forKey: sender.name) ?? [:]).values {
+                socketConns[ObjectIdentifier(entry.socket)] = nil
+                entry.socket.input.yield(.disconnected(reason: "listener stopped"))
+            }
+        }
+        return moved
+    }
+
+    /// What a node put on each of its radios reaches every other node on that channel (the same
+    /// medium, so a Meshtastic preset is a channel of its own) that is on the air.
+    private func carryRadios(of sender: NetworkPort) async -> Bool {
+        var moved = false
+        for medium in sender.media where medium.isRadio {
+            let frames: [(frame: Data, at: Duration)] = switch medium {
+            case .meshtastic: sender.wiring.mesh.out.value
+            case .meshCore: sender.wiring.core.out.value
+            default: sender.wiring.rnode.out.value
+            }
+            var index = sender.radioCarried[medium, default: 0]
+            while index < frames.count {
+                let frame = frames[index].frame
+                index += 1
+                moved = true
+                guard sender.onAir(medium) else { continue }
+                for receiver in ports where receiver !== sender && receiver.onAir(medium) {
+                    let delivered = switch medium {
+                    case .meshtastic: receiver.wiring.mesh.deliver(.fragment(from: sender.wiring.meshNodeNum, frame))
+                    case .meshCore: receiver.wiring.core.deliver(.datagram(frame))
+                    default: receiver.wiring.rnode.deliver(.packet(frame, rssi: nil, snr: nil))
+                    }
+                    if delivered { receiver.noteHeard(on: medium, from: sender.name) }
+                }
+                await Task.megaYield()
+            }
+            sender.radioCarried[medium] = index
+        }
+        return moved
+    }
+
+    /// Two nodes' adapters can reach each other: both on the air with BLE running.
+    private func bleInRange(_ a: NetworkPort, _ b: NetworkPort) -> Bool {
+        a !== b && a.onAir(.ble) && b.onAir(.ble) && a.wiring.ble.live.value && b.wiring.ble.live.value
+    }
+
+    private func blePeer(_ handle: BLEPeerHandle) -> NetworkPort? {
+        ports.first { $0.media.contains(.ble) && $0.wiring.ble.handle == handle }
+    }
+
+    private func newBLEChannel() -> BLEChannelID {
+        bleChannelsIssued += 1
+        return BLEChannelID(id: UUID(uuidString: String(format: "B1E00000-0000-0000-0000-%012X", bleChannelsIssued))!)
+    }
+
+    /// Both ends of a channel close: each node is told.
+    private func closeBLEChannel(_ id: BLEChannelID) {
+        guard let end = bleChannels.removeValue(forKey: id) else { return }
+        if let other = bleChannels.removeValue(forKey: end.twin) {
+            other.owner.wiring.ble.deliver(.channelClosed(end.twin, reason: "closed by peer"))
+        }
+        end.owner.wiring.ble.deliver(.channelClosed(id, reason: nil))
+    }
+
+    /// Answer the BLE driver calls a node made, in order, as its adapter would: read the peer's
+    /// identity, open a GATT channel (the peer sees an inbound channel and our handshake write), send
+    /// fragments, close a channel, stop (every channel of the node closes).
+    private func carryBLE(of sender: NetworkPort) async -> Bool {
+        guard sender.media.contains(.ble) else { return false }
+        var moved = false
+        let link = sender.wiring.ble
+        let calls = link.calls.value
+        while sender.bleCarried < calls.count {
+            let call = calls[sender.bleCarried].call
+            sender.bleCarried += 1
+            moved = true
+            switch call {
+            case let .readIdentity(handle):
+                if let peer = blePeer(handle), bleInRange(sender, peer) {
+                    link.deliver(.identityRead(handle, identity: peer.wiring.ble.token, psm: nil))
+                } else {
+                    link.deliver(.identityFailed(handle, reason: "not connectable"))
+                }
+            case let .openChannel(handle):
+                if let peer = blePeer(handle), bleInRange(sender, peer) {
+                    let mine = newBLEChannel(), theirs = newBLEChannel()
+                    bleChannels[mine] = (sender, theirs)
+                    bleChannels[theirs] = (peer, mine)
+                    link.deliver(.channelOpened(mine, handle, direction: .outbound, mtu: WorldRadio.bleMTU))
+                    peer.wiring.ble.deliver(.channelOpened(theirs, link.handle, direction: .inbound,
+                                                           mtu: WorldRadio.bleMTU))
+                    peer.wiring.ble.deliver(.channelData(theirs, link.token))
+                } else {
+                    link.deliver(.channelFailed(handle, reason: "not connectable"))
+                }
+            case let .send(channel, fragments):
+                guard let end = bleChannels[channel], let other = bleChannels[end.twin],
+                      bleInRange(sender, other.owner) else { break }
+                for fragment in fragments { other.owner.wiring.ble.deliver(.channelData(end.twin, fragment)) }
+                other.owner.noteHeard(on: .ble, from: sender.name)
+            case let .close(channel):
+                closeBLEChannel(channel)
+            case .stop:
+                for id in bleChannels.filter({ $0.value.owner === sender }).map(\.key) { closeBLEChannel(id) }
+            }
+            await Task.megaYield()
+        }
+        return moved
+    }
+
+    /// Each node's adapter reports every node it can reach, at most once per
+    /// `WorldRadio.bleDiscoveryCooldown` per peer, as a scan with duplicates allowed does.
+    private func carryBLEDiscovery() -> Bool {
+        var moved = false
+        let nodes = ports.filter { $0.media.contains(.ble) }
+        for seer in nodes {
+            for seen in nodes where bleInRange(seer, seen) {
+                let key = "\(seer.name)>\(seen.name)"
+                if let last = bleLastDiscovered[key], elapsed - last < WorldRadio.bleDiscoveryCooldown { continue }
+                bleLastDiscovered[key] = elapsed
+                if seer.wiring.ble.deliver(.peerDiscovered(seen.wiring.ble.handle)) { moved = true }
             }
         }
         return moved
@@ -937,7 +1613,11 @@ final class MessagingWorld {
 
     fileprivate func connect(_ port: NetworkPort) {
         port.online = true
-        for socket in port.wiring.sockets.values { socket.input.yield(.connected) }
+        // A dial to a listener is answered when the world carries it (`carryDials`).
+        for socket in port.wiring.sockets.values {
+            if case .listener = socket.role { continue }
+            socket.input.yield(.connected)
+        }
     }
 }
 
@@ -983,6 +1663,9 @@ final class Messenger {
         /// The highest attempt count the router held for each message's delivery copy, by message
         /// hash, sampled after every action the node reduces (`Messenger.attemptsCounted(for:)`).
         let mostAttempts = LockIsolated<[Data: Int]>([:])
+        /// Every interface that came up, and went down, with how many times.
+        let ups = LockIsolated<[InterfaceID: Int]>([:])
+        let downs = LockIsolated<[InterfaceID: Int]>([:])
 
         func sampleAttempts(_ pending: [LXMFRouter.DeliveryKey: LXMFRouter.PendingDelivery]) {
             var seen: [Data: Int] = [:]
@@ -1021,8 +1704,10 @@ final class Messenger {
             case let .endpoint(.transport(.interfaceConnected(id, _))):
                 connected.withValue { $0.append(id) }
                 interfaceChanges.withValue { $0.append((id, true)) }
+                ups.withValue { $0[id, default: 0] += 1 }
             case let .endpoint(.transport(.interfaceDisconnected(id))):
                 interfaceChanges.withValue { $0.append((id, false)) }
+                downs.withValue { $0[id, default: 0] += 1 }
             case let .endpoint(.delegate(.ratchetsChanged(_, ring))):
                 ratchetRing.setValue(ring)
             default:
@@ -1086,11 +1771,22 @@ final class Messenger {
 
     /// The medium of one of this client's interfaces, nil for one that is none of its media.
     func medium(of id: InterfaceID) -> Medium? {
-        if id.rawValue.hasPrefix("auto:") { return .lan }
+        let raw = id.rawValue
+        if raw.hasPrefix("auto:") { return .lan }
+        if raw.hasPrefix("tcpserver:") { return port.listens ? .tcpServer : nil }
+        if raw.hasPrefix("ble:") { return port.media.contains(.ble) ? .ble : nil }
+        if raw.hasPrefix("meshtastic:") { return port.meshtasticMedium }
+        if raw.hasPrefix("meshcore:") { return port.media.contains(.meshCore) ? .meshCore : nil }
+        if raw.hasPrefix("rnode:") { return port.media.contains(.rnode) ? .rnode : nil }
         if port.media.contains(.uplink), id == relaySlotID { return .uplink }
-        if port.media.contains(.hub), id.rawValue == "tcp:\(name)" { return .hub }
+        if port.media.contains(.hub), raw == "tcp:\(name)" { return .hub }
+        if let listener = port.dialsListener, raw == "tcp:\(listener)" { return .tcpServer }
         return nil
     }
+
+    /// How many times the interface `id` came up, and went down, at this client so far.
+    func timesConnected(_ id: InterfaceID) -> Int { journal.ups.value[id] ?? 0 }
+    func timesDisconnected(_ id: InterfaceID) -> Int { journal.downs.value[id] ?? 0 }
 
     fileprivate func takeInterfaceChanges() -> [(InterfaceID, Bool)] {
         journal.interfaceChanges.withValue { changes in
@@ -1459,10 +2155,10 @@ extension MessagingWorld {
     /// socket is untouched. Its AutoInterface stays up and the node is told nothing: no interface
     /// goes down at it. It learns each LAN peer is gone only when the peer's discovery packets stop,
     /// after the peering timeout (22-26 s), and every other node learns the same of it.
-    func leaveLAN(_ node: Messenger) { node.port.offLAN = true }
+    func leaveLAN(_ node: Messenger) { silence(node, on: .lan) }
 
     /// `node` is on the LAN again. Datagrams written while it was away were lost, not queued.
-    func rejoinLAN(_ node: Messenger) { node.port.offLAN = false }
+    func rejoinLAN(_ node: Messenger) { restore(node, on: .lan) }
 
     /// The node's connection to its relay fails: it is told, the relay's side is not, and nothing
     /// crosses until it dials again. The LAN is untouched. With `redialable`, the node must have been
@@ -1475,20 +2171,19 @@ extension MessagingWorld {
         dropSocket(of: node.port)
     }
 
-    /// The medium of `sender`'s learned route to `recipient`: `.lan` when its interface id starts with
-    /// `auto:`, `.uplink` when it is the sender's connection to its relay, `.hub` when it is its TCP slot
-    /// on the shared segment, nil with no route. An id that is none of those records an issue and
-    /// returns nil (chosen over an extra case: a later task that meets such a route sees a failure,
-    /// not an abort).
+    /// The medium of `sender`'s learned route to `recipient` (`Messenger.medium(of:)`): `.lan` for an
+    /// `auto:` id, `.uplink` for the sender's connection to its relay, `.hub` for its TCP slot on the
+    /// shared segment, `.tcpServer` for an accepted connection (`tcpserver:`) or its dial to a
+    /// listener, `.ble`, `.meshtastic(preset:)`, `.meshCore`, `.rnode` by their prefixes; nil with no
+    /// route. An id that is none of the sender's media records an issue and returns nil (chosen over
+    /// an extra case: a later task that meets such a route sees a failure, not an abort).
     func routeMedium(from sender: Messenger, to recipient: Messenger) -> Medium? {
         guard let route = sender.store.state.endpoint.transport.learned[recipient.address] else { return nil }
-        let id = route.interfaceID.rawValue
-        if id.hasPrefix("auto:") { return .lan }
-        if sender.port.media.contains(.uplink), id == sender.relaySlotID.rawValue { return .uplink }
-        if sender.port.media.contains(.hub), id == "tcp:\(sender.name)" { return .hub }
+        if let medium = sender.medium(of: route.interfaceID) { return medium }
         // A route on an interface that is none of the sender's media (for example the "push" id that
         // `drainPushInbox` credits packets to): record it and answer nil, so a scenario that probes
         // such a state fails with a message instead of aborting the test process.
+        let id = route.interfaceID.rawValue
         Issue.record("\(sender.name)'s route to \(recipient.name) is on \(id), which is no medium it has")
         return nil
     }
@@ -1532,7 +2227,7 @@ extension MessagingWorld {
     /// LAN datagrams that reached `node` from `sender`, ever: handed to a live AutoInterface session
     /// of `node`'s. A datagram sent while `node`'s AutoInterface is stopped (`stopLAN`) is not counted.
     func lanDatagramsReceived(by node: Messenger, from sender: Messenger) -> Int {
-        node.port.lanHeardFrom[sender.name, default: 0]
+        heard(by: node, from: sender, on: .lan)
     }
 
     /// The host stops the node's AutoInterface cleanly. It sends `.auto(.stop)`, as ReTiCAMsgr does on
@@ -1543,8 +2238,7 @@ extension MessagingWorld {
     /// sends nor hears anything on the LAN from now on. Its TCP sockets are untouched. The OTHER
     /// nodes are told nothing and evict it after the peering timeout (22-26 s).
     func stopLAN(_ node: Messenger) async {
-        await node.store.send(.endpoint(.auto(.stop)))
-        await settle()
+        await take(node, offOf: .lan)
     }
 
     /// Path requests for `destination` the node wrote at or after `since` (virtual time since the
@@ -1572,24 +2266,130 @@ extension MessagingWorld {
         return count
     }
 
-    /// What `flapLAN` saw: how many times the node was off the LAN, and in how many of those
-    /// windows no LAN datagram of its reached any node (the fault really cut it off).
+    /// What `flap` saw: how many times the node was off the medium, and in how many of those
+    /// windows nothing of its reached any node there (the fault really cut it off).
     struct FlapEvidence: Equatable { var offWindows: Int; var silentOffWindows: Int }
 
-    /// For `seconds` of virtual time, `node` leaves the LAN, `period` seconds later rejoins it,
-    /// `period` seconds later leaves again, and so on (off for the first `period`). `tick` is called
-    /// at the start of every `period`, with the seconds passed since the flapping began, before the
-    /// time passes. Time passes in `step`-second steps.
+    /// `flap(node, on: .lan, …)`.
     func flapLAN(_ node: Messenger, every period: Int, for seconds: Int, step: Int = 5,
                  tick: (Int) async -> Void) async -> FlapEvidence {
+        await flap(node, on: .lan, period: period, for: seconds, step: step, tick: tick)
+    }
+}
+
+// MARK: Faults on every medium
+//
+// Three faults, the same on every medium, so a scenario names the medium and nothing else:
+//  - `take(_:offOf:)` / `putBack(_:onto:)`: the node's interface on the medium goes down and the
+//    node is told (its Transport deregisters it); `putBack` brings it up again.
+//      hub, uplink: the host disconnects that TCP slot (`.disconnect`), and redials it (`.connect`).
+//        The relay's end of an uplink is not told (see `dropSocket`).
+//      lan: the host stops AutoInterface (`.auto(.stop)`), and starts it again.
+//      tcpServer: a listening node stops its listener (every dialer is dropped and told; a
+//        reconnecting dialer's redials are refused until it listens again); a dialing node
+//        disconnects its slot (the listener sees the connection close).
+//      ble: the host stops BLE (every channel closes at both ends), and starts it again.
+//      meshtastic, rnode, meshCore: the phone loses its radio (the driver reports `.disconnected`),
+//        and the radio comes back (`.connected`).
+//  - `silence(_:on:)` / `restore(_:on:)`: the node is out of reach on the medium. Nothing it sends
+//    there reaches anyone and nothing reaches it, and NO interface goes down: it learns its peers
+//    are gone only the way production does (the LAN's peering timeout; on TCP a socket that stays
+//    "connected"; on a radio nothing at all). What was sent meanwhile is lost, not queued.
+//  - `flap(_:on:period:for:)`: silence and restore, alternately.
+// Plus `changeNetwork`, the Wi-Fi to cellular change under a TCP uplink.
+
+extension MessagingWorld {
+    /// The node's interface on `medium` goes down, and the node is told (see the table above).
+    func take(_ node: Messenger, offOf medium: Medium) async {
+        precondition(node.port.media.contains(medium), "\(node.name) is not on \(medium)")
+        node.port.taken.insert(medium)
+        switch medium {
+        case .hub:
+            await node.store.send(.endpoint(.tcpClients(.element(id: InterfaceID("tcp:\(node.name)"), action: .disconnect))))
+        case .uplink:
+            await node.store.send(.endpoint(.tcpClients(.element(id: node.relaySlotID, action: .disconnect))))
+        case .lan:
+            await node.store.send(.endpoint(.auto(.stop)))
+        case .tcpServer:
+            if let listener = node.port.dialsListener {
+                await node.store.send(.endpoint(.tcpClients(.element(id: InterfaceID("tcp:\(listener)"),
+                                                                     action: .disconnect))))
+            } else {
+                await node.store.send(.endpoint(.tcpServer(.stop)))
+            }
+        case .ble:
+            await node.store.send(.endpoint(.ble(.stop)))
+        case .meshtastic:
+            node.port.wiring.mesh.taken.setValue(true)
+            node.port.wiring.mesh.deliver(node.port.wiring.mesh.offline)
+        case .meshCore:
+            node.port.wiring.core.taken.setValue(true)
+            node.port.wiring.core.deliver(node.port.wiring.core.offline)
+        case .rnode:
+            node.port.wiring.rnode.taken.setValue(true)
+            node.port.wiring.rnode.deliver(node.port.wiring.rnode.offline)
+        }
+        await settle()
+    }
+
+    /// The node's interface on `medium` comes up again after `take`.
+    func putBack(_ node: Messenger, onto medium: Medium) async {
+        precondition(node.port.media.contains(medium), "\(node.name) is not on \(medium)")
+        node.port.taken.remove(medium)
+        switch medium {
+        case .hub:
+            await node.store.send(.endpoint(.tcpClients(.element(id: InterfaceID("tcp:\(node.name)"), action: .connect))))
+        case .uplink:
+            await node.store.send(.endpoint(.tcpClients(.element(id: node.relaySlotID, action: .connect))))
+        case .lan:
+            await node.store.send(.endpoint(.auto(.start)))
+        case .tcpServer:
+            if let listener = node.port.dialsListener {
+                await node.store.send(.endpoint(.tcpClients(.element(id: InterfaceID("tcp:\(listener)"),
+                                                                     action: .connect))))
+            } else {
+                await node.store.send(.endpoint(.tcpServer(.start)))
+            }
+        case .ble:
+            await node.store.send(.endpoint(.ble(.start)))
+        case .meshtastic:
+            node.port.wiring.mesh.taken.setValue(false)
+            node.port.wiring.mesh.deliver(node.port.wiring.mesh.online)
+        case .meshCore:
+            node.port.wiring.core.taken.setValue(false)
+            node.port.wiring.core.deliver(node.port.wiring.core.online)
+        case .rnode:
+            node.port.wiring.rnode.taken.setValue(false)
+            node.port.wiring.rnode.deliver(node.port.wiring.rnode.online)
+        }
+        await settle()
+    }
+
+    /// From now on nothing `node` sends on `medium` reaches anyone and nothing reaches it there. Its
+    /// interfaces stay up and it is told nothing.
+    func silence(_ node: Messenger, on medium: Medium) {
+        precondition(node.port.media.contains(medium), "\(node.name) is not on \(medium)")
+        node.port.silenced.insert(medium)
+    }
+
+    /// `node` is reachable on `medium` again. What was sent while it was silenced was lost.
+    func restore(_ node: Messenger, on medium: Medium) { node.port.silenced.remove(medium) }
+
+    /// For `seconds` of virtual time, `node` is silenced on `medium`, `period` seconds later restored,
+    /// `period` seconds later silenced again, and so on (silenced for the first `period`). `tick` is
+    /// called at the start of every `period`, with the seconds passed since the flapping began,
+    /// before the time passes. Time passes in `step`-second steps.
+    func flap(_ node: Messenger, on medium: Medium, period: Int, for seconds: Int, step: Int = 5,
+              tick: (Int) async -> Void = { _ in }) async -> FlapEvidence {
         var evidence = FlapEvidence(offWindows: 0, silentOffWindows: 0)
-        func heardFromNode() -> Int { ports.reduce(0) { $0 + $1.lanHeardFrom[node.name, default: 0] } }
+        func heardFromNode() -> Int { ports.reduce(0) { $0 + ($1.heard[medium]?[node.name] ?? 0) } }
         var passed = 0
         var off = true
         while passed < seconds {
-            if off { leaveLAN(node) } else { rejoinLAN(node) }
-            await tick(passed)
+            if off { silence(node, on: medium) } else { restore(node, on: medium) }
+            // Counted from before `tick`, so what it sends (carried at once) counts in the window.
             let heardBefore = heardFromNode()
+            await tick(passed)
             await advance(seconds: period, step: step)
             if off {
                 evidence.offWindows += 1
@@ -1598,8 +2398,101 @@ extension MessagingWorld {
             passed += period
             off.toggle()
         }
-        rejoinLAN(node)
+        restore(node, on: medium)
         return evidence
+    }
+
+    /// The phone moves from Wi-Fi to cellular. It is off the LAN from now on (as `leaveLAN`; restore
+    /// it with `restore(_:on: .lan)`). Its uplink socket is not told: from now on nothing crosses
+    /// it, until the socket's keepalive gives up `socketDiesAfter` seconds later (TCP keepalive on a
+    /// silent socket: first probe after 5 s idle, 12 probes 2 s apart, so 29 s, TCPConnection.swift:94-97;
+    /// unacknowledged data gives up after 24 s), when the node is told it dropped. It redials 5 s
+    /// later (`TCPClientInterface.reconnectDelay`) and the dial, now over cellular, succeeds.
+    /// The node must be built with `reconnectingUplinks`.
+    ///
+    /// NOT modelled: `DialRoute` (no dial here goes over a particular network, so nothing fails on
+    /// Wi-Fi and moves to cellular), a new address on another network, AutoInterface losing its
+    /// interface address, and the relay noticing the old connection is gone.
+    func changeNetwork(_ node: Messenger, socketDiesAfter seconds: Int = 29) {
+        precondition(node.reconnects, "changeNetwork needs a node built with reconnectingUplinks")
+        precondition(node.port.media.contains(.uplink), "\(node.name) has no uplink")
+        if node.port.media.contains(.lan) { node.port.silenced.insert(.lan) }
+        node.port.silenced.insert(.uplink)
+        node.port.uplinkDiesAt = elapsed + .seconds(seconds)
+    }
+
+    /// What reached `node` on `medium` from `sender` so far (frames, datagrams, BLE packets, radio
+    /// frames), counted as it is handed to the node's live interface.
+    func heard(by node: Messenger, from sender: Messenger, on medium: Medium) -> Int {
+        node.port.heard[medium]?[sender.name] ?? 0
+    }
+
+    /// Everything that reached `node` on `medium` so far, from anyone (a relay included).
+    func heard(by node: Messenger, on medium: Medium) -> Int {
+        node.port.heard[medium]?.values.reduce(0, +) ?? 0
+    }
+
+    /// What the node wrote on `medium` at or after `since` (virtual time since the world began),
+    /// lost writes included: TCP frames, LAN datagrams, BLE sends (one per packet or keepalive),
+    /// radio frames.
+    func framesWritten(by node: Messenger, on medium: Medium, since: Duration = .zero) -> Int {
+        let wiring = node.port.wiring
+        switch medium {
+        case .hub, .uplink:
+            return wiring.sockets.values.filter { $0.medium == medium }
+                .reduce(0) { $0 + $1.out.value.filter { $0.at >= since }.count }
+        case .tcpServer:
+            let dialed = wiring.sockets.values.filter { $0.medium == .tcpServer }
+                .reduce(0) { $0 + $1.out.value.filter { $0.at >= since }.count }
+            return dialed + wiring.listener.sends.value.filter { $0.at >= since }.count
+        case .lan:
+            return wiring.lanOutAt.value.filter { $0 >= since }.count
+        case .ble:
+            return wiring.ble.calls.value.filter {
+                if case .send = $0.call { $0.at >= since } else { false }
+            }.count
+        case .meshtastic:
+            return wiring.mesh.out.value.filter { $0.at >= since }.count
+        case .meshCore:
+            return wiring.core.out.value.filter { $0.at >= since }.count
+        case .rnode:
+            return wiring.rnode.out.value.filter { $0.at >= since }.count
+        }
+    }
+
+    /// The virtual times (since the world began) of every frame the node put on a radio medium.
+    func radioFrameTimes(of node: Messenger, on medium: Medium) -> [(bytes: Int, at: Duration)] {
+        let wiring = node.port.wiring
+        let out: [(frame: Data, at: Duration)] = switch medium {
+        case .meshtastic: wiring.mesh.out.value
+        case .meshCore: wiring.core.out.value
+        case .rnode: wiring.rnode.out.value
+        default: []
+        }
+        return out.map { ($0.frame.count, $0.at) }
+    }
+
+    /// The interfaces of `node`'s Transport on `medium` now.
+    func interfaces(of node: Messenger, on medium: Medium) -> Set<InterfaceID> {
+        Set(node.store.state.endpoint.transport.interfaces.keys.filter { node.medium(of: $0) == medium })
+    }
+
+    /// Two clients on `medium` alone, online and introduced (the relay too for `.uplink`). On
+    /// `.tcpServer` alice listens and bob dials her. On a radio the introductions are given time to
+    /// cross (`introductionSeconds`).
+    func pair(onlyOn medium: Medium, reconnectingUplinks: Bool = false)
+        async -> (alice: Messenger, bob: Messenger, relay: RelayHub?) {
+        let alice = messenger("alice", on: [medium], reconnectingUplinks: reconnectingUplinks)
+        let bob = messenger("bob", on: [medium], dialing: medium == .tcpServer ? "alice" : nil,
+                            reconnectingUplinks: reconnectingUplinks)
+        var hub: RelayHub?
+        if medium == .uplink {
+            let node = relay()
+            await node.comeOnline()
+            hub = node
+        }
+        await bringOnline(alice, bob)
+        return (alice, bob, hub)
     }
 }
 
