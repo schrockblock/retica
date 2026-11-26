@@ -1411,14 +1411,20 @@ extension MessagingWorld {
 
     /// The medium of `sender`'s learned route to `recipient`: `.lan` when its interface id starts with
     /// `auto:`, `.uplink` when it is the sender's connection to its relay, `.hub` when it is its TCP slot
-    /// on the shared segment, nil with no route.
+    /// on the shared segment, nil with no route. An id that is none of those records an issue and
+    /// returns nil (chosen over an extra case: a later task that meets such a route sees a failure,
+    /// not an abort).
     func routeMedium(from sender: Messenger, to recipient: Messenger) -> Medium? {
         guard let route = sender.store.state.endpoint.transport.learned[recipient.address] else { return nil }
         let id = route.interfaceID.rawValue
         if id.hasPrefix("auto:") { return .lan }
         if sender.port.media.contains(.uplink), id == sender.relaySlotID.rawValue { return .uplink }
         if sender.port.media.contains(.hub), id == "tcp:\(sender.name)" { return .hub }
-        preconditionFailure("\(sender.name)'s route to \(recipient.name) is on \(id), which is no medium it has")
+        // A route on an interface that is none of the sender's media (for example the "push" id that
+        // `drainPushInbox` credits packets to): record it and answer nil, so a scenario that probes
+        // such a state fails with a message instead of aborting the test process.
+        Issue.record("\(sender.name)'s route to \(recipient.name) is on \(id), which is no medium it has")
+        return nil
     }
 
     /// DATA and LINKREQUEST packets for `destination` (what the push hub pushes) that the node wrote
