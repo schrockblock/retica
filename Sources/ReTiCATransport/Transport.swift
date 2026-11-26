@@ -127,11 +127,23 @@ public struct Transport {
         public var workingSet: Set<Data> = []
         /// Working-set destinations whose rows are being loaded from the store (normal mode only).
         public var loadingDestinations: Set<Data> = []
+        /// True from `.setTableMode(.full)` out of normal mode until every stored row has been paged
+        /// into state (`.fullTableLoadFinished`). Meanwhile the mode is already `.full` (announces take
+        /// the state path), but `rowsLoaded(for:)` and joining the working set behave as in normal
+        /// mode: a destination that joins is loaded by key, not left to the pages.
+        public var fullTableLoading = false
+        /// The first of the pieces the next sliced `.maintenanceTick` visits (a table above
+        /// `Transport.sweepWholeTableLimit` rows is swept `Transport.sweepPiecesPerTick` pieces a tick).
+        var sweepCursor = 0
+        /// Set by any `.setTableMode`, even one naming the mode already set: the host manages table
+        /// modes. Only such a host gets the sliced sweep of a large table (`.maintenanceTick`); a host
+        /// that never sends `.setTableMode` sweeps whole tables, as before.
+        var tableModeManaged = false
 
-        /// True in full-table mode; in normal mode, when `hash` is in the working set and its load has
-        /// returned.
+        /// True in full-table mode once its load (if any) is done; otherwise, when `hash` is in the
+        /// working set and its load has returned.
         public func rowsLoaded(for hash: Data) -> Bool {
-            guard tableMode == .workingSet else { return true }
+            guard tableMode == .workingSet || fullTableLoading else { return true }
             return workingSet.contains(hash) && !loadingDestinations.contains(hash)
         }
 
@@ -742,8 +754,16 @@ public struct Transport {
         /// identity key. Reference `Destination.enforce_ratchets` (Destination.py:600-611). Ignored
         /// unless ratchets are enabled on it, as reference returns False then.
         case setEnforceRatchets(destinationHash: Data, Bool)
-        /// Choose full-table or normal mode (`State.tableMode`).
+        /// Choose full-table or normal mode (`State.tableMode`). Setting the mode already set does
+        /// nothing. Into `.full` from normal mode, every stored row is paged into state,
+        /// `Transport.fullTableChunk` records a `.destinationsLoaded`, while `State.fullTableLoading`
+        /// is set; `.fullTableLoadFinished` ends it. Into `.workingSet`, that load (if running) stops
+        /// and the path, known and announce-blob tables keep the working set's rows only; the announce
+        /// cache empties.
         case setTableMode(Transport.TableMode)
+        /// The full-table load paged its last row: clears `State.fullTableLoading` and reports
+        /// `.fullTableLoaded`.
+        case fullTableLoadFinished
         /// Add destinations to the working set. In normal mode each new one is loaded from the store
         /// (`State.loadingDestinations` until `.destinationsLoaded`); in full-table mode nothing loads.
         case addToWorkingSet(Set<Data>)
@@ -825,6 +845,9 @@ public struct Transport {
             /// keys, newest first. Persist it (replacing the previous one) somewhere fit for private
             /// keys, and pass it to `.enableRatchets` after a relaunch, before the first announce.
             case ratchetsChanged(destinationHash: Data, ring: [Data])
+            /// The full-table load started by `.setTableMode(.full)` finished: state holds every
+            /// stored row.
+            case fullTableLoaded
         }
     }
 
@@ -853,6 +876,7 @@ public struct Transport {
         case ingressRelease(InterfaceID)
         case pathRequestStamp(Data)
         case destinationStamp(Data)
+        case fullTableLoad
     }
 
     public init() {}
@@ -1209,22 +1233,31 @@ public struct Transport {
                 return .none
             }
 
-            // Put `hashes` in the working set. In normal mode the new ones are marked as loading and
-            // loaded from the store, answered by one `.destinationsLoaded`; in full-table mode, or when
-            // none is new, there is no effect. Each set is copied out, changed and assigned once.
+            // Put `hashes` in the working set. In normal mode, and during the full-table load, the new
+            // ones are marked as loading and loaded from the store by key, answered by one
+            // `.destinationsLoaded` per `Transport.fullTableChunk` hashes (so no reduce applies more
+            // than one chunk); in full-table mode, or when none is new, there is no effect. Each set
+            // is copied out, changed and assigned once.
             func joinWorkingSet(_ hashes: Set<Data>, _ state: inout State) -> Effect<Action> {
                 let new = hashes.subtracting(state.workingSet)
                 guard !new.isEmpty else { return .none }
                 var workingSet = state.workingSet
                 workingSet.formUnion(new)
                 state.workingSet = workingSet
-                guard state.tableMode == .workingSet else { return .none }
+                guard state.tableMode == .workingSet || state.fullTableLoading else { return .none }
                 var loading = state.loadingDestinations
                 loading.formUnion(new)
                 state.loadingDestinations = loading
+                let ordered = new.sorted { $0.lexicographicallyPrecedes($1) }
+                let chunk = Transport.fullTableChunk
+                let chunks = stride(from: 0, to: ordered.count, by: chunk).map {
+                    Array(ordered[$0..<min($0 + chunk, ordered.count)])
+                }
                 return .run { [destinationStore] send in
-                    let records = await destinationStore.load(Array(new))
-                    await send(.destinationsLoaded(requested: new, records: records))
+                    for hashes in chunks {
+                        let records = await destinationStore.load(hashes)
+                        await send(.destinationsLoaded(requested: Set(hashes), records: records))
+                    }
                 }
             }
 
@@ -2154,10 +2187,24 @@ public struct Transport {
                 // something expired: a per-element `state.table[key] = nil` copies the whole table
                 // every time (see `.rehydrateLearnedDestinations`), and a sweep that removes
                 // nothing must not touch the state at all.
-                let expiredPaths = state.learned.filter { _, entry in
-                    now.timeIntervalSince(entry.learnedAt)
-                        > Self.pathExpiry(forMode: state.interfaces[entry.interfaceID]?.mode)
-                }.map(\.key)
+                // For a host that manages table modes (`tableModeManaged`, set by any
+                // `.setTableMode`), a large table (above `sweepWholeTableLimit` rows) is swept a slice
+                // a tick: the path, known, stale-ratchet, blob and cache passes visit
+                // `sweepPiecesPerTick` pieces from `sweepCursor`, the same pieces in every table (a
+                // key lives in the same piece of each). Otherwise, and always for a host that sets no
+                // mode, every piece, as before.
+                let sliced = state.tableModeManaged
+                    && state.learned.count + state.knownDestinations.count > Transport.sweepWholeTableLimit
+                let firstPiece = sliced ? state.sweepCursor : 0
+                let pieceCount = sliced ? Transport.sweepPiecesPerTick : 256
+                if sliced {
+                    state.sweepCursor = (state.sweepCursor + Transport.sweepPiecesPerTick) % 256
+                }
+                let expiredPaths = state.learned.rows(inPieces: firstPiece, count: pieceCount)
+                    .filter { _, entry in
+                        now.timeIntervalSince(entry.learnedAt)
+                            > Self.pathExpiry(forMode: state.interfaces[entry.interfaceID]?.mode)
+                    }.map(\.key)
                 if !expiredPaths.isEmpty {
                     var learned = state.learned
                     var announceBlobs = state.announceBlobs
@@ -2177,11 +2224,12 @@ public struct Transport {
                 // A ratchet first heard more than `ratchetExpiry` ago is cleared (reference
                 // `expire_ratchets` / `_clean_ratchets`, Identity.py:465-470, 578-615). `recallRatchet`
                 // already ignores it; this keeps it from sitting in state for the host to persist.
-                let expiredKnown = state.knownDestinations.filter { dest, known in
+                let visitedKnown = state.knownDestinations.rows(inPieces: firstPiece, count: pieceCount)
+                let expiredKnown = visitedKnown.filter { dest, known in
                     state.learned[dest] == nil
                         && now.timeIntervalSince(known.lastHeard) > Transport.knownDestinationExpiry
                 }.map(\.key)
-                let staleRatchets = state.knownDestinations.filter { _, known in
+                let staleRatchets = visitedKnown.filter { _, known in
                     known.ratchet != nil
                         && !(known.ratchetReceived.map { Transport.ratchetIsFresh(received: $0, now: now) } ?? false)
                 }.map(\.key)
@@ -2565,8 +2613,52 @@ public struct Transport {
                 return .none
 
             case let .setTableMode(mode):
+                // Before the same-mode return on purpose: any `.setTableMode` marks the host as one
+                // that manages table modes (the sliced sweep). The rest is skipped for the same mode.
+                if !state.tableModeManaged { state.tableModeManaged = true }
+                guard mode != state.tableMode else { return .none }
                 state.tableMode = mode
-                return .none
+                switch mode {
+                case .full:
+                    // The mode is full at once, so announces take the state path from here; the
+                    // stored rows are paged in behind them. `.destinationsLoaded` applies every record
+                    // in full mode, through the restore rules, so a row an announce wrote meanwhile is
+                    // never rolled back.
+                    state.fullTableLoading = true
+                    return .run { [destinationStore] send in
+                        var after: Data? = nil
+                        while true {
+                            let page = await destinationStore.loadPage(after, Transport.fullTableChunk)
+                            try Task.checkCancellation()
+                            guard let last = page.last else { break }
+                            await send(.destinationsLoaded(requested: [], records: page))
+                            after = last.hash
+                        }
+                        await send(.fullTableLoadFinished)
+                    }.cancellable(id: CancelID.fullTableLoad, cancelInFlight: true)
+                case .workingSet:
+                    state.fullTableLoading = false
+                    // Rebuilt from the working set's members, so the cost follows the set, not the
+                    // table. The announce cache is not kept in normal mode.
+                    let members = state.workingSet
+                    var learned = SplitDictionary<Data, LearnedDestination>()
+                    var knownDestinations = SplitDictionary<Data, KnownDestination>()
+                    var announceBlobs = SplitDictionary<Data, RingSet>()
+                    for hash in members {
+                        if let row = state.learned[hash] { learned[hash] = row }
+                        if let row = state.knownDestinations[hash] { knownDestinations[hash] = row }
+                        if let row = state.announceBlobs[hash] { announceBlobs[hash] = row }
+                    }
+                    state.learned = learned
+                    state.knownDestinations = knownDestinations
+                    state.announceBlobs = announceBlobs
+                    state.announceCache = [:]
+                    return .cancel(id: CancelID.fullTableLoad)
+                }
+
+            case .fullTableLoadFinished:
+                state.fullTableLoading = false
+                return .send(.delegate(.fullTableLoaded))
 
             case let .addToWorkingSet(hashes):
                 return joinWorkingSet(hashes, &state)
@@ -3014,6 +3106,16 @@ public struct Transport {
     static let pathRequestGateTimeout: TimeInterval = 120
     /// Sweep cadence — a local tuning constant (NOT wire-visible, NOT cross-validated).
     static let maintenanceTickInterval: TimeInterval = 60
+    /// Records per `.destinationsLoaded` in the full-table load, and hashes per keyed load: each
+    /// restored known row rebuilds its `Identity` (about 45 µs on an iPhone 13 mini), so 64 keep one
+    /// reduce well under 8 ms.
+    static let fullTableChunk = 64
+    /// Above this many rows (`learned` plus `knownDestinations`), `.maintenanceTick` sweeps the
+    /// destination tables a slice at a time; at or below it, whole, as before.
+    static let sweepWholeTableLimit = 2_000
+    /// Pieces (of a `SplitDictionary`'s 256) a sliced `.maintenanceTick` visits: the whole table
+    /// every 16 ticks.
+    static let sweepPiecesPerTick = 16
 
     /// RNS Transport path-request control destination: PLAIN "rnstransport"/["path","request"]
     /// (Transport.py:61,256). Deterministic (no identity). Cross-validated against genuine RNS.

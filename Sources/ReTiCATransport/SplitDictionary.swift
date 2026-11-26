@@ -69,6 +69,14 @@ public struct SplitDictionary<Key: SplitTableKey, Value> {
         shards.lazy.map(\.values).joined()
     }
 
+    /// The rows of `count` pieces from piece `start` on, wrapping past the last piece to the first
+    /// (at most all 256, each once). A key lives in the same piece of every split table, so the same
+    /// range visits the same keys in each. Holds references to the pieces, not copies of the rows.
+    func rows(inPieces start: Int, count: Int) -> FlattenSequence<[[Key: Value]]> {
+        let pieces = shards.count
+        return (0..<Swift.min(Swift.max(count, 0), pieces)).map { shards[(start + $0) % pieces] }.joined()
+    }
+
     /// The same rows as one plain dictionary. Builds it, so this costs the whole table.
     public var flatDictionary: [Key: Value] {
         var flat: [Key: Value] = [:]
