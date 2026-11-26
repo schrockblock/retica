@@ -187,6 +187,37 @@ private func send(_ store: TestStoreOf<LXMFNode>, to hash: Data, _ text: String)
         #expect(store.state.stampQueue.map(\.message.content) == [Data("two".utf8)])
     }
 
+    @Test func loadGateACancelWhileTheSendIsHeldIsReportedOnce() async {
+        let (destinations, release) = wsGatedStore()
+        let x = Identity()
+        let xHash = wsHash(x)
+        await destinations.save([wsDeliveryRecord(of: x, stampCost: 8)])
+        let actions = WSActionLog()
+        let store = await wsNode(destinations, recordingActionsIn: actions)
+        let m = LXMessage.create(source: store.state.identity, destinationHash: xHash,
+                                 timestamp: wsT0.timeIntervalSince1970, title: Data(), content: Data("hi".utf8))
+
+        await store.send(.sendMessage(message: m, fallbackToPropagation: false))
+        #expect(store.state.heldForLoad[xHash]?.count == 1)
+        await store.send(.cancelOutbound(messageHash: m.hash))
+        await release()
+        await store.receive(\.delegate.destinationsLoaded, timeout: .seconds(5))
+        await wsSettle(store, milliseconds: 500)
+
+        let cancels = actions.value.filter { action in
+            if case .delegate(.deliveryCancelled(m.hash)) = action { return true }
+            return false
+        }
+        #expect(cancels.count == 1)
+        #expect(store.state.runningStampJob == nil)
+        #expect(store.state.stampQueue.isEmpty)
+        #expect(!actions.value.contains { action in
+            if case let .router(.send(sent, _)) = action { return sent.hash == m.hash }
+            return false
+        })
+        #expect(store.state.heldForLoad.isEmpty)
+    }
+
     @Test func loadGateAMessagePastTheHoldLimitIsDeliveredAtOnce() async {
         let (destinations, release) = wsGatedStore()
         let store = await wsNode(destinations)

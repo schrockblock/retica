@@ -1165,6 +1165,21 @@ public struct LXMFNode {
         return hash
     }
 
+    /// `.cancelOutbound`'s test for a message still in its stamp search (or waiting for its
+    /// recipient's cost), queued or running: a delivery copy not yet handed to the router.
+    static func isPreparing(_ state: State, messageHash hash: Data) -> Bool {
+        state.inFlightDeliveryStamps.contains(hash)
+            || state.preparingPhases[hash] == .stamping || state.preparingPhases[hash] == .queued
+    }
+
+    /// Whether `.cancelOutbound(messageHash)` run now is accounted for below `LoadGate`: this node
+    /// reports `.deliveryCancelled` for a message still preparing, the router for one it holds work
+    /// for, and nobody for one whose outcome is already in. False when neither knows the message.
+    static func cancelIsReported(_ state: State, messageHash hash: Data) -> Bool {
+        isPreparing(state, messageHash: hash) || state.router.hasOutboundState(for: hash)
+            || state.router.succeededMessages.contains(hash)
+    }
+
     /// Decide after the load: every send, link, path request and inbound message whose destination's
     /// rows have not loaded waits for them (`LoadGate`). Parents see each action once, when it is sent.
     public var body: some ReducerOf<Self> {
@@ -1678,8 +1693,7 @@ public struct LXMFNode {
                 // the delivery list nor the router; `dropStampJobs` below removes its job from the queue,
                 // or cancels its running search by job serial (`CancelID.stampSearch`).
                 // A queued job counts as searching: it leaves the queue without its search starting.
-                let wasSearching = state.inFlightDeliveryStamps.contains(hash)
-                    || state.preparingPhases[hash] == .stamping || state.preparingPhases[hash] == .queued
+                let wasSearching = Self.isPreparing(state, messageHash: hash)
                 state.inFlightDeliveryStamps.removeAll { $0 == hash }
                 state.preparingPhases[hash] = nil
                 state.directPacketReceipts[LXMFNode.directReceiptToken(hash)] = nil
