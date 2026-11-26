@@ -23,7 +23,16 @@ import ComposableArchitecture
 //  - `.lan`: AutoInterface. Multicast discovery reaches every node on the LAN, unicast reaches the
 //    node holding that link-local address.
 //
-// Faults: `unplug`/`plug` a node, or `loseNextFrames(from:)`.
+// Faults: `unplug`/`plug` a node, or `loseNextFrames(from:)`. Per medium: `leaveLAN`/`rejoinLAN`
+// take one node off the LAN while its TCP sockets stay up, `dropUplink(of:redialable:)` fails its
+// hub socket while the LAN stays up.
+//
+// What the LAN model does not do: there is ONE LAN segment, and every node on it hears every other
+// (no partial reachability between three nodes: A hears B and B hears C but A does not hear C);
+// no Wi-Fi to cellular change (a node's addresses never change, nothing re-dials on another
+// network); and `leaveLAN` raises NO interface-down event at the node. The node's AutoInterface
+// stays up and learns the peer is gone only as production does, by the peer's discovery packets
+// stopping (peering timeout 22 s, found by a 4 s job, so 22-26 s later).
 // Restarts: `relaunch(_:restoring:)` ends a client's process and starts a new one with the same
 // identity, handing back whatever the test chooses of what the host had saved.
 
@@ -231,6 +240,11 @@ final class NetworkPort {
     /// The next this-many link-packet proofs (`PROOF` packets with no context) this node writes are
     /// lost on the way (`MessagingWorld.loseNextPacketProofs`).
     fileprivate var packetProofsToLose = 0
+    /// While set, no LAN datagram leaves this node or reaches it (`MessagingWorld.leaveLAN`). Its
+    /// TCP sockets and its AutoInterface are untouched, and the node is told nothing.
+    fileprivate var offLAN = false
+    /// LAN datagrams delivered to this node, by the name of the node that sent them.
+    fileprivate var lanHeardFrom: [String: Int] = [:]
 
     fileprivate init(name: String, media: Set<Medium>, uplinkTo: String, isRelay: Bool, wiring: Wiring) {
         self.name = name
@@ -672,9 +686,10 @@ final class MessagingWorld {
                 let datagram = datagrams[sender.lanCarried]
                 sender.lanCarried += 1
                 moved = true
-                guard sender.reachable else { continue }
+                guard sender.reachable, !sender.offLAN else { continue }
                 let source = sender.wiring.linkLocal
-                for receiver in ports where receiver !== sender && receiver.reachable && receiver.media.contains(.lan) {
+                for receiver in ports where receiver !== sender && receiver.reachable && !receiver.offLAN
+                    && receiver.media.contains(.lan) {
                     let nic = receiver.wiring.nic
                     let event: AutoSocketEvent
                     switch datagram {
@@ -687,6 +702,7 @@ final class MessagingWorld {
                                           plane: port == AutoInterfaceWire.defaultDataPort ? .data : .unicastDiscovery,
                                           source: source, sourceScope: nic.index, payload: payload)
                     }
+                    receiver.lanHeardFrom[sender.name, default: 0] += 1
                     receiver.wiring.lanSessions.value.last?.yield(event)
                 }
                 await Task.megaYield()
@@ -1367,6 +1383,65 @@ extension MessagingWorld {
                               uplinkTo: relay.port.media.contains(.uplink) ? relay.port.uplinkTo : nil)
         await fresh.comeOnline()
         return fresh
+    }
+}
+
+// MARK: Per-medium faults
+
+extension MessagingWorld {
+    /// From now on no multicast or unicast LAN datagram leaves `node` or reaches it. Its hub or uplink
+    /// socket is untouched. Its AutoInterface stays up and the node is told nothing: no interface
+    /// goes down at it. It learns each LAN peer is gone only when the peer's discovery packets stop,
+    /// after the peering timeout (22-26 s), and every other node learns the same of it.
+    func leaveLAN(_ node: Messenger) { node.port.offLAN = true }
+
+    /// `node` is on the LAN again. Datagrams written while it was away were lost, not queued.
+    func rejoinLAN(_ node: Messenger) { node.port.offLAN = false }
+
+    /// The node's connection to its relay fails: it is told, the relay's side is not, and nothing
+    /// crosses until it dials again. The LAN is untouched. With `redialable`, the node must have been
+    /// built with `reconnectingUplinks` and dials again 5 s later; without, it must not have been, and
+    /// it stays down.
+    func dropUplink(of node: Messenger, redialable: Bool) {
+        precondition(node.reconnects == redialable,
+                     "redialable: \(redialable) needs a node built with reconnectingUplinks: \(redialable)")
+        precondition(node.port.media.contains(.uplink), "\(node.name) has no uplink")
+        dropSocket(of: node.port)
+    }
+
+    /// The medium of `sender`'s learned route to `recipient`: `.lan` when its interface id starts with
+    /// `auto:`, `.uplink` when it is the sender's connection to its relay, `.hub` when it is its TCP slot
+    /// on the shared segment, nil with no route.
+    func routeMedium(from sender: Messenger, to recipient: Messenger) -> Medium? {
+        guard let route = sender.store.state.endpoint.transport.learned[recipient.address] else { return nil }
+        let id = route.interfaceID.rawValue
+        if id.hasPrefix("auto:") { return .lan }
+        if sender.port.media.contains(.uplink), id == sender.relaySlotID.rawValue { return .uplink }
+        if sender.port.media.contains(.hub), id == "tcp:\(sender.name)" { return .hub }
+        preconditionFailure("\(sender.name)'s route to \(recipient.name) is on \(id), which is no medium it has")
+    }
+
+    /// DATA and LINKREQUEST packets for `destination` (what the push hub pushes) that the node wrote
+    /// to any of its TCP connections at or after `since` (virtual time since the world began), lost
+    /// frames included.
+    func packetsWrittenToHub(by node: Messenger, to destination: Data, since: Duration) -> Int {
+        var count = 0
+        for socket in node.port.wiring.sockets.values {
+            for (frame, at) in socket.out.value where at >= since {
+                var deframer = HDLCDeframer()
+                for raw in deframer.ingest(frame) {
+                    guard let packet = Packet(raw: raw), packet.destinationHash == destination,
+                          packet.packetType == .data || packet.packetType == .linkRequest else { continue }
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
+    /// LAN datagrams that reached `node` from `sender`, ever.
+    func lanDatagramsReceived(by node: Messenger, from sender: Messenger) -> Int {
+        node.port.lanHeardFrom[sender.name, default: 0]
     }
 }
 
