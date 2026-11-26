@@ -88,6 +88,7 @@ for the fixes the scenarios themselves found (`6db84d7` onwards), in each fix co
 | (this commit) an attempt counts only when something for the message goes on the wire (rulings R55, R56). A delivery link copy whose retry wait runs out while its link is down or being set up counts nothing and stays due (`LXMFRouter.State.dueAwaitingLink`, no timer); the next link request (or park path request) for its destination counts its attempt, one per request actually made and only while it is due, and the send on that link counts nothing more (`PendingDelivery.prepaid`; reference LXMRouter.py:3174-3184, 3208-3231); `.linkEstablished` sends due and prepaid copies at once. A hand-off reached by a link request's count is armed at that request's outcome (link up, or the establishing link's close; since the row after next, when the request goes on the wire), so a request refunded as never sent (`.refundEstablishment`) gives the copies' attempts back and arms nothing. A copy whose attempts are spent fails when its wait runs out; `giveUp` fails every link copy stranded on the destination. A Resource transfer that started while connected keeps its attempt when a hold kills it (one that started while held stays free, `PendingDelivery.startedWhileHeld`); the copy starts again only after its retry wait, so at most one attempt per retry wait; nothing fails while held | review F1: a link copy counted an attempt each time its timer fired, link up or not: after a 2-hour hold with the link 45 s late the message was handed off at release + 19.5 s and its direct leg failed at release + 49.5 s with nothing sent; on a fast flap 2 of its 5 attempts went out. F2: a Resource copy killed by every hold was refunded every time, so on an interface whose windows were shorter than the transfer it restarted 121 times in 20 minutes and never ended | `LXMFRouterLinkAttemptTests`: 2-hour hold with the link 15 s / 45 s late, both drop orders (attempt 2 is the release's link request, or none close-first; sent the moment the link is up; no hand-off); fast flap 5 s, up 3.5 s, link 1 s after each release: 5 attempts, 5 transmissions (2 before), hand-off 21 s, failed 51 s, both orders; a destination that never answers link requests on a stable connection (15 s establishment timeout, path answered in 1 s): hand-off 48 s (33 s since the row after next), failed 75 s, the message sent once, 5 link requests; a refunded request gives its attempt back and arms no hand-off; a destination given up fails the copy waiting on it; Resource fast flap (transfer never finishes): 5 transfers, hand-off 25 s, failed 45 s close-first / 55 s hold-first; a transfer started while held is free; one killed by a hold counts but fails nothing while held. Re-pinned (see the commit): `LXMFRouterFallbackTests.fallbackDueAtTheThirdLinkAttempt` (at the request's outcome; restored by the row after next), `LXMFRouterFlapTests.zeroTimeCyclesDoNotRestartAKilledTransfer`, `LXMFRouterHoldTests.holdKeepsTheAttemptOfATransferItKilledButFailsNothingWhileHeld`, `.holdCyclesCountOneAttemptPerLinkRequestMadeForTheDueCopy`, `LXMFRouterTests.routerDirectDeliveryBoundedWhenLinkNeverReturns`, `.routerStaleEstablishBudgetDoesNotTruncateTheNextMessage`, `LXMFRouterTransferTests.routerTransferFailureClosesTheLinkAndArmsOneRetry`, `LXMFNodeDirectReceiptTests.aLinkClosingBeforeTheReceiptLeavesTheMessageToTheRetryPath`, `LXMFSlowLinkRetryTests.aFailedResourceAndTheWaitAfterItsLinkRequestBothWaitTheStretchedWait`, `.aResourceOrphanedByALostLinkWaitsTheStretchedWait` | this commit |
 | (this commit) probe repairs share one budget per interface (ruling R57): at most 4 repairs of any kind (early or later) in any 30 minutes per interface id across reconnects, for the delivery probe and the propagation node's probe alike (`LXMFNode.State.repairsAt`, `LXMFServiceNode.State.nodeAllRepairsAt`; early repairs keep their 2 inside it). Node mode enabled on an interface already connected starts the node probe there, 75 s from the enable (review M5; a standalone node connects first and enables after, so its launch connection was never probed). A repair dated in the future (the clock stepped back) counts as made at the next read, for one window, instead of blocking the early budget for the size of the step (review M3). The unsent-search carry (`LXMFNode.State.unsentLinkSearchTime`) ends with its establishment saga (review M3). `NodeProbe.dueAt` lets `MessagingWorld.advance` stop at a node probe as it does at a delivery probe | review M2: a hub that answers on every other connection re-armed the later repairs at each answer: 22 full announces in 2 h, 7 in 30 minutes, sustained; M5: a node enabled while connected was never probed (24 h behind a deaf hub: no repair) | `HubFaultTests.aClientWhoseHubAnswersOnEveryOtherConnectionRepairsAtMostFourTimesIn30Minutes`, `.aNodeWhoseHubAnswersOnEveryOtherConnectionRepairsAtMostFourTimesIn30Minutes` (at most 4 repairs, plus one connect announce for the node, in any 30 minutes over 2 h of 200 s reconnects), `.aNodeEnabledOnAConnectedInterfaceProbesItsHub` (first repair 90 s after the enable); unit `LXMFNodeAnnounceProbeTests.aRepairDatedInTheFutureCountsForOneWindowAtMost`, `LXMFNodeUnsentLinkTests.theUnsentSearchCarryEndsWithItsSaga`. Row 7's `aHubThatNeverAnswersAProbeGetsExactlyFourRepairsInThreeHoursAndNoMoreInADay` (2 early + 2 later inside 1110 s) passes unchanged | this commit |
 | (this commit) the hand-off to the propagation node is armed when the link request is sent (ruling R58): `LXMFNode` reports the moment the router's LINKREQUEST is transmitted (LinkPlane's `localLinkOpened`) as `LXMFRouter.Action.linkRequestSent`, which arms the hand-offs that request's count reaches, for queued messages and counted copies alike. A request still in its key search, or stopped by the stale-route gate, sends nothing and can still be refunded (`.pathStale`), so it arms nothing; its outcome stays a fallback for a request whose transmission was never reported. A hand-off reached while held waits for the release (`LXMFRouter.State.handOffsDeferred`, review M1) | review round 3, I1: fix round 3 armed the hand-off at the request's outcome, so a send to an offline recipient reached the propagation node 15 s later (22 s → 37 s), and more on multi-hop or slow paths (the establishment timeout grows by 6 s per hop) | `ProductionTopologyTests.aMessageToAPhoneThatIsOffReachesTheNodeAtTheThirdLinkRequest` (a link-packet message and a Resource: accepted by the node 21-23 s after the send; 37 s without the fix), `.aMessageOnALinkThatNeverReturnsStillFails` (review M2, through the real `LinkSession` deadlines: the transfer dies with the link, the copy waits due for its re-requested link, and fails 72 s after the send); unit `LXMFRouterLinkAttemptTests.aHandOffReachedWhileHeldWaitsForTheRelease` (by transmission and by outcome); `.aDestinationThatNeverAnswersLinkRequestsHandsOffAndFailsOnTheClock` re-pinned 48 → 33 s; `LXMFRouterFallbackTests.fallbackDueAtTheThirdLinkAttempt` restored to a hand-off at the third request (once it is sent). The R55/R56 results do not move | this commit |
+| NOT LANDED (finding IS-1; no fix on any branch of ReTiCA, ReTiCAMsgr or rns-push as of 2026-11-26, task-0 §1). The closest landed work does not cover it: lib `780655c` (a route stranded on a gone interface yields to a live announce) and rns-push `825f58a` (the hub re-pins a bound client's path when any interface leaves Transport, the hub-side twin; its deployment is unverified) | a Mac on the same Wi-Fi as a phone had its route to the phone on the LAN. The phone went to sleep (off the LAN, hub socket closed), or walked off the Wi-Fi with the app open. The Mac's short message to it was never written to the hub, so it was never pushed, and the Mac's row read "Stored for pickup" from 20 s, not "Delivered" by the message. (In the app scenario's `watchesStore` setup it turned "Delivered" at 30 s, incidentally: the woken phone's full reconnect announce re-homed the Mac's route; with the hub's `binds_path_responses` change deployed, or without the watcher, it stays "Stored for pickup".) The phone got the node's copy only through a "propagated" push (if the hub watches that node's store; unverified for the deployed hub) or the next time it opened the app (or at the next 5-minute periodic sync, read not run). Cause: the opportunistic retry resends on the held LAN route and asks for no path while the router knows the destination (LXMFRouter.swift:1147-1155); Transport sends each copy into the departed LAN peer (Transport.swift:1307) or, once it is evicted, fails it `.interfaceUnavailable` (:1275-1278), which nothing consumes (TransportEndpoint.swift:710-711); ReTiCA never removes a route whose interface went (Transport.swift:1411-1427), where reference culls it within 5 s (Transport.py:1141-1144) | lib (`ReTiCANodeTests`): `InterfaceSwitchingTests.aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushed(size:asleep:)`, 4 cases (`.tiny`/`.resource` x `.justNow`/`.longEnoughToBeEvicted`); the `.tiny` cases are wrapped as IS-1 (10 known issues, 5 per case, each expectation in its own wrapper), the `.resource` cases pass (stored on the node at 30 s, link requests reach the hub and are pushed silently, collected once). App (in the ReTiCAMsgr repo, `ReTiCAMsgrCore`): `AppInterfaceSwitchingScenarioTests.aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushed(_:hub:)` (2 timings x 3 hub setups, 32 known issues across the suite), `.aMessageToAPhoneThatLeftTheWiFiButIsInTheForegroundArrivesOverTheHub(_:)` (2 cases). Same mechanism, no push: the three `.tiny` IS-1 cases of `InterfaceSwitchingTests` in the matrix below. These fail today by design; each wrapper fails its test the moment its expectation passes ("Known issue was not recorded"), so the wrappers come off when the fix lands | lib `5a90cbe` (text revised `485b641`); app `38daa93` (ReTiCAMsgr repo) |
 
 ## Quiet announces (live premise)
 
@@ -151,8 +152,9 @@ the harness by `LXMFNodeAnnounceGovernorTests.aReconnectInTheSameSecondStillEnds
 
 ## Known issues and documented limits
 
-The scenario suites carry no `withKnownIssue`: every defect they found is fixed (above). What is
-left are documented limits, each asserted as it behaves by the test named, so a change in that
+The scenario suites above carry no `withKnownIssue`: every defect they found is fixed. The one
+exception is the interface switching suites, which carry IS-1 as known issues (section "Interface
+switching" below). What is left in the suites above are documented limits, each asserted as it behaves by the test named, so a change in that
 behaviour fails the test.
 
 | Documented limit | Test |
@@ -244,6 +246,152 @@ one quiet announce every 90 minutes of connection, so the cull never happens. Li
 - Harness trap: `MessagingWorld.advance` now stops at each pending probe and steps 1 s
   while one awaits its answer; ReTiCAMsgr's `AppWorld` does not, so coarse steps there across a
   30-minute steady probe make clients repair (full announces).
+
+## Interface switching (simulated)
+
+The promise: a message I send arrives by whichever interface currently reaches the recipient, and a
+path that stopped working does not block the others. The pair covered is AutoInterface (the LAN) and
+the hub TCP uplink, with the push hub's dormant interface for a sleeping phone.
+
+Two suites, in two repositories:
+
+- **IST** (library): `InterfaceSwitchingTests` (`Tests/ReTiCANodeTests/InterfaceSwitchingTests.swift`)
+  on `MessagingWorld`; alice and bob on `[.uplink, .lan]`, one relay, one propagation node,
+  `fallbackToPropagation: true`. Sizes are `.tiny` and `.resource` (2000 bytes packed) only. Added in
+  `a7dbd4c`, revised `a7455d7`; the sleeping-phone test in `5a90cbe`, `485b641`.
+- **AIS** (app, in the ReTiCAMsgr repository, not this one):
+  `AppInterfaceSwitchingScenarioTests` in
+  `ReTiCAMsgrCore/Tests/ReTiCAMsgrCoreTests/AppInterfaceSwitchingScenarioTests.swift`, on `AppWorld`
+  (its LAN: `AppWorldLANTests`, app `d80a891`, `9f7ac7e`); alice's Mac and bob's iPhone, both
+  `onLAN`. App commit `38daa93`. It builds against ReTiCA main `0741a82`, not against this branch.
+
+Each cell names scenarios; "(lib)" is IST, "(app)" is AIS. A scenario marked **IS-1** is wrapped as
+a known issue (see below); "pass" means every expectation passes. Where a test runs two sizes, the
+result is given per size. "First path" is the interface the sender's route to the recipient is on
+when the message is sent, except in the first hub-first row.
+
+### LAN-first (the sender's route to the recipient is the LAN's)
+
+| First path's state when the message is sent | recipient online on the other interface | recipient asleep, registered for push | recipient asleep, not registered | recipient off |
+|---|---|---|---|---|
+| goes down cleanly at the sender | (lib) `IST.whenTheSendersLANGoesDownTheMessageGoesByTheHub`: tiny **IS-1**, resource pass | none | none | none |
+| up, peer left it seconds ago | (lib) `IST.aRecipientWhoLeftTheLANButIsOnTheHubStillGetsTheMessage`: tiny **IS-1**, resource pass; (app) `AIS.aMessageToAPhoneThatLeftTheWiFiButIsInTheForegroundArrivesOverTheHub`, `justNow`: **IS-1** | (lib) `IST.aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushed`, `.justNow`: tiny **IS-1**, resource pass; (app) `AIS.aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushed`, `justNow` x 3 hub setups: **IS-1**; (app) `AIS.aLongMessageToASleepingPhoneWithAStaleLANPathIsStoredAndCollected` (2000 bytes, `justNow` only): pass | (app) `AIS.anUnregisteredPhoneAsleepWithAStaleLANPathGetsTheMessageFromTheNode` (`justNow`, short message): pass | (lib) `IST.aRecipientWhoLeftBothIsStoredOnTheNodeNotFailed`: pass; (lib) `IST.aStaleLANPathDoesNotMakeTheSenderLookForTheRecipientForever` (resource only): pass |
+| up, peer left it long ago | (lib) `IST.aRecipientWhoLeftTheLANLongAgoGetsTheMessageByTheHub`: tiny **IS-1**, resource pass; (app) `AIS.aMessageToAPhoneThatLeftTheWiFiButIsInTheForegroundArrivesOverTheHub`, `longEnoughToBeEvicted`: **IS-1** | (lib) `IST.aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushed`, `.longEnoughToBeEvicted`: tiny **IS-1**, resource pass; (app) `AIS.aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushed`, `longEnoughToBeEvicted` x 3 hub setups: **IS-1** | none | none |
+| peer moved to the other interface | none | none | none | none |
+| comes back mid-send | (lib) `IST.whenTheLANComesBackMidSendTheMessageArrivesOnce`: pass; (lib) `IST.aRecipientFlappingOnTheLANEveryTenSecondsCostsNoExtraAnnouncesOrFailedSends` (a guard on cost, tiny only): pass | none | none | none |
+
+"Long ago" is a minute: the sender's AutoInterface has evicted the peer (22-26 s) and holds a
+stranded route. In "seconds ago" it still holds the peer. In every "left" row the recipient is on the
+hub throughout; a recipient that first appears on the hub as it leaves the LAN is the "moved" row,
+and no scenario sends to one.
+
+### Hub-first (the sender's route to the recipient is the hub's, or the hub is what fails)
+
+| First path's state when the message is sent | recipient online on the other interface | recipient asleep, registered for push | recipient asleep, not registered | recipient off |
+|---|---|---|---|---|
+| goes down cleanly at the sender | (lib) `IST.whenTheSendersHubSocketDropsTheMessageGoesByTheLAN`: pass (its premise is a LAN route; it is the sender's hub socket that drops) | none | none | none |
+| up, peer left it seconds ago | none | none | none | none |
+| up, peer left it long ago | none | none | none | none |
+| peer moved to the other interface | (lib) `IST.aRecipientWhoMovedFromTheHubToTheLANIsReachedOnTheLAN`: pass; (app) `AIS.aPhoneThatComesHomeIsReachedOnTheLANAgain`, both cases (the phone comes home to the LAN; the guard case, where it stays away, keeps the hub route): pass | none | none | none |
+| comes back mid-send | none | none | none | none |
+
+### Interface pairs not covered at all
+
+- BLE and TCP: none.
+- Radio (Meshtastic) and TCP: none.
+- BLE and LAN: none.
+- Wi-Fi and cellular: none. Neither harness changes a node's network or address (see the limits).
+- Three or more interfaces: none. Every scenario has two media, and the LAN model has one segment.
+
+### Findings
+
+**IS-1** (open; fix not landed, see the history row above; each expectation is wrapped on its own, so
+a fix makes the wrapped test fail until the wrapper is removed). A short message to a recipient whose
+LAN route is stale is never sent by the hub, though the hub reaches the recipient throughout. In
+IST it is the `.tiny` case of every scenario marked IS-1 above (15 known issues in the matrix tests,
+10 in the sleeping-phone test: 25 in all); in AIS it is every case of the two scenarios marked IS-1
+(32 known issues). Per-size result of those scenarios: a Resource-sized message arrives by the hub
+in 0-30 s (IST), and goes to the node in the sleeping-phone case. What the person sees is in the
+history row. The pinned bounds for the wrapped expectations are what reference RNS/LXMF would meet
+(17 s, 31 s or 5 s, by case), not what ReTiCA does.
+
+### Limits
+
+Each bound below is pinned at the value measured; the timer that sets it is named. Times are virtual
+seconds from the send.
+
+| Scenario | Bound | Timer that sets it |
+|---|---|---|
+| (lib) sender's LAN goes down, resource; and recipient left the LAN long ago, resource | at most 1 s | none: the stale-route gate fails the link at once (`.pathStale`, TransportEndpoint.swift:426) and the hub's answer re-homes the route (Transport.swift:1761-1773) in the same instant |
+| (lib) sender's LAN goes down, tiny (**IS-1**, wrapped) | at most 17 s (reference's) | reference: cull 5 s (Transport.py:345), `DELIVERY_RETRY_WAIT` 10 s, 4 s outbound pass |
+| (lib) sender's hub socket drops, both sizes; recipient moved from the hub to the LAN, both sizes | at most 1 s | none: the LAN route is live; for the move, bob's host announce on the new LAN peer is a newer emission |
+| (lib) recipient left the LAN seconds ago, resource | at most 31 s (measured 30 s) | two link establishment timeouts (`LinkTiming.defaultEstablishmentTimeout`, 15 s): both links go into the LAN peer still registered, which is evicted 22-26 s after he left |
+| (lib) recipient left the LAN seconds ago, tiny (**IS-1**, wrapped) | at most 31 s (reference's) | reference: peering timeout 22 s (AutoInterface.py:61), third attempt about 24 s, next 4 s pass |
+| (lib) recipient left the LAN long ago, tiny (**IS-1**, wrapped) | at most 5 s (reference's) | reference: path already culled, asks at once (LXMRouter.py:2105-2108), next 4 s pass |
+| (lib) recipient off | stored on the node at most 20 s (tiny), 30 s (resource); never failed in 30 minutes | hand-off at the third attempt (`propagationFallbackAfterAttempts` 3): two retry waits of 10 s (`retryWaitSeconds`), or two 15 s establishment timeouts |
+| (lib) LAN comes back mid-send | at most 10 s (tiny), 15 s (resource); 1 attempt; arrives by the LAN | one retry wait (10 s); one establishment timeout (15 s) |
+| (lib) recipient flapping on the LAN every 10 s | all 5 messages confirmed; the sender's full announces while flapping at most those while steady (0 and 0 measured) | none; 10 s off is under the 22 s peering timeout, so no interface event fires |
+| (lib) stale LAN path, recipient off both, resource | exactly 6 path requests, all within 75 s, none in the next 28.75 minutes | one request per failed link (15 s establishment timeout) until the establishment budget (`LXMFDelivery.maxAttempts` 5; give-up at LXMFRouter.swift:1189-1190) |
+| (lib) sleeping phone, stale LAN path, resource | stored on the node at most 30 s, collected once; 1 link request pushed (`justNow`) or 3 (`longEnoughToBeEvicted`), silent | third attempt after two 15 s establishment timeouts; a pushed LINKREQUEST is reported and not acted on (lib `dbf878c`) |
+| (lib) sleeping phone, stale LAN path, tiny (**IS-1**, wrapped) | pushed within 31 s (`justNow`) or 5 s (`longEnoughToBeEvicted`) (reference's); measured: never in 120 s, stored on the node at 20 s | as for the two tiny rows above |
+| (app) sleeping phone or phone off the Wi-Fi, short message (**IS-1**, wrapped) | the same bounds as the two rows above (31 s, 5 s); measured: never pushed, never Delivered by the hub within 120 s except the 30 s case in the history row; stored for pickup at 20 s | as above; the phone's copy at 20 s through the "propagated" push, else on opening the app |
+| (app) unregistered sleeping phone, short | stored for pickup within 20 s; shown once on opening the app | third attempt after two 10 s retry waits |
+| (app) sleeping phone, 2000 bytes | stored within 30 s (measured 22 s); collected once | third attempt after two 15 s establishment timeouts; the "propagated" push wakes the app |
+| (app) phone comes home to the LAN | Delivered at 0 s, over the LAN; peered and on the LAN within 2 s | the phone's announce on the new `auto:` interface (AppFeature.swift:1978-1979) |
+
+Each pinned bound is a measured value: a change in a timer fails the test that names it, and that is
+the limit moving, not necessarily a regression.
+
+What the harnesses do not model:
+
+- **The LAN (both harnesses).** One LAN segment, every node on it hears every other (no partial
+  reachability, which would need three nodes); no Wi-Fi to cellular change, no address change, no NIC
+  loss, nothing re-dials on another network; no datagram lost, delayed or reordered except by
+  `leaveLAN`; the Local Network permission is always granted. `leaveLAN` raises no interface-down
+  event at the node: it learns by the peering timeout (22 s, a 4 s job, so 22-26 s). The library
+  model's `stopLAN` is a clean stop (`.auto(.stop)` or `.removeAuto`). In the app world, a send into
+  a stopped session (the ENXIO failure of the mock driver) is not observable in any scenario: a
+  stopped AutoInterface sends nothing, so only "a stopped phone hears nothing" is proven.
+- **The hub.** The library relay is never told a client's socket closed, which stands for the push
+  hub's dormant interface; it learns a client only from announces. The app world's hub has no
+  standby interfaces and does not re-pin paths every 10 s the way rns-push does (it models the
+  binding re-pin of a registered phone only), and has no LAN of its own, so a real hub's
+  AutoInterface giving the Mac a second copy of Bob's announces is not modelled. Whether the
+  deployed hub sets `propagation_store` (the "propagated" push) is unverified, and so is whether
+  rns-push `825f58a` is deployed.
+- **Push and wake timing (app).** The "propagated" push is modelled on and immediate: no 3 s watcher
+  poll, no APNs latency, no rate limit or batching, no iOS wake throttling, and the real wake holds the
+  process about 20 s. The "Delivered at 30 s" in the `watchesStore` case needs that push to wake the
+  phone before the Mac's attempts at 30 s and 40 s; whether the real phone's reconnect announce
+  arrives in time was not run. The suspended iOS process runs nothing; the world keeps its timers.
+- **Syncing (library).** `foreground(injecting:)` does not sync from the node, and the world has no
+  "propagated" push, so the library sleeping-phone test's empty inbox after opening is partly the
+  harness; the person-visible outcome is the app suite's. The app suites run with the periodic sync
+  off, so the delay without the store watcher (up to `propagationSyncInterval`, 5 minutes) is read,
+  not run.
+- **No hub at launch (app).** A LAN phone launched with no hub redials every 5 s (each dial is in
+  the dial history); the lifting of the refusal when the hub starts later is untested.
+- **Attempt counts (library).** `attemptsCounted(for:)` samples at each drain; a count that rises and
+  settles inside one carry pass could be missed.
+- **Sizes.** IST runs `.tiny` and `.resource` only; AIS sends short messages, and 2000 bytes in one
+  scenario (`justNow` only). The 400 to 431 byte one-packet-over-a-link band is not run in either.
+- **Two outcomes for one message.** A message that takes three attempts can be reported
+  `.confirmed` and `.acceptedByPropagationNode` and leave a stored copy on the node (the documented
+  contract, LXMFNode.swift:574-582). The "arrives" scenarios assert "confirmed, never failed", not
+  "only confirmed".
+
+Open gaps, in order of cost:
+
+- **A cost-guard gap:** a flap longer than the 22 s peering timeout (the peer is evicted and added
+  back each cycle, and the host announces on every `interfaceConnected`) is untested, so its
+  announce cost is unguarded. The 10 s flap test cannot fail on announces (see the table).
+- IS-1 against a real device, and against a real hub, is not run; the app suite is the nearest.
+- What a fixed ReTiCA does to a short message to a sleeping phone after the 20 s hand-off (the pushed
+  copy and the node copy both reaching the phone) is untested until a fix exists. The wrappers assert
+  one inbox entry, so a duplicate will surface then.
+- AIS scenario 5 (2000 bytes) runs `justNow` only; the sleeping-phone Resource case after the eviction
+  is covered in IST only.
+- Hub-first rows 2 and 3 (the recipient left the hub, the LAN still reaches them) have no scenario.
 
 ## Running the live tier
 
