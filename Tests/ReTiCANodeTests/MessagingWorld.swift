@@ -1503,8 +1503,10 @@ extension MessagingWorld {
         node.port.lanHeardFrom[sender.name, default: 0]
     }
 
-    /// The host stops the node's AutoInterface, as ReTiCAMsgr does on iOS when it goes to the
-    /// background (`.auto(.stop)`): every LAN peer is reported down AT THE NODE at once
+    /// The host stops the node's AutoInterface cleanly. It sends `.auto(.stop)`, as ReTiCAMsgr does on
+    /// iOS when it goes to the background, and stands for any clean LAN stop: turning the LAN setting
+    /// off (`.removeAuto`) runs the same `disconnectAllAutoPeers` (TransportEndpoint.swift:855-866).
+    /// Every LAN peer is reported down AT THE NODE at once
     /// (`TransportEndpoint` `.auto(.interface(.stop))` → `disconnectAllAutoPeers`), and it neither
     /// sends nor hears anything on the LAN from now on. Its TCP sockets are untouched. The OTHER
     /// nodes are told nothing and evict it after the peering timeout (22-26 s).
