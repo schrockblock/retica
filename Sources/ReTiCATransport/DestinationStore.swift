@@ -1,5 +1,6 @@
 import Foundation
 import ComposableArchitecture
+import ReTiCA
 
 /// Where a host keeps the destination tables (`Transport.State.knownDestinations`,
 /// `Transport.State.learned`, `LXMFNode.State.learnedPeers`) between launches.
@@ -88,15 +89,34 @@ public struct DestinationStore: Sendable {
     public var load: @Sendable (_ hashes: [Data]) async -> [Record]
     public var expire: @Sendable (_ cutoffs: Cutoffs) async -> Void
     public var flush: @Sendable () async -> Void
+    /// Takes one announce for a destination outside the working set: checks it and writes its rows
+    /// (`AnnounceIngest.rows(for:stored:)`). Must return promptly; a buffering store queues.
+    public var ingest: @Sendable (_ announce: AnnounceIngest) async -> Void
+    /// Records whose hash sorts after `after` (nil: from the start), ascending by hash, at most `limit`.
+    public var loadPage: @Sendable (_ after: Data?, _ limit: Int) async -> [Record]
 
     public init(save: @escaping @Sendable (_ records: [Record]) async -> Void,
                 load: @escaping @Sendable (_ hashes: [Data]) async -> [Record],
                 expire: @escaping @Sendable (_ cutoffs: Cutoffs) async -> Void,
-                flush: @escaping @Sendable () async -> Void) {
+                flush: @escaping @Sendable () async -> Void,
+                ingest: @escaping @Sendable (_ announce: AnnounceIngest) async -> Void,
+                loadPage: @escaping @Sendable (_ after: Data?, _ limit: Int) async -> [Record]) {
         self.save = save
         self.load = load
         self.expire = expire
         self.flush = flush
+        self.ingest = ingest
+        self.loadPage = loadPage
+    }
+
+    /// A store without the ingest and page closures: `ingest` drops the announce and `loadPage`
+    /// answers empty. What a host written before normal mode supplies.
+    public init(save: @escaping @Sendable (_ records: [Record]) async -> Void,
+                load: @escaping @Sendable (_ hashes: [Data]) async -> [Record],
+                expire: @escaping @Sendable (_ cutoffs: Cutoffs) async -> Void,
+                flush: @escaping @Sendable () async -> Void) {
+        self.init(save: save, load: load, expire: expire, flush: flush,
+                  ingest: { _ in }, loadPage: { _, _ in [] })
     }
 
     /// A store that holds the rows in memory only. Guarded by a lock, not an actor, so `save`
@@ -131,7 +151,28 @@ public struct DestinationStore: Sendable {
                     table = kept
                 }
             },
-            flush: {}
+            flush: {},
+            ingest: { announce in
+                table.withValue { table in
+                    // rows(for:) is nil for a rejected announce, so a bad one never reaches the table.
+                    guard let hash = Packet(raw: announce.raw)?.destinationHash,
+                          let rows = AnnounceIngest.rows(for: announce, stored: table[hash])
+                    else { return }
+                    if var held = table[hash] {
+                        held.absorb(rows)
+                        table[hash] = held
+                    } else {
+                        table[hash] = rows
+                    }
+                }
+            },
+            loadPage: { after, limit in
+                let held = table.value
+                let sorted = held.values.filter { !$0.isEmpty }
+                    .sorted { $0.hash.lexicographicallyPrecedes($1.hash) }
+                let rest = after.map { after in sorted.filter { after.lexicographicallyPrecedes($0.hash) } } ?? sorted
+                return Array(rest.prefix(max(0, limit)))
+            }
         )
     }
 }
