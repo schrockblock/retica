@@ -1,0 +1,96 @@
+import Foundation
+import ComposableArchitecture
+import ReTiCA
+import ReTiCATransport
+
+/// Decide after the load. Wraps `LXMFNode`'s reducer: an action whose decision reads a destination's
+/// rows (`LXMFNode.loadDependency`) runs only once those rows are in state.
+///
+/// In normal mode (and during the full-table load) a destination's rows are in state only once it is
+/// in the working set and its load has returned (`Transport.State.rowsLoaded(for:)`). Deciding before
+/// that would send to a stored contact without its ratchet or stamp cost, wait on a network path
+/// request for a path the store holds, and show a stored contact's message as unverified. So such an
+/// action is held in `LXMFNode.State.heldForLoad`, the destination is joined to the working set
+/// (which loads it by key), and when the load lands the held actions run through the node, in order,
+/// inside the reduce of that `.destinationsLoaded`, after the node has applied the loaded rows.
+///
+/// - A queue that exists takes every later action for its destination, so order is kept.
+/// - In full-table mode with no load running every destination's rows are loaded: nothing is held.
+/// - At most `LXMFNode.heldInboundLimit` inbound messages are held; one more goes to the node at
+///   once, as it would without the gate. Nothing is dropped.
+/// - A held path request is dropped when the load brought a usable path (`reachableLearned`): the
+///   destination needs no network request.
+/// - A removal from the working set that crosses an in-flight load loses: the load re-adds the
+///   destination and releases its queue.
+///
+/// The node never sees a held action until it is released; a parent sees it once, when it is sent.
+struct LoadGate<Base: Reducer<LXMFNode.State, LXMFNode.Action>>: Reducer {
+    let base: Base
+
+    init(@ReducerBuilder<LXMFNode.State, LXMFNode.Action> _ base: () -> Base) {
+        self.base = base()
+    }
+
+    func reduce(into state: inout LXMFNode.State, action: LXMFNode.Action) -> Effect<LXMFNode.Action> {
+        if case let .endpoint(.transport(.destinationsLoaded(requested, _))) = action {
+            return release(&state, loaded: action, requested: requested)
+        }
+        guard let hash = LXMFNode.loadDependency(of: action, in: state) else {
+            return base.reduce(into: &state, action: action)
+        }
+        let queued = state.heldForLoad[hash] != nil
+        guard queued || !state.endpoint.transport.rowsLoaded(for: hash) else {
+            return base.reduce(into: &state, action: action)
+        }
+        if Self.isInbound(action), Self.heldInboundCount(state) >= LXMFNode.heldInboundLimit {
+            return base.reduce(into: &state, action: action)
+        }
+        var held = state.heldForLoad
+        held[hash, default: []].append(action)
+        state.heldForLoad = held
+        guard !queued else { return .none }
+        // A new queue: join the destination to the working set, which loads it by key (in normal
+        // mode, and during the full-table load, whose pages would come too late).
+        return base.reduce(into: &state, action: .endpoint(.transport(.addToWorkingSet([hash]))))
+    }
+
+    /// The load lands: the node applies it first, then each answered queue runs through the node, in
+    /// hash byte order and in order within a queue, with every effect merged.
+    private func release(_ state: inout LXMFNode.State, loaded: LXMFNode.Action,
+                         requested: Set<Data>) -> Effect<LXMFNode.Action> {
+        let applied = base.reduce(into: &state, action: loaded)
+        guard !state.heldForLoad.isEmpty else { return applied }
+        var effects = [applied]
+        for hash in requested.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+            guard state.heldForLoad[hash] != nil else { continue }
+            var held = state.heldForLoad
+            let queue = held.removeValue(forKey: hash) ?? []
+            state.heldForLoad = held
+            for action in queue {
+                if Self.isPathRequest(action), state.endpoint.transport.reachableLearned(hash) != nil { continue }
+                effects.append(base.reduce(into: &state, action: action))
+            }
+        }
+        return .merge(effects)
+    }
+
+    private static func isInbound(_ action: LXMFNode.Action) -> Bool {
+        if case .router(.received) = action { return true }
+        return false
+    }
+
+    private static func heldInboundCount(_ state: LXMFNode.State) -> Int {
+        state.heldForLoad.values.reduce(0) { count, queue in count + queue.filter(isInbound).count }
+    }
+
+    /// Any of the four forms of a path request the gate holds.
+    private static func isPathRequest(_ action: LXMFNode.Action) -> Bool {
+        switch action {
+        case .endpoint(.requestPath), .endpoint(.requestPathOn),
+             .endpoint(.transport(.requestPath)), .endpoint(.transport(.requestPathOn)):
+            return true
+        default:
+            return false
+        }
+    }
+}

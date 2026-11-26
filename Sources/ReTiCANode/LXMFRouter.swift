@@ -1325,6 +1325,8 @@ public struct LXMFRouter {
                 return .none
 
             case let .received(method, destinationHash, data):
+                // `LXMFNode`'s `LoadGate` has already waited for the sender's rows (`sender(of:)`),
+                // so a stored sender's identity is in `knownIdentities` by now.
                 let reconstructed: LXMessage?
                 switch method {
                 case .opportunistic:
@@ -2109,6 +2111,20 @@ public struct LXMFRouter {
                 return .none
             }
         }
+    }
+
+    /// The sender (source hash) an inbound `.received` claims, read from the header bytes without
+    /// unpacking the message; nil for any other action and for data too short to hold a header.
+    /// An opportunistic payload starts with the source hash (the destination hash travelled in the
+    /// packet header); a link message or propagated download carries the destination hash first.
+    /// Unauthenticated: it only says whose rows to load before `.received` checks the signature.
+    static func sender(of action: Action) -> Data? {
+        guard case let .received(method, _, data) = action else { return nil }
+        let length = LXMessage.destinationLength
+        let offset = method == .opportunistic ? 0 : length
+        guard data.count >= offset + length + LXMessage.signatureLength else { return nil }
+        let start = data.startIndex + offset
+        return Data(data[start..<(start + length)])
     }
 }
 

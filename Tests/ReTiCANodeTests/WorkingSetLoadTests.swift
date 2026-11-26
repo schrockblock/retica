@@ -168,8 +168,10 @@ private let day: TimeInterval = 24 * 60 * 60
         let h = wsHash(Identity())
 
         await store.send(.endpoint(.openLink(destinationHash: h)))
-        // Normal mode: joined through Transport's own action, which loads the destination.
-        await store.receive(\.endpoint.transport.addToWorkingSet, timeout: .seconds(5))
+        // Normal mode: the load gate (Task 6) holds the open and joins the destination through
+        // Transport's own `.addToWorkingSet`, run in the same reduce, which loads it.
+        #expect(store.state.endpoint.transport.workingSet.contains(h))
+        await store.receive(\.delegate.destinationsLoaded, timeout: .seconds(5))
         #expect(store.state.endpoint.transport.workingSet.contains(h))
     }
 }

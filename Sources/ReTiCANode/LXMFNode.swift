@@ -127,6 +127,11 @@ public struct LXMFNode {
         /// Our `lxmf.delivery` destination hash, set when `registerDelivery` is called (nil = not registered).
         /// Used to scope packet proving to inbound direct-delivery links only.
         public var deliveryDestinationHash: Data?
+        /// Work held until a destination's rows load (normal mode, or during the full-table load):
+        /// destination hash → the actions whose decision reads those rows, oldest first. See
+        /// `LoadGate`. A queue exists only while its destination's load is in flight, and is run
+        /// through the node, in order, in the reduce of the `.destinationsLoaded` that answers it.
+        public var heldForLoad: [Data: [LXMFNode.Action]] = [:]
 
         /// Whether the hub on each outbound TCP client interface heard our delivery announce, by
         /// interface: see `AnnounceProbe`. Bound: one entry per connected interface whose profile
@@ -1127,7 +1132,48 @@ public struct LXMFNode {
     @Dependency(\.destinationStore) var destinationStore
     public init() {}
 
+    /// Inbound messages `LoadGate` holds at most, across every destination. A message arriving when
+    /// this many are held goes to the router at once, as it would without the gate (unvalidated when
+    /// its sender is unknown): none is dropped.
+    static let heldInboundLimit = 64
+
+    /// The destination whose rows `action`'s decision reads, when `LoadGate` must wait for them to
+    /// load before running it: the recipient of a send, the node of a propagation-node change or
+    /// sync, the far end of a link or path request, the sender of an inbound message. Nil for every
+    /// other action, and for our own destinations.
+    static func loadDependency(of action: Action, in state: State) -> Data? {
+        let hash: Data?
+        switch action {
+        case let .send(destinationHash, _, _, _): hash = destinationHash
+        case let .sendMessage(message, _): hash = message.destinationHash
+        case let .sendViaPropagation(destinationHash, _, _): hash = destinationHash
+        case let .setPropagationNode(destinationHash): hash = destinationHash
+        case .syncFromPropagationNode: hash = state.router.outboundPropagationNode
+        case let .endpoint(.send(destinationHash, _, _)): hash = destinationHash
+        case let .endpoint(.openLink(destinationHash)): hash = destinationHash
+        case let .endpoint(.openOwnedLink(destinationHash, _)): hash = destinationHash
+        case let .endpoint(.requestPath(destinationHash)): hash = destinationHash
+        case let .endpoint(.requestPathOn(_, destinationHash)): hash = destinationHash
+        case let .endpoint(.transport(.send(destinationHash, _, _))): hash = destinationHash
+        case let .endpoint(.transport(.requestPath(destinationHash))): hash = destinationHash
+        case let .endpoint(.transport(.requestPathOn(_, destinationHash))): hash = destinationHash
+        case let .router(.send(message, _)): hash = message.destinationHash
+        case let .router(routerAction): hash = LXMFRouter.sender(of: routerAction)
+        default: hash = nil
+        }
+        guard let hash, state.endpoint.transport.localDestinations[hash] == nil else { return nil }
+        return hash
+    }
+
+    /// Decide after the load: every send, link, path request and inbound message whose destination's
+    /// rows have not loaded waits for them (`LoadGate`). Parents see each action once, when it is sent.
     public var body: some ReducerOf<Self> {
+        LoadGate { core }
+    }
+
+    /// The node itself, without the load gate.
+    @ReducerBuilder<State, Action>
+    var core: some ReducerOf<Self> {
         Scope(state: \.endpoint, action: \.endpoint) { TransportEndpoint() }
         Scope(state: \.router, action: \.router) { LXMFRouter() }
         // The unsent-search carry belongs to one establishment saga (review M3): once the router has

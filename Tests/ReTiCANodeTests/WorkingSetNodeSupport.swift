@@ -18,9 +18,12 @@ struct WSDelegateRecorder: Reducer {
     typealias State = LXMFNode.State
     typealias Action = LXMFNode.Action
     let loads: LockIsolated<[Set<Data>]>
+    /// Every action the node is sent, in order, when set.
+    var actions: WSActionLog? = nil
 
     var body: some Reducer<State, Action> {
         Reduce { _, action in
+            actions?.append(action)
             if case let .delegate(.destinationsLoaded(hashes)) = action { loads.withValue { $0.append(hashes) } }
             return .none
         }
@@ -29,18 +32,22 @@ struct WSDelegateRecorder: Reducer {
 }
 
 /// An LXMFNode on interface `wsIface` in `mode`, with `destinations` as its store, both clocks at
-/// `wsT0` and exhaustivity off. `recordingLoadsIn` collects every `.destinationsLoaded` delegate.
+/// `wsT0` and exhaustivity off. `recordingLoadsIn` collects every `.destinationsLoaded` delegate,
+/// `recordingActionsIn` every action the node is sent. `stamps` replaces the live stamp searches.
 @MainActor
 func wsNode(_ destinations: DestinationStore, mode: Transport.TableMode = .workingSet,
-            recordingLoadsIn loads: LockIsolated<[Set<Data>]> = LockIsolated([])) async -> TestStoreOf<LXMFNode> {
+            recordingLoadsIn loads: LockIsolated<[Set<Data>]> = LockIsolated([]),
+            recordingActionsIn actions: WSActionLog? = nil,
+            stamps: LXMFStampGenerator? = nil) async -> TestStoreOf<LXMFNode> {
     let store = TestStore(initialState: LXMFNode.State(identity: Identity(), endpoint: TransportEndpoint.State())) {
-        WSDelegateRecorder(loads: loads)
+        WSDelegateRecorder(loads: loads, actions: actions)
     } withDependencies: {
         $0.continuousClock = TestClock()
         $0.date = .constant(wsT0)
         $0.transportDate = DateGenerator { wsT0 }
         $0.uuid = .incrementing
         $0.destinationStore = destinations
+        if let stamps { $0.lxmfStampGenerator = stamps }
     }
     store.exhaustivity = .off
     await store.send(.endpoint(.transport(.interfaceConnected(wsIface, .tcp))))
@@ -109,4 +116,59 @@ func wsGatedStore() -> (store: DestinationStore, release: @Sendable () async -> 
         return records
     }
     return (store, { await gate.open() })
+}
+
+/// Stamp searches that never end (until cancelled), so a test can read the stamp queue's order.
+let wsHangingStamps = LXMFStampGenerator(
+    deliveryStamp: { _, _ in
+        while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+        return nil
+    },
+    propagationPack: { _, _, _, _, _ in
+        while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+        return nil
+    })
+
+/// Polls `condition` on the main actor, letting effects run, for up to `seconds`. A test store's
+/// `state` moves only when a received action is asserted, so each poll first skips (accepts) every
+/// action received so far.
+@MainActor
+func wsEventually(_ store: TestStoreOf<LXMFNode>, _ seconds: Double = 10,
+                  _ condition: () -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        await store.skipReceivedActions(strict: false)
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    await store.skipReceivedActions(strict: false)
+    return condition()
+}
+
+/// Every action a node was sent, in order (`LXMFNode.Action` is not `Sendable`, so not a
+/// `LockIsolated`).
+final class WSActionLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var actions: [LXMFNode.Action] = []
+    func append(_ action: LXMFNode.Action) { lock.withLock { actions.append(action) } }
+    var value: [LXMFNode.Action] { lock.withLock { actions } }
+}
+
+/// Lets the effects already started run for `milliseconds`, then accepts every action received, so
+/// `store.state` shows their outcome (for asserting that something did not happen).
+@MainActor
+func wsSettle(_ store: TestStoreOf<LXMFNode>, milliseconds: Int = 200) async {
+    try? await Task.sleep(for: .milliseconds(milliseconds))
+    await store.skipReceivedActions(strict: false)
+}
+
+/// The raw packets the node handed interface `wsIface`, in order, from a recording of its actions.
+func wsTransmitted(_ actions: WSActionLog) -> [Packet] {
+    actions.value.compactMap { action in
+        switch action {
+        case let .endpoint(.transport(.delegate(.transmit(id, raw)))) where id == wsIface: return Packet(raw: raw)
+        case let .endpoint(.linkPlane(.delegate(.transmit(id, raw)))) where id == wsIface: return Packet(raw: raw)
+        default: return nil
+        }
+    }
 }
