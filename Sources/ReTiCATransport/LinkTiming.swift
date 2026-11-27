@@ -51,9 +51,14 @@ public enum LinkTiming {
                    2 * firstHopLatency(bitrate: bitrate) + establishmentTimeoutPerHop)
     }
 
-    /// The least a link's round trip can measure: its handshake's bytes (reference
+    /// The floor of the rtt a link's timers use: its handshake's bytes (reference
     /// `link.establishment_cost`, the LINKREQUEST and the LRPROOF, Link.py:215, :401, :459, :496) at
     /// the first hop's `bitrate`. 0 when the bitrate is unknown.
+    ///
+    /// It is NOT a lower bound on a real round trip. A paced interface's declared bitrate is its
+    /// pacing (one fragment per delay), not its air rate, and a real LoRa handshake can complete
+    /// faster than this. The floor models what reference MEASURES on such a link, an rtt inflated
+    /// by the write loop's delay (below), so ReTiCA's timers come out where reference's do.
     ///
     /// Why a floor. Reference measures rtt from the LINKREQUEST to its proof (Link.py:504) and feeds
     /// it to every link timer: the packet receipt (`max(rtt·6, 5 ms)`, Packet.py:430), the request
@@ -69,7 +74,8 @@ public enum LinkTiming {
     /// MeshCoreLinkPacing), so this floor restores about one delay, what reference measures, without
     /// slowing anything down. A measurement above the floor (a real radio's airtime, an RNode's
     /// driver) is kept. On TCP, the LAN and BLE the floor is under 25 ms. `LinkSession.State.timingRTT`
-    /// applies it to the traffic timers only; its comment says why not to the keepalive.
+    /// applies it to every timer the rtt drives: the traffic timers, the keepalive and stale time
+    /// (360 s and 720 s on LongFast), the channel, the rtt handed to Resources and the LRRTT.
     public static func handshakeAirtime(bytes: Int, bitrate: Int?) -> TimeInterval {
         guard let bitrate, bitrate > 0, bytes > 0 else { return 0 }
         return Double(bytes * 8) / Double(bitrate)

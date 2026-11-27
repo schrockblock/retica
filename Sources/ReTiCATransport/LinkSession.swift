@@ -169,8 +169,9 @@ public struct LinkSession {
         /// `LinkPlane` sets it on a responder link from `LinkPlane.State.incomingResourceLimits`.
         public var incomingResourceLimit: Int? = nil
         /// The bitrate of the interface the handshake crossed first (the next hop's for an
-        /// initiator, the arrival interface's for a responder), nil when unknown. `rtt` is never
-        /// below the handshake's airtime at it (`LinkTiming.handshakeAirtime`).
+        /// initiator, the arrival interface's for a responder), nil when unknown. `timingRTT` (not
+        /// the measured `rtt`) is never below the handshake's airtime at it
+        /// (`LinkTiming.handshakeAirtime`).
         public var interfaceBitrate: Int? = nil
         /// Bytes of this link's handshake, reference `establishment_cost`: the LINKREQUEST and the
         /// LRPROOF (Link.py:215, :401, :459, :496).
