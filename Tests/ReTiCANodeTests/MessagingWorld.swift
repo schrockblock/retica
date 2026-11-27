@@ -1145,8 +1145,11 @@ final class MessagingWorld {
             }
             // The host's reaction to an interface coming up (AppFeature `.interfaceConnected`). The
             // first connect, before delivery is registered, registers instead (`comeOnline`).
+            // `T8_SILENT_HOST` set (harness mutation) makes every host silent, as
+            // `announcesOnReconnect: false` does for one.
             let connected = node.takeConnectedInterfaces()
-            guard node.announcesOnReconnect, node.port.online,
+            guard node.announcesOnReconnect, ProcessInfo.processInfo.environment["T8_SILENT_HOST"] == nil,
+                  node.port.online,
                   node.store.state.deliveryDestinationHash != nil else { continue }
             for id in connected {
                 await node.store.send(.announceDeliveryOnInterface(id))

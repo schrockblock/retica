@@ -90,6 +90,24 @@ import Foundation
 // allowed quiet announces there (`LXMFNode.announcesQuietly`); bob's own announces are his host's
 // reaction to his own moves, not a cost of alice's fix.
 //
+// BURST ROWS (fix round 2; `BurstCell`, `TransitionScenario.runBurst`): the guard above cannot see a
+// debounce regression, because one message makes only 1-2 requests spaced by retry waits longer
+// than 7 s (with no debounce, 0 of 438 online tiny cells broke). A burst sends several messages to
+// bob at once, so several copies want his path in the same window: three tiny messages (`3tiny`),
+// and a 431 B link copy with a tiny opportunistic copy (`431+tiny`), after `take` or
+// `silentRecently` on every ordered pair. Each asserts every message's outcome, the inbox once each,
+// the medium, a bound (`burstBound`), and two request guards WITHOUT the no-fault count: requests ≤
+// ⌈took/window⌉ + 1, and consecutive requests at least one window apart (`spacing`: the count
+// admits three requests in one second whenever took is over two windows; reference's rule is per
+// window, LXMRouter.py:1986-1999 and :3129). The window is `referenceDebounce`; where it is 60 s (a
+// radio under 2000 bit/s online) or 8.6 s (RNode) and the library's flat 7 s exceeds it, the clause
+// is IS-24. With no debounce (mutation M5) 148 of the 219 passing burst cells fail.
+//
+// RUN TIME (restated in fix round 2): the full matrix must finish in ≤ 45 minutes on this Mac, run as
+// 9 suites in parallel processes (one per first medium, plus changeNetwork; each carries its burst
+// rows), six cases at a time per process. Each suite can also run alone
+// (`swift test --filter InterfaceTransitionsFromHub`, or the helper with `--filter`).
+//
 // N/A CELLS (legend below the table): PUSH, PUSH1, RT, AW, CN. Each reason can be checked in the code.
 //
 // WHAT THE HARNESS DOES NOT MODEL HERE (beyond the MessagingWorld header): the relay's end of an
@@ -100,7 +118,8 @@ import Foundation
 // unmodelled (fragments arrive at once), so BLE airtime is 0 in the bounds.
 //
 // Known issues found by this matrix are wrapped per clause (`TransitionKnownIssues`: IS-21, IS-22,
-// IS-24); which (clause, cell) each wraps is generated from the runs into
+// IS-24, IS-25; IS-21, IS-22 and IS-25 share one root, an rtt measured on an unqueued fragment fed to
+// timers with no airtime or rate term); which (clause, cell) each wraps is generated from the runs into
 // InterfaceTransitionKnownIssues.swift. IS-20 is ACCEPTED (reference does the same): its cells assert
 // that behaviour plainly (`acceptedAsReference`). IS-23 was a harness artefact (pushed packets
 // handed in while bob's hub slot was still connecting, so his proof was dropped), fixed in the
@@ -112,9 +131,14 @@ import Foundation
 // 209). Fix round 1 (3403 cells): the same undo with no path requests, no delivery retry and no node
 // fallback, over the 1028 new sender-side cells and the 904 cells round 1's second batch had failed
 // only in their premise, broke 1716 of 1932; adding "a known destination's culled route is never
-// re-created" broke 75 of the 216 left. 141 cells remain broken by no mutation (a gap): link copies
-// re-opened when the first medium comes back, recipients reached by their host's announce over a
-// live route, the hub segment reached by bob's announce-probe repair. Push cells: all 41 fail without
+// re-created" broke 75 of the 216 left. Fix round 2 closed the 141 that no mutation broke: "a direct
+// link is requested once, never re-opened" (`T8_NO_RELINK`) broke 99 of the 216 (the link copies that
+// recover when the first medium comes back); the harness mutation `T8_SILENT_HOST` (every host silent
+// on reconnect, as `announcesOnReconnect: false`) with no announce probe broke 2 alone, and with the
+// round-1 batch (Tasks 1-2 undone, no path request, no retry, no fallback) all 115 left (moved
+// recipients, the hub and listener seconds reached by probe repair, sender-side link cells on a
+// spawned first). Burst cells: no debounce (M5) broke 148 of the 219 that pass; that batch with
+// `T8_NO_RELINK` broke the other 71. Passing cells broken by no mutation: 0. Push cells: all 41 fail without
 // the extension's proof (harness mutation `T8_NO_EXTENSION_PROOF`). IS-20's 10 accepted cells all fail
 // when a seen-blob path response is adopted over a live route.
 //
@@ -587,7 +611,122 @@ import Foundation
 // tcpServer → meshCore              changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
 // meshCore (pairing row)            none           | bob sends to alice right after pairing on MeshCore alone: run
 //
-// cells: 5545, run: 3403, n/a: 2142
+// BURST rows (bob online; several messages to him at once; requests guard without the no-fault count):
+// first → second                    transition     | 3tiny 431+tiny
+// hub → uplink                      take           | run      run
+// hub → uplink                      silentRecently | run      run
+// hub → lan                         take           | run      run
+// hub → lan                         silentRecently | run      run
+// hub → tcpServer                   take           | run      run
+// hub → tcpServer                   silentRecently | run      run
+// hub → ble                         take           | run      run
+// hub → ble                         silentRecently | run      run
+// hub → meshtastic(longFast)        take           | run      run
+// hub → meshtastic(longFast)        silentRecently | run      run
+// hub → rnode                       take           | run      run
+// hub → rnode                       silentRecently | run      run
+// hub → meshCore                    take           | run      run
+// hub → meshCore                    silentRecently | run      run
+// uplink → hub                      take           | run      run
+// uplink → hub                      silentRecently | run      run
+// uplink → lan                      take           | run      run
+// uplink → lan                      silentRecently | run      run
+// uplink → tcpServer                take           | run      run
+// uplink → tcpServer                silentRecently | run      run
+// uplink → ble                      take           | run      run
+// uplink → ble                      silentRecently | run      run
+// uplink → meshtastic(longFast)     take           | run      run
+// uplink → meshtastic(longFast)     silentRecently | run      run
+// uplink → rnode                    take           | run      run
+// uplink → rnode                    silentRecently | run      run
+// uplink → meshCore                 take           | run      run
+// uplink → meshCore                 silentRecently | run      run
+// lan → hub                         take           | run      run
+// lan → hub                         silentRecently | run      run
+// lan → uplink                      take           | run      run
+// lan → uplink                      silentRecently | run      run
+// lan → tcpServer                   take           | run      run
+// lan → tcpServer                   silentRecently | run      run
+// lan → ble                         take           | run      run
+// lan → ble                         silentRecently | run      run
+// lan → meshtastic(longFast)        take           | run      run
+// lan → meshtastic(longFast)        silentRecently | run      run
+// lan → rnode                       take           | run      run
+// lan → rnode                       silentRecently | run      run
+// lan → meshCore                    take           | run      run
+// lan → meshCore                    silentRecently | run      run
+// tcpServer → hub                   take           | run      run
+// tcpServer → hub                   silentRecently | run      run
+// tcpServer → uplink                take           | run      run
+// tcpServer → uplink                silentRecently | run      run
+// tcpServer → lan                   take           | run      run
+// tcpServer → lan                   silentRecently | run      run
+// tcpServer → ble                   take           | run      run
+// tcpServer → ble                   silentRecently | run      run
+// tcpServer → meshtastic(longFast)  take           | run      run
+// tcpServer → meshtastic(longFast)  silentRecently | run      run
+// tcpServer → rnode                 take           | run      run
+// tcpServer → rnode                 silentRecently | run      run
+// tcpServer → meshCore              take           | run      run
+// tcpServer → meshCore              silentRecently | run      run
+// ble → hub                         take           | run      run
+// ble → hub                         silentRecently | run      run
+// ble → uplink                      take           | run      run
+// ble → uplink                      silentRecently | run      run
+// ble → lan                         take           | run      run
+// ble → lan                         silentRecently | run      run
+// ble → tcpServer                   take           | run      run
+// ble → tcpServer                   silentRecently | run      run
+// ble → meshtastic(longFast)        take           | run      run
+// ble → meshtastic(longFast)        silentRecently | run      run
+// ble → rnode                       take           | run      run
+// ble → rnode                       silentRecently | run      run
+// ble → meshCore                    take           | run      run
+// ble → meshCore                    silentRecently | run      run
+// meshtastic(longFast) → hub        take           | run      run
+// meshtastic(longFast) → hub        silentRecently | run      run
+// meshtastic(longFast) → uplink     take           | run      run
+// meshtastic(longFast) → uplink     silentRecently | run      run
+// meshtastic(longFast) → lan        take           | run      run
+// meshtastic(longFast) → lan        silentRecently | run      run
+// meshtastic(longFast) → tcpServer  take           | run      run
+// meshtastic(longFast) → tcpServer  silentRecently | run      run
+// meshtastic(longFast) → ble        take           | run      run
+// meshtastic(longFast) → ble        silentRecently | run      run
+// meshtastic(longFast) → rnode      take           | run      run
+// meshtastic(longFast) → rnode      silentRecently | run      run
+// meshtastic(longFast) → meshCore   take           | run      run
+// meshtastic(longFast) → meshCore   silentRecently | run      run
+// rnode → hub                       take           | run      run
+// rnode → hub                       silentRecently | run      run
+// rnode → uplink                    take           | run      run
+// rnode → uplink                    silentRecently | run      run
+// rnode → lan                       take           | run      run
+// rnode → lan                       silentRecently | run      run
+// rnode → tcpServer                 take           | run      run
+// rnode → tcpServer                 silentRecently | run      run
+// rnode → ble                       take           | run      run
+// rnode → ble                       silentRecently | run      run
+// rnode → meshtastic(longFast)      take           | run      run
+// rnode → meshtastic(longFast)      silentRecently | run      run
+// rnode → meshCore                  take           | run      run
+// rnode → meshCore                  silentRecently | run      run
+// meshCore → hub                    take           | run      run
+// meshCore → hub                    silentRecently | run      run
+// meshCore → uplink                 take           | run      run
+// meshCore → uplink                 silentRecently | run      run
+// meshCore → lan                    take           | run      run
+// meshCore → lan                    silentRecently | run      run
+// meshCore → tcpServer              take           | run      run
+// meshCore → tcpServer              silentRecently | run      run
+// meshCore → ble                    take           | run      run
+// meshCore → ble                    silentRecently | run      run
+// meshCore → meshtastic(longFast)   take           | run      run
+// meshCore → meshtastic(longFast)   silentRecently | run      run
+// meshCore → rnode                  take           | run      run
+// meshCore → rnode                  silentRecently | run      run
+//
+// cells: 5769, run: 3627, n/a: 2142
 // legend:
 //   n/a:PUSH: asleep and registered needs the push hub, which in this world is the relay (`.uplink`): `pushedPackets(for:)` is what the relay wrote for a client it could not reach. `.hub` is a shared segment with no relay, and no other medium has a push service.
 //   n/a:PUSH1: excluded by the brief: push is crossed only where the SECOND medium is the hub (the relay, `.uplink`); here the hub is the first medium.
@@ -631,6 +770,48 @@ struct TransitionCell: Hashable, Sendable, CustomTestStringConvertible {
 
     var testDescription: String {
         "\(first.testDescription)→\(second.testDescription) \(transition?.rawValue ?? "changeNetwork") \(recipient.rawValue) \(size.label)"
+    }
+}
+
+/// What a burst cell sends to bob at once, so that several path requests for him can fall inside one
+/// debounce window. One message makes 1-2 requests spaced by retry waits longer than 7 s, so the
+/// single-message cells cannot see a debounce regression (fix round 1: with no debounce, 0 of 438 online
+/// tiny cells broke); a burst can.
+enum BurstKind: String, CaseIterable, Sendable {
+    /// Three tiny messages at once: three opportunistic copies.
+    case threeTiny
+    /// A 431 B message (a link copy) and a tiny one (an opportunistic copy) at once.
+    case linkAndTiny
+
+    var label: String {
+        switch self {
+        case .threeTiny: "3tiny"
+        case .linkAndTiny: "431+tiny"
+        }
+    }
+
+    var sizes: [TransitionSize] {
+        switch self {
+        case .threeTiny: [.tiny, .tiny, .tiny]
+        case .linkAndTiny: [.linkPacket, .tiny]
+        }
+    }
+}
+
+/// One burst cell: bob online on the second medium, the route on the first, `transition` along it.
+struct BurstCell: Hashable, Sendable, CustomTestStringConvertible {
+    let first: Medium
+    let second: Medium
+    let transition: Transition
+    let kind: BurstKind
+
+    var testDescription: String {
+        "\(first.testDescription)→\(second.testDescription) \(transition.rawValue) online \(kind.label)"
+    }
+
+    /// The single-message cell of one of the burst's sizes (its build, bound and reference debounce).
+    func cell(_ size: TransitionSize) -> TransitionCell {
+        TransitionCell(first: first, second: second, transition: transition, recipient: .online, size: size)
     }
 }
 
@@ -711,6 +892,20 @@ enum TransitionMatrix {
         }
     }
 
+    /// The transitions a burst is crossed with: the two where alice must find the second route while
+    /// bob is online (a route taken, a route gone silent). Both make every copy ask, so the requests
+    /// of the burst's copies fall together.
+    static let burstTransitions: [Transition] = [.take, .silentRecently]
+
+    /// Every burst cell from `first` (none is n/a: bob is online, the transition is one every pair has).
+    static func burstCells(first: Medium) -> [BurstCell] {
+        media.filter { $0 != first }.flatMap { second in
+            burstTransitions.flatMap { transition in
+                BurstKind.allCases.map { BurstCell(first: first, second: second, transition: transition, kind: $0) }
+            }
+        }
+    }
+
     /// The cells that run.
     static func cells(first: Medium) -> [TransitionCell] { allCells(first: first).filter { notApplicable($0) == nil } }
     static func changeNetworkCells() -> [TransitionCell] { allChangeNetworkCells().filter { notApplicable($0) == nil } }
@@ -752,8 +947,24 @@ enum TransitionMatrix {
         }
         lines.append(pad("meshCore (pairing row)", 34) + pad("none", 15) + "| bob sends to alice right after pairing on MeshCore alone: run")
         lines.append("")
-        let runs = media.reduce(0) { $0 + cells(first: $1).count } + changeNetworkCells().count + 1
-        let total = media.reduce(0) { $0 + allCells(first: $1).count } + allChangeNetworkCells().count + 1
+        lines.append("BURST rows (bob online; several messages to him at once; requests guard without the no-fault count):")
+        lines.append(pad("first → second", 34) + pad("transition", 15) + "| " + BurstKind.allCases.map(\.label).joined(separator: " "))
+        for first in media {
+            let bursts = burstCells(first: first)
+            for second in media where second != first {
+                for transition in burstTransitions {
+                    let marks = BurstKind.allCases.map { kind in
+                        pad(bursts.contains(BurstCell(first: first, second: second, transition: transition, kind: kind)) ? "run" : "none", 8)
+                    }
+                    lines.append(pad("\(first.testDescription) → \(second.testDescription)", 34) + pad(transition.rawValue, 15)
+                                 + "| " + marks.joined(separator: " "))
+                }
+            }
+        }
+        lines.append("")
+        let bursts = media.reduce(0) { $0 + burstCells(first: $1).count }
+        let runs = media.reduce(0) { $0 + cells(first: $1).count } + changeNetworkCells().count + 1 + bursts
+        let total = media.reduce(0) { $0 + allCells(first: $1).count } + allChangeNetworkCells().count + 1 + bursts
         lines.append("cells: \(total), run: \(runs), n/a: \(total - runs)")
         lines.append("legend:")
         for na in NotApplicable.allCases { lines.append("  n/a:\(na.rawValue): \(na.reason)") }
@@ -814,8 +1025,10 @@ struct TransitionTimers {
     // (19 B header + 48 B), the announce answering it (keys 64 + name hash + random + signature 64 +
     // app data), a single-packet "hi" with its encryption, a packet proof (hash + signature), a link
     // request / proof / RTT, the 431 B link packet with its header and token, a Resource
-    // advertisement, one part (`Link.mdu` 431 + header), its request and proof.
-    static let pathRequest = 80, announce = 300, tinyMessage = 200, proof = 120
+    // advertisement, one part (`Link.mdu` 431 + header), its request and proof. The tiny message was
+    // 200 until fix round 2, when a burst's frames showed "hi 1" goes on the air as 215 B (two
+    // Meshtastic fragments, not one): the single-message cells had passed on slack.
+    static let pathRequest = 80, announce = 300, tinyMessage = 230, proof = 120
     static let linkHandshake = [100, 120, 100]
     static let linkPacket = 491
     static let resourceAdvert = 250, resourcePart = 491, resourceParts = 6
@@ -907,6 +1120,8 @@ struct TransitionTimers {
 /// The clauses a cell checks, for wrapping one that fails as a known issue.
 enum TransitionClause: String, Sendable {
     case outcome, inbox, medium, bound, requests, announces, pushed, stored, collected, neverFailed, pushProof
+    /// Burst cells: no two of alice's path requests for bob within one reference debounce window.
+    case spacing
     /// IS-20 cells: the reference-equal behaviour (accepted), asserted plainly.
     case accepted
 }
@@ -915,7 +1130,12 @@ enum TransitionKnownIssues {
     /// The known issue for this cell's clause, if it failed in the matrix runs
     /// (`TransitionKnownIssueCells`, generated from the runs' failure lists; progress.md has the ledger).
     static func issue(_ cell: TransitionCell, _ clause: TransitionClause) -> (text: String, intermittent: Bool)? {
-        guard let entry = TransitionKnownIssueCells.table["\(clause.rawValue)|\(cell.testDescription)"] else { return nil }
+        issue(cell.testDescription, clause)
+    }
+
+    /// The same, by a cell's `testDescription` (transition cells and burst cells share the table).
+    static func issue(_ description: String, _ clause: TransitionClause) -> (text: String, intermittent: Bool)? {
+        guard let entry = TransitionKnownIssueCells.table["\(clause.rawValue)|\(description)"] else { return nil }
         let text = switch entry.id {
         case "IS-21": is21
         case "IS-22": is22
@@ -963,20 +1183,30 @@ enum TransitionKnownIssues {
         """
     static let is25 = """
         IS-25 (bob wakes, syncs, and never gets the message): a sync from a propagation node over MeshCore or \
-        Meshtastic LongFast ends `transferFailed` (the sync link closes mid-sync, LXMFRouter.swift:759-767): \
-        the node may even serve it (MeshCore: served 1) but the download never completes. The link request's \
-        deadline is 6·rtt + 11.25 s (LinkSession.swift:1042), with the rtt of an unqueued fragment, as in IS-21; \
-        which deadline closes the link is not traced to a line. Seen where nothing else reaches bob after he \
-        wakes (sender-side flapping spends the delivery copy's attempts); in other asleep cells the delivery \
-        copy reaches him and hides it. Reference's request timeout has the same shape (RNS Link.py:577, \
-        rtt·traffic_timeout_factor + grace), read not run.
+        Meshtastic LongFast ends `transferFailed`. Traced (fix round 2, a throwaway probe printing the sync \
+        link's teardown): the sync link's handshake is two one-fragment packets in empty queues, so it measures \
+        rtt = 0.0 s (LinkSession.swift:670-671), and each `/get` request's deadline is 6·rtt + 11.25 = 11.25 s \
+        (LinkSession.swift:1042). On MeshCore the first `/get` reached the node 10 s after it was sent and was \
+        answered; the second reached it 8 s after it was sent, its 230 B answer needs two 2.5 s fragments, and \
+        the deadline fired first (LinkSession.swift:1154-1157, `requestFailed`). On LongFast the first `/get` \
+        reached the node 32 s after it was sent, 21 s after its deadline. A failed sync request closes its link \
+        (LXMFNode.swift:1896-1902, as reference `message_get_failed`), and the close mid-sync reports \
+        `transferFailed` (LXMFRouter.swift:759-767). Not link staleness: ReTiCA's stale time is \
+        max(30, keepalive)·2 = 60 s (LinkSession.swift:133); reference's would be 10 s at rtt 0 (RNS 1.6.0 \
+        Link.py:883-884) and reap the link even sooner (:840-853). Reference's request deadline has the same \
+        formula (Link.py:577, rtt·6 + RESPONSE_MAX_GRACE_TIME·1.125); the difference is the rtt, which a device \
+        measures with the airtime in it (IS-21's note; read, not run). The root cause is IS-21's: an rtt \
+        measured on an unqueued fragment, fed to a deadline with no term for airtime or queueing. Seen where \
+        nothing else reaches bob after he wakes (sender-side flapping spends the delivery copy's attempts); in \
+        other asleep cells the delivery copy reaches him and hides it.
         """
     static let is24 = """
         IS-24 (ReTiCA asks for paths up to ~8.5× as often as reference on a slow interface): the router debounces \
         a destination's path requests at a flat 7 s (LXMFRouter.swift:808-816, LXMFDelivery.swift:39); reference \
         uses 60 s while an interface under 2000 bit/s is online (LXMRouter.py:41-42, :1981-1988) and else \
         max(7, medium_path_timeout) (:1978-1979; RNS Transport.py:3550-3553). Counted against that per-cell \
-        window, cells with a Meshtastic or MeshCore interface (or an RNode's 8.6 s window) exceed it.
+        window, cells with a Meshtastic or MeshCore interface (or an RNode's 8.6 s window) exceed it. Burst \
+        cells (several copies at once) show it as requests 12-32 s apart where reference's window is 60 s.
         """
 }
 
@@ -1001,7 +1231,13 @@ enum TransitionScenario {
 
     static func check(_ condition: Bool, _ clause: TransitionClause, _ cell: TransitionCell,
                       _ comment: @autoclosure () -> String, sourceLocation: SourceLocation = #_sourceLocation) {
-        if let issue = TransitionKnownIssues.issue(cell, clause) {
+        check(condition, clause, cell.testDescription, comment(), sourceLocation: sourceLocation)
+    }
+
+    /// The same, for a cell named by its `testDescription` (a burst cell).
+    static func check(_ condition: Bool, _ clause: TransitionClause, _ description: String,
+                      _ comment: @autoclosure () -> String, sourceLocation: SourceLocation = #_sourceLocation) {
+        if let issue = TransitionKnownIssues.issue(description, clause) {
             withKnownIssue(Comment(rawValue: issue.text), isIntermittent: issue.intermittent) {
                 #expect(condition, Comment(rawValue: comment()), sourceLocation: sourceLocation)
             }
@@ -1487,7 +1723,7 @@ enum TransitionScenario {
             // (a retry over a medium coming back) can have delivered it yet.
             let byPush = bob.inbox.count
             if ProcessInfo.processInfo.environment["T8_ONLY"] != nil {
-                print("DEBUG push: bob hub slot up at injection \(bob.store.state.endpoint.transport.interfaces[bob.relaySlotID] != nil) alice attempts \(alice.attemptsCounted(for: hash)) pending \(alice.store.state.router.pendingDeliveries.keys.filter { $0.messageHash == hash }.map { "\($0.leg)" })")
+                print("DEBUG push: bob hub slot at injection \(String(describing: bob.store.state.endpoint.tcpClients[id: bob.relaySlotID]?.interface.status)) alice attempts \(alice.attemptsCounted(for: hash)) pending \(alice.store.state.router.pendingDeliveries.keys.filter { $0.messageHash == hash }.map { "\($0.leg)" })")
             }
             await wait(world, upTo: 60, until: { alice.outcomes(of: hash).contains(.confirmed(hash)) })
             if ProcessInfo.processInfo.environment["T8_ONLY"] != nil {
@@ -1545,6 +1781,142 @@ enum TransitionScenario {
         }
     }
 
+    /// A burst's bound: the largest single-message bound of its sizes (the copies are sent together
+    /// and recover together, `bound`), plus each further copy's own airtime on the second medium: its
+    /// `deliver` less the path request, the answer and the pass, which the copies share. The sizes are
+    /// listed largest first (`BurstKind.sizes`), so the further copies are the rest.
+    static func burstBound(_ burst: BurstCell, _ timers: TransitionTimers) -> Double {
+        let sizes = burst.kind.sizes
+        let largest = sizes.map { bound(burst.cell($0), timers) }.max() ?? 0
+        let shared = TransitionTimers.air(burst.second, [TransitionTimers.pathRequest, TransitionTimers.announce])
+            + TransitionTimers.pass
+        return largest + sizes.dropFirst().map { TransitionTimers.deliver(burst.second, $0) - shared }.reduce(0, +)
+    }
+
+    /// Run one burst cell: alice sends every message of the burst to bob at once, right after the
+    /// transition. Asserts each message's outcome (a link copy of an IS-20 cell is accepted as failed,
+    /// as its single-message cell is), bob's inbox once each, the medium, a bound, and the requests
+    /// guard: alice's path requests for bob from the send to the last outcome ≤ ⌈took/debounce⌉ + 1,
+    /// with NO no-fault allowance (reference asks once per destination per window however many copies
+    /// want the path, LXMRouter.py:1986-1999; the window is `referenceDebounce`).
+    static func runBurst(_ burst: BurstCell) async {
+        if let only = ProcessInfo.processInfo.environment["T8_ONLY"],
+           !only.split(separator: ";").contains(where: { burst.testDescription == $0 }) { return }
+        let name = burst.testDescription
+        let sizes = burst.kind.sizes
+        // Built as its largest size's cell: the premise and the timers do not depend on the size.
+        guard let net = await build(burst.cell(sizes[0])) else { return }
+        let (world, alice, bob, timers) = (net.world, net.alice, net.bob, net.timers)
+        let first = burst.first, second = burst.second
+        let wallStart = ContinuousClock.now
+        defer { print("WALL \(name) \(ContinuousClock.now - wallStart)") }
+        switch burst.transition {
+        case .take:
+            await world.take(alice, offOf: first)
+        case .silentRecently:
+            world.silence(bob, on: first)
+        default:
+            Issue.record("a burst cell crosses take and silentRecently only: \(name)")
+            await world.shutDown()
+            return
+        }
+        let mark = bob.arrivalMark
+        let control = alice.controlMark
+        let start = world.elapsed
+        var hashes: [Data] = []
+        for (index, size) in sizes.enumerated() {
+            // Distinct texts: identical content sent in the same second is one message (one hash).
+            if size == .tiny {
+                hashes.append(await alice.send("hi \(index + 1)", to: bob, fallbackToPropagation: false))
+            } else {
+                hashes.append(await send(size, from: alice, to: bob, fallback: false))
+            }
+        }
+        // IS-20, accepted: the copies of a burst whose link copy's single-message cell asserts
+        // reference's failure (see the assertions below).
+        let accepted = sizes.map { TransitionKnownIssues.acceptedAsReference(burst.cell($0)) }
+        let bound = burstBound(burst, timers)
+        let usesMeshtastic = [first, second].contains { if case .meshtastic = $0 { true } else { false } }
+        let step = usesMeshtastic ? 2 : 1
+        let resolution = Double(step)
+        let waitCap = min(3600, Int(bound * 2) + 120)
+        var decidedAt: Duration?
+        var requests = 0
+        // When each of alice's path requests for bob was first seen (sampled after every step, so
+        // each time is read to within the step).
+        var requestTimes: [Duration] = []
+        let decided = await wait(world, upTo: waitCap, step: step, fineFor: Int(bound) + step + 2, until: {
+            let sent = alice.pathRequestsSent(for: bob.address, since: control)
+            while requestTimes.count < sent { requestTimes.append(world.elapsed) }
+            let all = hashes.allSatisfy { hash in
+                let outcomes = alice.outcomes(of: hash)
+                return outcomes.contains(.confirmed(hash)) || outcomes.contains(.failed(hash))
+            }
+            if all, decidedAt == nil {
+                decidedAt = world.elapsed
+                requests = alice.pathRequestsSent(for: bob.address, since: control)
+            }
+            return all
+        })
+        let took = decided ? decidedAt.map { seconds($0 - start) } : nil
+        if !decided { requests = alice.pathRequestsSent(for: bob.address, since: control) }
+        if ProcessInfo.processInfo.environment["T8_ONLY"] != nil {
+            print("DEBUG \(name) alice: \(alice.controlLog(since: control))")
+            print("DEBUG \(name) confirmed at: \(hashes.map { alice.outcomes(of: $0).map(Self.name) })")
+            for medium in [first, second] where medium.isRadio {
+                for (who, node) in [("alice", alice), ("bob", bob)] {
+                    let frames = world.radioFrameTimes(of: node, on: medium).filter { $0.at >= start }
+                    print("DEBUG \(who) \(medium.testDescription) frames: \(frames.map { "\($0.bytes)@\(Int(seconds($0.at - start)))" })")
+                }
+            }
+        }
+        let media = bob.arrivalMedia(since: mark)
+        for _ in 0..<18 { await world.advance(seconds: 5, step: 5) }
+        let debounce = referenceDebounce(burst.cell(.tiny))
+        print("CELL \(name) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(hashes.map { alice.outcomes(of: $0).map(Self.name) }) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) debounce \(debounce)")
+        if accepted.contains(true) {
+            // IS-20, accepted, and the tiny copy with it: the link copy's park asked for the path
+            // within the wait, so at its third attempt the tiny copy waits for that answer and keeps
+            // the path instead of dropping it (LXMFRouter.swift:1257-1263; reference does the same,
+            // LXMRouter.py:3125-3126, `path_request_pending`), and the answer keeps the dead route
+            // (Transport.swift:1906-1911). Every copy goes into the dead route, as reference's would.
+            for (index, hash) in hashes.enumerated() {
+                let outcomes = alice.outcomes(of: hash)
+                check(outcomes == [.failed(hash)], .accepted, name,
+                      "accepted (IS-20, reference does the same): alice is told message \(index + 1) (\(sizes[index].label)) failed: \(outcomes.map(Self.name))")
+            }
+            check(bob.inbox.isEmpty && media.isEmpty, .accepted, name,
+                  "accepted (IS-20, reference does the same): nothing reached bob: inbox \(bob.inbox.count), media \(media.map(\.testDescription).sorted())")
+        } else {
+            for (index, hash) in hashes.enumerated() {
+                let outcomes = alice.outcomes(of: hash)
+                check(outcomes == [.confirmed(hash)], .outcome, name,
+                      "alice is told it was delivered, and nothing else: message \(index + 1) (\(sizes[index].label)): \(outcomes.map(Self.name))")
+            }
+            check(bob.inbox.count == hashes.count, .inbox, name,
+                  "bob's inbox holds it once (each message): \(bob.inbox.count) for \(hashes.count)")
+            check(media == [second], .medium, name,
+                  "it arrived by {\(second.testDescription)}: \(media.map(\.testDescription).sorted())")
+            check((took ?? .infinity) - resolution <= bound, .bound, name,
+                  "confirmed within \(String(format: "%.1f", bound)) s of the send (every message): \(took.map { String(format: "%.1f", $0) } ?? "never")")
+        }
+        if let took {
+            let allowed = Int((took / debounce).rounded(.up)) + 1
+            check(requests <= allowed, .requests, name,
+                  "path requests for bob \(requests) ≤ ⌈\(String(format: "%.1f", took))/\(String(format: "%.1f", debounce))⌉ + 1 = \(allowed) (reference's debounce: one per window, however many copies ask; no no-fault allowance)")
+        }
+        // The count above admits a bunch: three requests in the same second pass it whenever took
+        // is over 2 windows (a 20 s recovery on TCP allows 4). Reference's rule is per window
+        // (`request_path` asks only when the last request is a window old, LXMRouter.py:1986-1999;
+        // the rediscovery records its time too, :3129), so consecutive requests are at least one
+        // window apart. Times are read to within the step.
+        let gaps = zip(requestTimes.dropFirst(), requestTimes).map { seconds($0 - $1) }
+        let tightest = gaps.min()
+        check((tightest ?? .infinity) + resolution >= debounce, .spacing, name,
+              "request spacing: consecutive path requests for bob at least \(String(format: "%.1f", debounce)) s apart (reference's window): gaps \(gaps.map { String(format: "%.0f", $0) }) s, at \(requestTimes.map { String(format: "%.0f", seconds($0 - start)) }) s")
+        await world.shutDown()
+    }
+
     static func name(_ event: MessagingEvent) -> String {
         switch event {
         case .received: "received"
@@ -1562,41 +1934,65 @@ enum TransitionScenario {
 @Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHub {
     @Test(arguments: TransitionMatrix.cells(first: .hub))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+
+    @Test(arguments: TransitionMatrix.burstCells(first: .hub))
+    func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplink {
     @Test(arguments: TransitionMatrix.cells(first: .uplink))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+
+    @Test(arguments: TransitionMatrix.burstCells(first: .uplink))
+    func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLAN {
     @Test(arguments: TransitionMatrix.cells(first: .lan))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+
+    @Test(arguments: TransitionMatrix.burstCells(first: .lan))
+    func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServer {
     @Test(arguments: TransitionMatrix.cells(first: .tcpServer))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+
+    @Test(arguments: TransitionMatrix.burstCells(first: .tcpServer))
+    func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLE {
     @Test(arguments: TransitionMatrix.cells(first: .ble))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+
+    @Test(arguments: TransitionMatrix.burstCells(first: .ble))
+    func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtastic {
     @Test(arguments: TransitionMatrix.cells(first: .meshtastic(preset: .longFast)))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+
+    @Test(arguments: TransitionMatrix.burstCells(first: .meshtastic(preset: .longFast)))
+    func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNode {
     @Test(arguments: TransitionMatrix.cells(first: .rnode))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+
+    @Test(arguments: TransitionMatrix.burstCells(first: .rnode))
+    func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCore {
     @Test(arguments: TransitionMatrix.cells(first: .meshCore))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+
+    @Test(arguments: TransitionMatrix.burstCells(first: .meshCore))
+    func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
 @Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetwork {
