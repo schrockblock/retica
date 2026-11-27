@@ -119,10 +119,11 @@ import Foundation
 // silenced, not suspended by iOS (BLE background modes are not modelled); BLE throughput is
 // unmodelled (fragments arrive at once), so BLE airtime is 0 in the bounds.
 //
-// Known issues found by this matrix are wrapped per clause (`TransitionKnownIssues`: IS-21, IS-22,
-// IS-24, IS-25; IS-21, IS-22 and IS-25 share one root, an rtt measured on an unqueued fragment fed to
-// timers with no airtime or rate term); which (clause, cell) each wraps is generated from the runs into
-// InterfaceTransitionKnownIssues.swift. IS-20 is ACCEPTED (reference does the same): its cells assert
+// Known issues found by this matrix are wrapped per clause (`TransitionKnownIssues`: IS-24, IS-26);
+// which (clause, cell) each wraps is generated from the runs into InterfaceTransitionKnownIssues.swift.
+// IS-21, IS-22 and IS-25 (one root: an rtt measured on an unqueued fragment fed to timers with no
+// airtime or rate term) were fixed in Task 11b and their wrappers removed; with the fix undone their
+// cells fail again (task-11b-report.md). IS-20 is ACCEPTED (reference does the same): its cells assert
 // that behaviour plainly (`acceptedAsReference`). IS-23 was a harness artefact (pushed packets
 // handed in while bob's hub slot was still connecting, so his proof was dropped), fixed in the
 // harness by `extensionProves`.
@@ -1139,9 +1140,7 @@ enum TransitionKnownIssues {
     static func issue(_ description: String, _ clause: TransitionClause) -> (text: String, intermittent: Bool)? {
         guard let entry = TransitionKnownIssueCells.table["\(clause.rawValue)|\(description)"] else { return nil }
         let text = switch entry.id {
-        case "IS-21": is21
-        case "IS-22": is22
-        case "IS-25": is25
+        case "IS-26": is26
         default: is24
         }
         return (text, entry.intermittent)
@@ -1165,42 +1164,23 @@ enum TransitionKnownIssues {
         opportunistic-only). Reference: its DIRECT branch only calls request_path (LXMRouter.py:3190-3200), and \
         RNS adopts a worse-hop older answer only when the path expired or is unresponsive (Transport.py:2533-2577).
         """
-    static let is21 = """
-        IS-21 (alice is told it failed although bob got it): on Meshtastic LongFast a link packet's receipt times \
-        out before the packet has finished going on the air. The receipt timeout is 6·rtt + 11.25 s \
-        (LinkSession.swift:1168), close to reference's max(rtt·6, 5 ms) (RNS Packet.py:430); the difference is \
-        the rtt. ReTiCA never delays the first fragment of a queue (MeshtasticInterface.swift:330-344), so a \
-        one-fragment link request in an empty queue measures an rtt of ≈0 s, while landandair's write loop \
-        delays every iteration (landandair_Meshtastic_Interface.py:281-304), read not run. The 431 B packet \
-        takes 3 fragments × 8 s; bob's proof arrives at 32 s, finds no pending receipt (LinkSession.swift:883) \
-        and is dropped; every retry ends the same way. A 2000 B Resource on such a link fails on its rtt-based \
-        sender timeouts (ResourceTransfer.swift:207-215; read, frames not traced).
-        """
-    static let is22 = """
-        IS-22 (a 2000 B message over a paced radio takes ~1.3-1.7× its airtime): the Resource receiver's watchdog \
-        is rtt × partTimeoutFactor + grace (ResourceTransfer.swift:196-199), with the rtt of a link measured from \
-        an unqueued fragment, so parts still queued at the sender are re-requested and aired again (MeshCore: \
-        14 parts aired for 5). Reference adapts the timeout to the measured data rate (`update_eifr`, \
-        Resource.py:565-575; the watchdog, :616-623; `req_data_rtt_rate`, :922-927), read not run.
-        """
-    static let is25 = """
-        IS-25 (bob wakes, syncs, and never gets the message): a sync from a propagation node over MeshCore or \
-        Meshtastic LongFast ends `transferFailed`. Traced (fix round 2, a throwaway probe printing the sync \
-        link's teardown): the sync link's handshake is two one-fragment packets in empty queues, so it measures \
-        rtt = 0.0 s (LinkSession.swift:670-671), and each `/get` request's deadline is 6·rtt + 11.25 = 11.25 s \
-        (LinkSession.swift:1042). On MeshCore the first `/get` reached the node 10 s after it was sent and was \
-        answered; the second reached it 8 s after it was sent, its 230 B answer needs two 2.5 s fragments, and \
-        the deadline fired first (LinkSession.swift:1154-1157, `requestFailed`). On LongFast the first `/get` \
-        reached the node 32 s after it was sent, 21 s after its deadline. A failed sync request closes its link \
-        (LXMFNode.swift:1896-1902, as reference `message_get_failed`), and the close mid-sync reports \
-        `transferFailed` (LXMFRouter.swift:759-767). Not link staleness: ReTiCA's stale time is \
-        max(30, keepalive)·2 = 60 s (LinkSession.swift:133); reference's would be 10 s at rtt 0 (RNS 1.6.0 \
-        Link.py:883-884) and reap the link even sooner (:840-853). Reference's request deadline has the same \
-        formula (Link.py:577, rtt·6 + RESPONSE_MAX_GRACE_TIME·1.125); the difference is the rtt, which a device \
-        measures with the airtime in it (IS-21's note; read, not run). The root cause is IS-21's: an rtt \
-        measured on an unqueued fragment, fed to a deadline with no term for airtime or queueing. Seen where \
-        nothing else reaches bob after he wakes (sender-side flapping spends the delivery copy's attempts); in \
-        other asleep cells the delivery copy reaches him and hides it.
+    // IS-21, IS-22 and IS-25 were FIXED in Task 11b (an rtt measured on an unqueued fragment fed to
+    // timers with no airtime or rate term): the link's timers take an rtt floored at the handshake's
+    // airtime (`LinkSession.State.timingRTT`), the Resource receiver's watchdog follows the expected
+    // in-flight rate with reference's window tiers (`ResourceTransfer.receiverWatchdogWait`,
+    // `ResourceWindow`), and a lost link-packet proof tears the delivery link down (`LXMFNode`).
+    // Their 130 wrapped clauses on 89 cells were removed; task-11b-report.md has the ledger.
+    static let is26 = """
+        IS-26 (a 2000 B message to a recipient flapping on LongFast takes ~20 s over its bound; reference-equal, \
+        read): alice's LRRTT goes out while bob is off, so bob's link never activates (ReTiCA drops it at its \
+        45.6 s responder establishment timeout, LinkTiming.responderEstablishmentTimeout), while alice's is \
+        active. Her advertisement is resent every 6·rtt + 1 = 49.5 s (Resource.py:387, :590) into the half-open \
+        link and the Resource fails after five (~250 s); LXMF then tears the link down and the next link \
+        delivers (confirmed at 488 s, bound 467.6 s). Reference does the same, read not run: a responder link \
+        without its LRRTT keeps ACCEPT_NONE (RNS Link.py:250, :1152) and ignores the advertisement, and its \
+        stale time on LongFast is 720 s. Before Task 11b the 60 s stale time of a ≈0 s rtt ended the half-open \
+        link sooner (its keepalive every 5 s also put one 8 s fragment on the air every 5 s). The bound omits \
+        the advertisement retry schedule.
         """
     static let is24 = """
         IS-24 (ReTiCA asks for paths up to ~8.5× as often as reference on a slow interface): the router debounces \
