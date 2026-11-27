@@ -97,8 +97,12 @@ import ComposableArchitecture
     /// A node copy over the node's per-sync limit, to a phone that is off: the node refuses it at
     /// its advertisement (LXMRouter.py:2555-2559), the sender retries as reference does
     /// (`__propagation_resource_concluded` → OUTBOUND, LXMessage.py:630-636) and, its attempts run
-    /// out (5, LXMRouter.py:37), tells the person it failed. Nothing is stored and no part is ever
-    /// sent. The cost bound: at most 5 links and 5 advertisements to the node.
+    /// out, tells the person it failed. Nothing is stored and no part is ever sent.
+    ///
+    /// The count is ReTiCA's, not reference's: ReTiCA allows `LXMFDelivery.maxAttempts` = 5 transfers
+    /// (one link and one advertisement each, LXMFRouter.swift:245-246), where reference opens at most
+    /// 4 fresh links (`delivery_attempts < 5`, LXMRouter.py:3282-3286). Pinned at exactly 5, so a
+    /// change in the retry count either way fails here.
     @Test(arguments: UploadRefusal.all)
     func aCopyOverTheNodesSyncLimitIsRefusedRetriedAndFails(_ edge: UploadRefusal) async {
         let world = MessagingWorld()
@@ -125,8 +129,8 @@ import ComposableArchitecture
         #expect(up.parts == 0, "no part is sent: \(up)")
         #expect(!up.advertisements.isEmpty
                 && up.advertisements.allSatisfy { $0.dataSize == UInt64(edge.container) }, "\(up)")
-        #expect((2...5).contains(up.advertisements.count), "retried, at most 5 attempts: \(up)")
-        #expect((2...5).contains(up.linkRequests), "one link per attempt, at most 5: \(up)")
+        #expect(up.advertisements.count == 5, "retried, 5 attempts: \(up)")
+        #expect(up.linkRequests == 5, "one link per attempt: \(up)")
 
         await world.advance(seconds: 300, step: 10)
         #expect(alice.outcomes(of: sent) == [.failed(sent)], "nothing more was reported")

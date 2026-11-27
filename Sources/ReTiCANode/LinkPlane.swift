@@ -109,6 +109,14 @@ public struct LinkPlane {
         /// `lxmf.propagation` over `propagation_per_sync_limit` (:2525-2526, 2555-2559). Links opened
         /// before an entry changes keep the limit they were created with.
         public var incomingResourceLimits: [Data: Int] = [:]
+        /// The same limit for a plain Resource arriving on a link WE opened (nil: accepted). Reference
+        /// makes our direct delivery link a delivery link once it has delivered a message: it
+        /// identifies on it and calls `delivery_link_established` (LXMF 1.3.0 LXMRouter.py:3069-3081),
+        /// which sets `ACCEPT_APP` with the delivery limit, so a peer's message back over that link
+        /// is refused over the limit just as on our own destination. Applied to every initiator link
+        /// when it is created. Before that point reference accepts nothing on the link
+        /// (`ACCEPT_NONE`), so applying the limit from the start is never stricter than reference.
+        public var initiatorResourceLimit: Int? = nil
         public init(links: IdentifiedArrayOf<LinkSession.State> = [],
                     registrations: [Data: RequestRegistration] = [:],
                     maxResponderLinks: Int? = 256,
@@ -319,10 +327,12 @@ public struct LinkPlane {
     private static func initiatorLink(id: UUID, to identity: Identity, destinationHash: Data,
                                       interfaceID: InterfaceID, ephemeral: Identity = Identity(),
                                       establishmentTimeout: TimeInterval,
-                                      relayNextHop: Data?) -> LinkSession.State {
-        LinkSession.State(id: id, initiatorTo: identity, destinationHash: destinationHash,
-                          interfaceID: interfaceID, ephemeral: ephemeral,
-                          establishmentTimeout: establishmentTimeout, relayNextHop: relayNextHop)
+                                      relayNextHop: Data?, resourceLimit: Int?) -> LinkSession.State {
+        var link = LinkSession.State(id: id, initiatorTo: identity, destinationHash: destinationHash,
+                                     interfaceID: interfaceID, ephemeral: ephemeral,
+                                     establishmentTimeout: establishmentTimeout, relayNextHop: relayNextHop)
+        link.incomingResourceLimit = resourceLimit
+        return link
     }
 
     public var body: some ReducerOf<Self> {
@@ -366,7 +376,8 @@ public struct LinkPlane {
                                                       interfaceID: pending.interfaceID,
                                                       ephemeral: ephemeral,
                                                       establishmentTimeout: pending.establishmentTimeout,
-                                                      relayNextHop: pending.relayNextHop))
+                                                      relayNextHop: pending.relayNextHop,
+                                                      resourceLimit: state.initiatorResourceLimit))
                 // `.establish` arms the establishment timer, so it starts now, after the search.
                 return .send(.link(.element(id: id, action: .establish)))
 
@@ -409,7 +420,8 @@ public struct LinkPlane {
                                                           destinationHash: destinationHash,
                                                           interfaceID: interfaceID,
                                                           establishmentTimeout: establishmentTimeout,
-                                                          relayNextHop: relayNextHop))
+                                                          relayNextHop: relayNextHop,
+                                                          resourceLimit: state.initiatorResourceLimit))
                     return .send(.link(.element(id: newID, action: .establish)))
                 }
                 guard cost <= Self.maxLinkStampCost else { return Self.stampFailed(&state, id: newID, destinationHash) }

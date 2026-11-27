@@ -9,11 +9,13 @@ private let resLinkID = Data(repeating: 0xAB, count: 16)
 
 @MainActor
 private func activeLinkStore(_ clock: TestClock<Duration>,
-                             incomingResourceLimit: Int? = nil) -> TestStore<LinkSession.State, LinkSession.Action> {
+                             incomingResourceLimit: Int? = nil,
+                             pendingRequests: Set<Data> = []) -> TestStore<LinkSession.State, LinkSession.Action> {
     var s = LinkSession.State(responderFor: Identity(),
                               destinationHash: Data(repeating: 0x02, count: 16),
                               interfaceID: InterfaceID("i"))
     s.incomingResourceLimit = incomingResourceLimit
+    s.pendingRequests = pendingRequests
     s.status = .active
     s.sessionKey = resKey
     s.linkID = resLinkID
@@ -65,6 +67,32 @@ private func partPacket(_ chunk: Data) -> Data {
     // Cleanup: cancel the spawned transfer (cancels its watchdog).
     let tid = store.state.transfers[0].id
     await store.send(.transfer(.element(id: tid, action: .cancel)))
+}
+
+/// The limit is for plain Resources only. A request or a response Resource over it is accepted, as
+/// reference handles those before the ACCEPT_APP callback, against their own limits
+/// (`max_request_size`, `max_response_size`, both None by default; RNS Link.py:1123-1151).
+@Test @MainActor func aRequestOrResponseOverTheLinksLimitIsAccepted() async {
+    let requestID = Data(repeating: 0x5E, count: 16)
+    for (flag, name) in [(UInt8(0x08), "request"), (UInt8(0x10), "response")] {
+        let clock = TestClock<Duration>()
+        let store = activeLinkStore(clock, incomingResourceLimit: 100,
+                                    pendingRequests: name == "response" ? [requestID] : [])
+        let sender = senderFor(Data(repeating: 0x33, count: 101))
+        var adv = sender.advertisement!
+        adv.flags |= flag
+        adv.requestID = requestID
+        #expect(name == "request" ? adv.isRequest : adv.isResponse)
+        let p = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
+                       destinationType: .link, context: .resourceAdvertisement, contextFlag: false, hops: 0,
+                       destinationHash: resLinkID, transportId: nil,
+                       payload: Link.encrypt(adv.pack(), sessionKey: resKey))
+        await store.send(.received(try! p.packed()))
+        #expect(store.state.transfers.count == 1, "a \(name) over the limit is accepted")
+        if let id = store.state.transfers.first?.id {
+            await store.send(.transfer(.element(id: id, action: .cancel)))
+        }
+    }
 }
 
 /// A link with an incoming Resource limit refuses a plain Resource whose advertised data size is

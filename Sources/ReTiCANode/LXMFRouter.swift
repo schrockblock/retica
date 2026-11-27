@@ -403,6 +403,7 @@ public struct LXMFRouter {
         /// Larger than the propagation node's announced per-transfer limit. Not produced by
         /// `LXMFNode` any more (reference has no sender-side check, LXMessage.py:433-451); kept so
         /// hosts that switch over the reason still compile.
+        @available(*, deprecated, message: "never sent since IS-11: reference has no sender-side size check on a propagated copy (LXMessage.py:433-451)")
         case tooLargeForNode
     }
     /// Why an inbound message was dropped before delivery (`.messageRejected`).

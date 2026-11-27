@@ -118,8 +118,16 @@ public struct LXMFServiceNode {
         /// `propagation_per_transfer_limit`, default `LXMFPropagation.defaultPropagationTransferLimitKB`
         /// 256). A request to peers, applied by them when they offer to us (LXMPeer.py:375), never
         /// to a client's upload.
+        ///
+        /// Never below 1 KB (a value under 1 is stored as 1), and the same for
+        /// `propagationSyncLimitKB`: announcing 0 makes a reference peer mark every message handled
+        /// and drop it for good (see `pnAnnounceAppData`), and a 0 sync limit would refuse every
+        /// upload.
         public var propagationTransferLimitKB: Int = LXMFPropagation.defaultPropagationTransferLimitKB {
-            didSet { applyPropagationLimit() }
+            didSet {
+                if propagationTransferLimitKB < 1 { propagationTransferLimitKB = 1 }
+                applyPropagationLimit()
+            }
         }
         /// The per-sync limit in KB (reference `propagation_per_sync_limit`, default
         /// `LXMFPropagation.defaultPropagationSyncLimitKB` 10,240). Never below the per-transfer
@@ -128,7 +136,10 @@ public struct LXMFServiceNode {
         /// applies to an incoming propagation Resource: one whose data size is over it × 1000 bytes
         /// is refused at its advertisement (LXMRouter.py:2555-2559), and its sender retries.
         public var propagationSyncLimitKB: Int = LXMFPropagation.defaultPropagationSyncLimitKB {
-            didSet { applyPropagationLimit() }
+            didSet {
+                if propagationSyncLimitKB < 1 { propagationSyncLimitKB = 1 }
+                applyPropagationLimit()
+            }
         }
         public var effectivePropagationSyncLimitKB: Int { max(propagationSyncLimitKB, propagationTransferLimitKB) }
 

@@ -312,15 +312,23 @@ public struct LXMFNode {
         ///   kept in the link plane's `incomingResourceLimits` for our delivery destination;
         /// - it is the cap sent as the third element of the phase-2 `/get` (:1810), which a node
         ///   reads as `float(data[2])*1000` bytes and SKIPS every stored message over (:1746,
-        ///   :1765), so 0 means "serve nothing" — never set 0.
+        ///   :1765), so 0 would mean "serve nothing".
+        ///
+        /// Never below 1: a 0 written here is stored as 1, so neither use can become "nothing".
         public var deliveryTransferLimitKB: UInt64 = LXMFNode.deliveryTransferLimitKB {
-            didSet { applyDeliveryLimit() }
+            didSet {
+                if deliveryTransferLimitKB < 1 { deliveryTransferLimitKB = 1 }
+                applyDeliveryLimit()
+            }
         }
 
-        /// Write `deliveryTransferLimitKB` into the link plane for our delivery destination.
+        /// Write `deliveryTransferLimitKB` into the link plane for our delivery destination and for
+        /// the links we open (the backchannel, see `LinkPlane.State.initiatorResourceLimit`).
         mutating func applyDeliveryLimit() {
             let delivery = LXMessage.deliveryHash(identityHash: identity.hash)
-            endpoint.linkPlane.incomingResourceLimits[delivery] = LXMFNode.bytes(kilobytes: deliveryTransferLimitKB)
+            let bytes = LXMFNode.bytes(kilobytes: deliveryTransferLimitKB)
+            endpoint.linkPlane.incomingResourceLimits[delivery] = bytes
+            endpoint.linkPlane.initiatorResourceLimit = bytes
         }
 
         /// Hashes of messages whose delivery-stamp search is currently in flight, oldest first.
@@ -631,6 +639,7 @@ public struct LXMFNode {
             /// sends: the size check behind `.tooLargeForNode` was removed because reference has no
             /// sender-side check (LXMessage.py:433-451). Kept for hosts that switch over the reason;
             /// only a host sending `.router(.propagatedCopyRefused)` itself produces it now.
+            @available(*, deprecated, message: "never sent since IS-11: LXMFNode no longer refuses a propagated copy for size (reference LXMessage.py:433-451)")
             case propagationRefused(messageHash: Data, reason: LXMFRouter.RefusalReason)
             /// A send is being prepared before the router has it, in the phase named. Reported once per
             /// transition, and only for sends that need preparing: one that goes straight to the router
