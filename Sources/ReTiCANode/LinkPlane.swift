@@ -101,6 +101,14 @@ public struct LinkPlane {
         /// so a consumer that opens plain links never mistakes one for its own. Removed when the link
         /// closes or fails.
         public var linkOwners: [UUID: LinkOwner] = [:]
+        /// Local destination hash → the largest plain Resource, in bytes of advertised data size,
+        /// that a link to it accepts (`LinkSession.State.incomingResourceLimit`, set when the
+        /// responder link is created). A destination not here accepts every Resource. Reference sets
+        /// this per destination with `ACCEPT_APP` and a size callback: `lxmf.delivery` refuses over
+        /// `delivery_per_transfer_limit` (LXMF 1.3.0 LXMRouter.py:2295-2296, 2313-2320),
+        /// `lxmf.propagation` over `propagation_per_sync_limit` (:2525-2526, 2555-2559). Links opened
+        /// before an entry changes keep the limit they were created with.
+        public var incomingResourceLimits: [Data: Int] = [:]
         public init(links: IdentifiedArrayOf<LinkSession.State> = [],
                     registrations: [Data: RequestRegistration] = [:],
                     maxResponderLinks: Int? = 256,
@@ -525,10 +533,12 @@ public struct LinkPlane {
                     else { return .none }
                 }
                 let newID = uuid()
-                state.links.append(LinkSession.State(id: newID, responderFor: owner,
-                                                     destinationHash: destinationHash,
-                                                     interfaceID: interfaceID,
-                                                     establishmentTimeout: timeout))
+                var responder = LinkSession.State(id: newID, responderFor: owner,
+                                                  destinationHash: destinationHash,
+                                                  interfaceID: interfaceID,
+                                                  establishmentTimeout: timeout)
+                responder.incomingResourceLimit = state.incomingResourceLimits[destinationHash]
+                state.links.append(responder)
                 return .send(.link(.element(id: newID, action: .acceptRequest(data))))
 
             case let .routeLinkPacket(linkID, arrivalInterface, data):

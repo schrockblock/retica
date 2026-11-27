@@ -51,11 +51,12 @@ private final class TransferPair {
 
     var bDeliveryHash: Data { LXMessage.deliveryHash(identityHash: bIdentity.hash) }
 
-    init(configureA: (inout LXMFNode.State) -> Void = { _ in }) {
+    init(configureA: (inout LXMFNode.State) -> Void = { _ in },
+         configureB: (inout LXMFNode.State) -> Void = { _ in }) {
         let nodeA = TransferPair.makeNode("a", aIdentity, sentA, clock, configureA)
         a = nodeA.0
         eventsA = nodeA.1
-        let nodeB = TransferPair.makeNode("b", bIdentity, sentB, clock, { _ in })
+        let nodeB = TransferPair.makeNode("b", bIdentity, sentB, clock, configureB)
         b = nodeB.0
         eventsB = nodeB.1
     }
@@ -172,8 +173,10 @@ private final class TransferPair {
     }
 }
 
+/// B accepts deliveries up to 4000 KB: the default limit, 1000 KB (reference `DELIVERY_LIMIT`),
+/// refuses a 3 MB message at its advertisement, and this test is about the transfer, not the limit.
 @Test(.timeLimit(.minutes(10))) @MainActor func transferEndToEndThreeMegabytesConfirmWithMonotonicProgress() async {
-    let p = TransferPair()
+    let p = TransferPair(configureB: { $0.deliveryTransferLimitKB = 4000 })
     await p.connectAndIntroduce()
     let msg = p.attachmentMessage(bytes: transferIncompressible(count: 3_000_000))
     #expect(msg.packed.count > 2 * LinkSession.maxEfficientSize)          // three segments
@@ -249,8 +252,9 @@ private final class TransferPair {
 /// payload (still two 1 MB segments) with a 250 ms B→A delay spans ~250+ request rounds × 0.25 s ≈ 64 s
 /// of test-clock time — past the 50 s at which the old router failed a Resource copy — while each round
 /// stays inside the receiver watchdog (≥ 0.45 s). It must be sent once and confirmed.
+/// B accepts deliveries up to 4000 KB, as above: 1,100,000 B is over the 1000 KB default.
 @Test(.timeLimit(.minutes(10))) @MainActor func transferEndToEndSlowLinkOutlastsTheOldRetrySaga() async {
-    let p = TransferPair()
+    let p = TransferPair(configureB: { $0.deliveryTransferLimitKB = 4000 })
     await p.connectAndIntroduce()
     let msg = p.attachmentMessage(bytes: transferIncompressible(count: 1_100_000))
     let key = LXMFRouter.DeliveryKey.delivery(msg.hash)

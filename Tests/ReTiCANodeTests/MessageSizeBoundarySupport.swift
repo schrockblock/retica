@@ -141,7 +141,8 @@ extension MessagingWorld {
     /// Two clients on `topology`, online and introduced, the relay too for `.throughRelay`. With a
     /// `recipientStampCost`, bob demands a delivery stamp of that cost, and alice heard it in his
     /// announce.
-    func sizePair(on topology: Topology, recipientStampCost: Double? = nil) async -> (alice: Messenger, bob: Messenger) {
+    func sizePair(on topology: Topology, recipientStampCost: Double? = nil,
+                  recipientDeliveryLimitKB: UInt64? = nil) async -> (alice: Messenger, bob: Messenger) {
         let media: Set<Medium> = switch topology {
         case .sharedSegment: [.hub]
         case .throughRelay: [.uplink]
@@ -150,6 +151,7 @@ extension MessagingWorld {
         let alice = messenger("alice", on: media)
         let bob = messenger("bob", on: media, configure: { state in
             if let recipientStampCost { state.deliveryStampCost = recipientStampCost }
+            if let recipientDeliveryLimitKB { state.deliveryTransferLimitKB = recipientDeliveryLimitKB }
         })
         if topology == .throughRelay {
             let hub = relay()

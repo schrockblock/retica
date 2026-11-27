@@ -8,10 +8,12 @@ private let resKey = Data(repeating: 0x01, count: 64)
 private let resLinkID = Data(repeating: 0xAB, count: 16)
 
 @MainActor
-private func activeLinkStore(_ clock: TestClock<Duration>) -> TestStore<LinkSession.State, LinkSession.Action> {
+private func activeLinkStore(_ clock: TestClock<Duration>,
+                             incomingResourceLimit: Int? = nil) -> TestStore<LinkSession.State, LinkSession.Action> {
     var s = LinkSession.State(responderFor: Identity(),
                               destinationHash: Data(repeating: 0x02, count: 16),
                               interfaceID: InterfaceID("i"))
+    s.incomingResourceLimit = incomingResourceLimit
     s.status = .active
     s.sessionKey = resKey
     s.linkID = resLinkID
@@ -63,6 +65,31 @@ private func partPacket(_ chunk: Data) -> Data {
     // Cleanup: cancel the spawned transfer (cancels its watchdog).
     let tid = store.state.transfers[0].id
     await store.send(.transfer(.element(id: tid, action: .cancel)))
+}
+
+/// A link with an incoming Resource limit refuses a plain Resource whose advertised data size is
+/// over it, as reference's ACCEPT_APP callback refusing it does (RNS Link.py:1153-1159): no transfer,
+/// and a RESOURCE_RCL carrying the resource hash, encrypted on the link (`Resource.reject`,
+/// Resource.py:157-162). One AT the limit is accepted (reference refuses `size > limit`).
+@Test @MainActor func anAdvertisementOverTheLinksLimitIsRefusedWithAnRCL() async {
+    for (size, refused) in [(101, true), (100, false)] {
+        let clock = TestClock<Duration>()
+        let store = activeLinkStore(clock, incomingResourceLimit: 100)
+        let sender = senderFor(Data(repeating: 0x33, count: size))
+        #expect(sender.advertisement?.dataSize == UInt64(size))
+        await store.send(.received(advPacket(sender)))
+        if refused {
+            #expect(store.state.transfers.isEmpty, "\(size) B: no transfer")
+            await store.receive { action in
+                guard case let .delegate(.transmit(_, raw)) = action, let p = Packet(raw: raw) else { return false }
+                return p.context == .resourceReceiverCancel
+                    && Link.decrypt(p.payload, sessionKey: resKey) == sender.resourceHash
+            }
+        } else {
+            #expect(store.state.transfers.count == 1, "\(size) B: accepted")
+            await store.send(.transfer(.element(id: store.state.transfers[0].id, action: .cancel)))
+        }
+    }
 }
 
 @Test @MainActor func duplicateAdvertisementDoesNotSpawnSecondTransfer() async {

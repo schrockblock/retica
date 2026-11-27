@@ -140,6 +140,14 @@ public struct LinkSession {
         /// This link's RNS `Channel`: nil until `.openChannel` (or `.registerChannelMessageType`),
         /// and nil again once the link closes, by any path.
         public var channel: ChannelState? = nil
+        /// The largest plain Resource (not a request or a response) this link accepts, in bytes of
+        /// its advertised data size (the uncompressed total across segments, reference
+        /// `get_data_size`, RNS Resource.py:1317, :1346). nil: every one is accepted. One over it is
+        /// refused at its advertisement with a RESOURCE_RCL, as reference's `ACCEPT_APP` callback
+        /// refusing it does (RNS Link.py:1153-1159 → `Resource.reject`, Resource.py:157-162); the
+        /// sender then sees the transfer REJECTED (Link.py:1208-1215, Resource.py:1148-1151).
+        /// `LinkPlane` sets it on a responder link from `LinkPlane.State.incomingResourceLimits`.
+        public var incomingResourceLimit: Int? = nil
         /// Initiator: link to a known destination identity.
         public init(id: UUID = UUID(), initiatorTo destinationIdentity: Identity, destinationHash: Data,
                     interfaceID: InterfaceID, ephemeral: Identity = Identity(),
@@ -776,6 +784,16 @@ public struct LinkSession {
                     guard let plain = authDecryptAdvertisement(packet.payload, state.sessionKey),
                           let adv = ResourceAdvertisement.unpack(plain) else { return .none }
                     if state.transfers.contains(where: { $0.resourceHash == adv.hash }) { return .none }
+                    // Over this link's limit: refused, with the RCL reference's `Resource.reject`
+                    // sends (the resource hash, on the link, context RESOURCE_RCL). No transfer is
+                    // created, so a re-sent advertisement is refused again.
+                    if !adv.isRequest, !adv.isResponse, let limit = state.incomingResourceLimit,
+                       limit < 0 || adv.dataSize > UInt64(limit) {
+                        guard let rcl = linkPacket(state.linkID, .resourceReceiverCancel,
+                                                   Link.encrypt(adv.hash, sessionKey: state.sessionKey))
+                        else { return .none }
+                        return .send(.delegate(.transmit(state.interfaceID, rcl)))
+                    }
                     // A response-Resource is only ours if its request_id is currently pending.
                     if adv.isResponse {
                         guard let rid = adv.requestID, state.pendingRequests.contains(rid) else { return .none }

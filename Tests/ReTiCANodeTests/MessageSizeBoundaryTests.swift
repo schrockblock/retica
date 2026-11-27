@@ -29,9 +29,9 @@ import ComposableArchitecture
 // | hashmap | 34283 | incompressible | sharedSegment | Resource 74 parts |
 // | hashmap | 34284 | incompressible | sharedSegment | Resource 75 parts, 1 HMU |
 // | delivery limit | 1000000 | compressible | sharedSegment | Resource 1 part, bz2 |
-// | delivery limit | 1000001 | compressible | sharedSegment | refused (IS-10); first adv Resource 1 part, bz2 |
-// | segment | 1048575 | compressible | sharedSegment | refused (IS-10); first adv Resource 1 part, bz2 |
-// | segment | 1048576 | compressible | sharedSegment | refused (IS-10); first adv Resource 2 parts, 2 segments, bz2 |
+// | delivery limit | 1000001 | compressible | sharedSegment | refused; first adv Resource 1 part, bz2 |
+// | segment | 1048575 | compressible | sharedSegment | refused; first adv Resource 1 part, bz2 |
+// | segment | 1048576 | compressible | sharedSegment | refused; first adv Resource 2 parts, 2 segments, bz2 |
 // | opportunistic | 399 | compressible | throughRelay | packet |
 // | opportunistic | 400 | compressible | throughRelay | link packet |
 // | link packet | 431 | compressible | throughRelay | link packet |
@@ -41,9 +41,9 @@ import ComposableArchitecture
 // | hashmap | 34283 | incompressible | throughRelay | Resource 74 parts |
 // | hashmap | 34284 | incompressible | throughRelay | Resource 75 parts, 1 HMU |
 // | delivery limit | 1000000 | compressible | throughRelay | Resource 1 part, bz2 |
-// | delivery limit | 1000001 | compressible | throughRelay | refused (IS-10); first adv Resource 1 part, bz2 |
-// | segment | 1048575 | compressible | throughRelay | refused (IS-10); first adv Resource 1 part, bz2 |
-// | segment | 1048576 | compressible | throughRelay | refused (IS-10); first adv Resource 2 parts, 2 segments, bz2 |
+// | delivery limit | 1000001 | compressible | throughRelay | refused; first adv Resource 1 part, bz2 |
+// | segment | 1048575 | compressible | throughRelay | refused; first adv Resource 1 part, bz2 |
+// | segment | 1048576 | compressible | throughRelay | refused; first adv Resource 2 parts, 2 segments, bz2 |
 // | opportunistic | 399 | compressible | lan | packet |
 // | opportunistic | 400 | compressible | lan | link packet |
 // | link packet | 431 | compressible | lan | link packet |
@@ -53,9 +53,9 @@ import ComposableArchitecture
 // | hashmap | 34283 | incompressible | lan | Resource 74 parts |
 // | hashmap | 34284 | incompressible | lan | Resource 75 parts, 1 HMU |
 // | delivery limit | 1000000 | compressible | lan | Resource 1 part, bz2 |
-// | delivery limit | 1000001 | compressible | lan | refused (IS-10); first adv Resource 1 part, bz2 |
-// | segment | 1048575 | compressible | lan | refused (IS-10); first adv Resource 1 part, bz2 |
-// | segment | 1048576 | compressible | lan | refused (IS-10); first adv Resource 2 parts, 2 segments, bz2 |
+// | delivery limit | 1000001 | compressible | lan | refused; first adv Resource 1 part, bz2 |
+// | segment | 1048575 | compressible | lan | refused; first adv Resource 1 part, bz2 |
+// | segment | 1048576 | compressible | lan | refused; first adv Resource 2 parts, 2 segments, bz2 |
 // | hashmap | 34283 | compressible | sharedSegment | Resource 1 part, bz2 |
 // | hashmap | 34284 | compressible | sharedSegment | Resource 1 part, bz2 |
 // | opportunistic | 365 + stamp | compressible | sharedSegment | packet |
@@ -69,11 +69,17 @@ import ComposableArchitecture
 // | hashmap | 34249 + stamp | incompressible | sharedSegment | Resource 74 parts |
 // | hashmap | 34250 + stamp | incompressible | sharedSegment | Resource 75 parts, 1 HMU |
 // | delivery limit | 999966 + stamp | compressible | sharedSegment | Resource 1 part, bz2 |
-// | delivery limit | 999967 + stamp | compressible | sharedSegment | refused (IS-10); first adv Resource 1 part, bz2 |
+// | delivery limit | 999967 + stamp | compressible | sharedSegment | refused; first adv Resource 1 part, bz2 |
 // | opportunistic | 365 + stamp | compressible | lan | packet |
 // | opportunistic | 366 + stamp | compressible | lan | link packet |
 // | link packet | 397 + stamp | compressible | lan | link packet |
 // | link packet | 398 + stamp | compressible | lan | Resource 1 part, bz2 |
+// | delivery limit | 70000 | incompressible | sharedSegment, bob's limit 70 KB | Resource 151 parts, 2 HMU |
+// | delivery limit | 70001 | incompressible | sharedSegment, bob's limit 70 KB | refused; first adv Resource 151 parts, 2 HMU |
+// | delivery limit | 70000 | incompressible | throughRelay, bob's limit 70 KB | Resource 151 parts, 2 HMU |
+// | delivery limit | 70001 | incompressible | throughRelay, bob's limit 70 KB | refused; first adv Resource 151 parts, 2 HMU |
+// | delivery limit | 70000 | incompressible | lan, bob's limit 70 KB | Resource 151 parts, 2 HMU |
+// | delivery limit | 70001 | incompressible | lan, bob's limit 70 KB | refused; first adv Resource 151 parts, 2 HMU |
 //
 // The compressed hashmap edge (theCompressedHashmapEdge): content of r seeded random bytes then
 // 'x' filler (80,000 B in all), r found at test time by bisection so the bz2 stream is 74 / 75 parts:
@@ -183,6 +189,8 @@ import ComposableArchitecture
 // - The pull cap at its default, 1000 KB: the same edge runs at bob's configured 70 KB (the 1 MB
 //   cells took 73-137 s each); the default and the `/get` carrying the configured value are unit
 //   tests (LXMFNodeSyncTests).
+// - Stamped rows at the configured 70 KB delivery limit: not run; the stamp shifts the edge by
+//   34 B as on the 999,966 / 999,967 rows.
 // - Stamped segment and pull-cap rows: GAP. The stamp is part of `packed` and shifts them by 34 B
 //   as on the stamped rows that run, but the pull-cap pair is not re-checked with a delivery stamp.
 // - MAX_B64 3500 as an exact byte pair: it bounds a sum of base64 lengths (multiples of 4) of
@@ -203,7 +211,8 @@ import ComposableArchitecture
     @Test(arguments: OnlineEdge.all)
     func eachSideOfAnEdgeArrivesOnceByItsMethod(_ edge: OnlineEdge) async {
         let world = MessagingWorld()
-        let (alice, bob) = await world.sizePair(on: edge.topology, recipientStampCost: edge.stamped ? 1 : nil)
+        let (alice, bob) = await world.sizePair(on: edge.topology, recipientStampCost: edge.stamped ? 1 : nil,
+                                                recipientDeliveryLimitKB: edge.recipientLimitKB)
         let content = alice.content(packing: edge.packed, edge.payload, to: bob)
         let keys = LinkKeys()
         let start = world.elapsed
@@ -225,24 +234,13 @@ import ComposableArchitecture
             #expect(first?.dataSize == UInt64(edge.total), "the advertisement declares the whole message")
             #expect(first?.totalSegments == UInt64(segments), "\(wire)")
             #expect(first?.isCompressed == compressed)
-            // One wrapper per effect the person (or the wire) shows, so a partial fix shows which
-            // effect it fixed.
-            withKnownIssue(Self.is10("the sender is told it was refused")) {
-                #expect(outcomes == [.rejected(sent)])
-            }
-            withKnownIssue(Self.is10("it never reaches the recipient's app")) {
-                #expect(bob.inbox.isEmpty)
-            }
-            if segments > 1 {
-                withKnownIssue(Self.is10("the transfer ends at its first advertisement")) {
-                    #expect(wire.advertisements.count == 1, "\(wire)")
-                }
-            } else {
-                #expect(wire.advertisements.count == 1, "one segment, one advertisement: \(wire)")
-            }
-            withKnownIssue(Self.is10("no part is sent")) {
-                #expect(wire.parts == 0, "\(wire)")
-            }
+            // The recipient refuses it at the advertisement (LXMRouter.py:2313-2320) and the
+            // sender is told REJECTED (LXMessage.py:623-624). IS-10, fixed; each effect is its own
+            // expectation, as the four wrappers were.
+            #expect(outcomes == [.rejected(sent)], "the sender is told it was refused")
+            #expect(bob.inbox.isEmpty, "it never reaches the recipient's app")
+            #expect(wire.advertisements.count == 1, "the transfer ends at its first advertisement: \(wire)")
+            #expect(wire.parts == 0, "no part is sent: \(wire)")
         } else {
             #expect(outcomes == [.confirmed(sent)])
             #expect(bob.inbox == [expected])
@@ -265,16 +263,6 @@ import ComposableArchitecture
         #expect(world.wire(from: alice.port, to: bob.address, since: start, keys: keys) == wire,
                 "nothing more was sent")
         await world.shutDown()
-    }
-
-    static func is10(_ effect: String) -> Comment {
-        Comment(rawValue: """
-            IS-10 (\(effect)): a reference recipient refuses an incoming DIRECT Resource whose data size \
-            is over 1,000,000 B (LXMRouter.py:2313-2320, delivery_resource_advertised, \
-            delivery_per_transfer_limit 1000 KB), so the sender sees REJECTED (LXMessage.py:621-624). \
-            ReTiCA's receiver accepts every advertisement (no delivery limit in LXMFNode/LinkSession), \
-            so the message arrives and is confirmed.
-            """)
     }
 
     /// The 74-part edge for content bz2 shrinks: a message of seeded random bytes followed by
@@ -435,11 +423,14 @@ struct OnlineEdge: Sendable, CustomTestStringConvertible {
     let stamped: Bool
     /// The method the reference rules give (for a refused Resource: what its first advertisement says).
     let method: WireMethod
-    /// A reference recipient refuses it (IS-10).
+    /// The recipient refuses it, as a reference recipient does (IS-10, fixed).
     let refusedByReference: Bool
+    /// bob's delivery limit (`LXMFNode.State.deliveryTransferLimitKB`); nil: the default, 1000 KB.
+    let recipientLimitKB: UInt64?
 
     init(_ threshold: String, _ packed: Int, _ payload: Payload, _ topology: Topology, _ method: WireMethod,
-         stamped: Bool = false, refused: Bool = false) {
+         stamped: Bool = false, refused: Bool = false, recipientLimitKB: UInt64? = nil) {
+        self.recipientLimitKB = recipientLimitKB
         self.threshold = threshold
         self.packed = packed
         self.payload = payload
@@ -454,11 +445,13 @@ struct OnlineEdge: Sendable, CustomTestStringConvertible {
 
     var testDescription: String {
         "\(threshold): \(packed)\(stamped ? "+34" : "") \(payload) \(topology)"
+            + (recipientLimitKB.map { " (bob \($0) KB)" } ?? "")
     }
 
     var row: String {
-        "| \(threshold) | \(packed)\(stamped ? " + stamp" : "") | \(payload) | \(topology) | "
-            + (refusedByReference ? "refused (IS-10); first adv \(method)" : "\(method)") + " |"
+        let limit = recipientLimitKB.map { ", bob's limit \($0) KB" } ?? ""
+        return "| \(threshold) | \(packed)\(stamped ? " + stamp" : "") | \(payload) | \(topology)\(limit) | "
+            + (refusedByReference ? "refused; first adv \(method)" : "\(method)") + " |"
     }
 
     static let topologies: [Topology] = [.sharedSegment, .throughRelay, .lan]
@@ -512,4 +505,13 @@ struct OnlineEdge: Sendable, CustomTestStringConvertible {
         .init("delivery limit", 999_967, .compressible, .sharedSegment,
               .resource(parts: 1, segments: 1, hashmapUpdates: 0, compressed: true), stamped: true, refused: true),
     ]
+    + OnlineEdge.topologies.flatMap { t -> [OnlineEdge] in [
+        // The delivery limit at a configured 70 KB, incompressible, so the comparison is seen on a
+        // Resource of many parts: data size 70,000 accepted, 70,001 refused (151 parts either way).
+        .init("delivery limit", 70_000, .incompressible, t,
+              .resource(parts: 151, segments: 1, hashmapUpdates: 2, compressed: false), recipientLimitKB: 70),
+        .init("delivery limit", 70_001, .incompressible, t,
+              .resource(parts: 151, segments: 1, hashmapUpdates: 2, compressed: false), refused: true,
+              recipientLimitKB: 70),
+    ] }
 }
