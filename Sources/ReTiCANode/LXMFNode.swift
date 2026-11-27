@@ -2471,10 +2471,19 @@ public struct LXMFNode {
             case let .endpoint(.delegate(.packetDeliveryFailed(token))):
                 // A direct link packet's receipt timing out counts nothing: the router's retry timer,
                 // armed with the send, already resends it and counts the attempt, and turning this
-                // into a `retryDue` too would spend two attempts per loss. Reference tears the link
-                // down here instead and lets the next outbound pass count the attempt
-                // (`__link_packet_timed_out`, LXMessage.py:638-643; LXMRouter.py:3190-3207).
-                if LXMFNode.isDirectReceiptToken(token) { return .none }
+                // into a `retryDue` too would spend two attempts per loss.
+                //
+                // It does tear the link down, as reference does (`__link_packet_timed_out`,
+                // LXMessage.py:638-643: `packet_receipt.destination.teardown()`); the router then
+                // opens a new one for the work still queued (`closed`, as reference's next pass does,
+                // LXMRouter.py:3190-3207). A lost proof is the sender's only sign that the peer has
+                // dropped the link: on a paced radio the link's stale time is reference's 720 s
+                // (`LinkSession.State.timingRTT`), and every resend into such a half-open link was
+                // lost until then.
+                if LXMFNode.isDirectReceiptToken(token) {
+                    guard let receipt = state.directPacketReceipts.removeValue(forKey: token) else { return .none }
+                    return .send(.endpoint(.closeLink(linkID: receipt.linkID)))
+                }
                 // A propagated packet's lost proof is not charged either (it was, as a `retryDue`,
                 // so a short message failed within half a minute of silence): the router closes the
                 // node link, as reference does, and the copy goes again, charged once, when the link

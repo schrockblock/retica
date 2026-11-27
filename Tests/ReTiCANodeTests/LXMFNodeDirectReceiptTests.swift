@@ -26,6 +26,7 @@ private enum Seen: Equatable, Sendable {
     case failed(Data)
     case retryDue(Data, LXMFRouter.Leg)
     case fallbackDue(Data)
+    case linkClosedByUs(Data)
 }
 
 private struct Recorded: Reducer {
@@ -43,6 +44,7 @@ private struct Recorded: Reducer {
             case let .delegate(.deliveryFailed(hash)): seen = .failed(hash)
             case let .router(.retryDue(hash, leg)): seen = .retryDue(hash, leg)
             case let .router(.delegate(.propagationFallbackDue(hash))): seen = .fallbackDue(hash)
+            case let .endpoint(.closeLink(link)): seen = .linkClosedByUs(link)
             default: seen = nil
             }
             if let seen { log.withValue { $0.append(seen) } }
@@ -214,6 +216,26 @@ private func advance(_ store: TestStoreOf<Recorded>, _ clock: TestClock<Duration
         await advance(store, clock, retries: LXMFDelivery.maxAttempts + 1)
         #expect(count(log, .failed(m.hash)) == 0)
         #expect(count(log, .confirmed(m.hash)) == 1)
+    }
+
+    /// A lost proof tears the delivery link down, as reference's `__link_packet_timed_out` does
+    /// (LXMessage.py:638-643). It is the sender's only sign that the peer dropped the link; on a paced
+    /// radio the link's stale time is 720 s. A timeout after the confirmation closes nothing.
+    @Test func aLostProofTearsTheDeliveryLinkDown() async throws {
+        let log = LockIsolated<[Seen]>([])
+        let store = directStore(log: log)
+        let m = message("lost proof")
+        let token = try #require(await sendDirect(store, log, m))
+        await timeOut(store, token: token)
+        #expect(count(log, .linkClosedByUs(bobLink)) == 1)
+        #expect(count(log, .linkClosedByUs(pnLink)) == 0)
+        #expect(store.state.directPacketReceipts[token] == nil)
+
+        let confirmed = message("confirmed first")
+        let confirmedToken = try #require(await sendDirect(store, log, confirmed))
+        await deliver(store, token: confirmedToken)
+        await timeOut(store, token: confirmedToken)
+        #expect(count(log, .linkClosedByUs(bobLink)) == 1, "a timeout after the proof closes nothing")
     }
 
     /// (d) The link closes before the receipt: the message is left to the router's retry path
