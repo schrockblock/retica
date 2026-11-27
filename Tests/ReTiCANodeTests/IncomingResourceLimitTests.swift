@@ -24,6 +24,20 @@ private func endpoint() -> TransportEndpoint.State {
     #expect(state.endpoint.linkPlane.incomingResourceLimits == [delivery: 70_000])
 }
 
+@Test func thePropagationDestinationRefusesOverTheSyncLimit() {
+    let identity = Identity()
+    let propagation = Destination.hash(identityHash: identity.hash, appName: LXMessage.appName, aspects: ["propagation"])
+    var state = LXMFServiceNode.State(identity: identity, endpoint: endpoint())
+    #expect(state.propagationTransferLimitKB == 256 && state.propagationSyncLimitKB == 10_240)
+    #expect(state.client.endpoint.linkPlane.incomingResourceLimits[propagation] == 10_240_000)
+    state.propagationTransferLimitKB = 64
+    state.propagationSyncLimitKB = 70
+    #expect(state.client.endpoint.linkPlane.incomingResourceLimits[propagation] == 70_000)
+    // Never below the per-transfer limit, as reference raises it.
+    state.propagationSyncLimitKB = 16
+    #expect(state.effectivePropagationSyncLimitKB == 64)
+    #expect(state.client.endpoint.linkPlane.incomingResourceLimits[propagation] == 64_000)
+}
 
 @Test func kilobytesThatOverflowAreNoLimitNotATrap() {
     #expect(LXMFNode.bytes(kilobytes: 1000) == 1_000_000)

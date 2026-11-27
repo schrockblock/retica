@@ -46,7 +46,11 @@ final class LinkKeys {
     }
 
     func harvest(_ nodes: [Messenger]) {
-        for node in nodes { harvest(node.store.state.endpoint.linkPlane.links) }
+        for node in nodes {
+            harvest(node.store.state.endpoint.linkPlane.links)
+            // Links that opened and closed between two harvests (a refused upload's link does).
+            for (id, entry) in node.sampledLinkKeys where keys[id] == nil { keys[id] = entry }
+        }
     }
 
     func destination(of linkID: Data) -> Data? { keys[linkID]?.destination }
@@ -162,17 +166,31 @@ extension MessagingWorld {
     }
 }
 
+/// A propagation node's per-transfer and per-sync limits, in KB.
+struct NodeLimits: Sendable, Equatable {
+    let transfer: Int
+    let sync: Int
+}
+
 extension MessagingWorld {
     /// `production()` (two phones and a node behind one relay, ratchets on), with bob demanding a
     /// delivery stamp of `recipientStampCost` and holding a delivery limit of
     /// `recipientDeliveryLimitKB` (the cap his `/get` sends) when given.
-    func sizeProduction(recipientStampCost: Double?, recipientDeliveryLimitKB: UInt64? = nil) async -> ProductionNetwork {
+    ///
+    /// `nodeLimitsKB`: the node's per-transfer and per-sync limits (default 256 / 10,240 KB).
+    func sizeProduction(recipientStampCost: Double?, recipientDeliveryLimitKB: UInt64? = nil,
+                        nodeLimitsKB: NodeLimits? = nil) async -> ProductionNetwork {
         let alice = messenger("alice", on: [.uplink], ratchets: true)
         let bob = messenger("bob", on: [.uplink], ratchets: true, configure: { state in
             if let recipientStampCost { state.deliveryStampCost = recipientStampCost }
             if let recipientDeliveryLimitKB { state.deliveryTransferLimitKB = recipientDeliveryLimitKB }
         })
-        let node = propagationHost("node", on: [.uplink])
+        let node = propagationHost("node", on: [.uplink], configure: { state in
+            if let nodeLimitsKB {
+                state.propagationTransferLimitKB = nodeLimitsKB.transfer
+                state.propagationSyncLimitKB = nodeLimitsKB.sync
+            }
+        })
         let hub = relay()
         await hub.comeOnline()
         await bringOnline(alice, bob)

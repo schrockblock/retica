@@ -778,7 +778,10 @@ final class MessagingWorld {
         let wiring = port.wiring
         let store = TestStore(initialState: state) {
             Tapped(base: LXMFNode(), tap: { action in journal.record(action) },
-                   after: { state in journal.sampleAttempts(state.router.pendingDeliveries) })
+                   after: { state in
+                       journal.sampleAttempts(state.router.pendingDeliveries)
+                       journal.sampleLinkKeys(state.endpoint.linkPlane.links)
+                   })
         } withDependencies: {
             wiring.apply(&$0)
         }
@@ -798,12 +801,16 @@ final class MessagingWorld {
     ///
     /// With `reenablesNodeModeOnReconnect`, the host sends `setNodeMode(true)` on every interface
     /// that comes up after the first enable, as ReTiCAMsgr does for its own node mode.
+    ///
+    /// `configure` edits the node's state before its store is made (its limits, for one).
     func propagationHost(_ name: String, on media: Set<Medium> = [.hub],
                          reconnectingUplinks: Bool = false,
-                         reenablesNodeModeOnReconnect: Bool = false) -> PropagationHost {
+                         reenablesNodeModeOnReconnect: Bool = false,
+                         configure: (inout LXMFServiceNode.State) -> Void = { _ in }) -> PropagationHost {
         let port = makePort(name, media, linkLocal: newLinkLocal(), reconnectOnDrop: reconnectingUplinks)
         let identity = Identity()
-        let state = LXMFServiceNode.State(identity: identity, endpoint: endpoint(port), targetStampCost: 1)
+        var state = LXMFServiceNode.State(identity: identity, endpoint: endpoint(port), targetStampCost: 1)
+        configure(&state)
         let stored = LockIsolated(0)
         let served = LockIsolated(0)
         let connected = LockIsolated<[InterfaceID]>([])
@@ -1385,6 +1392,18 @@ final class Messenger {
             }
         }
 
+        /// Every link's destination and session key, by link id, sampled after every action, so a
+        /// link that opens and closes inside one step of the world is still known (`LinkKeys`).
+        let linkKeys = LockIsolated<[Data: (destination: Data, key: Data)]>([:])
+
+        func sampleLinkKeys(_ links: IdentifiedArrayOf<LinkSession.State>) {
+            let fresh = links.filter { !$0.sessionKey.isEmpty }.map { ($0.linkID, $0.destinationHash, $0.sessionKey) }
+            guard !fresh.isEmpty else { return }
+            linkKeys.withValue { keys in
+                for (id, destination, key) in fresh where keys[id] == nil { keys[id] = (destination, key) }
+            }
+        }
+
         func record(_ action: LXMFNode.Action) {
             switch action {
             case let .endpoint(.transport(.received(id, raw))):
@@ -1528,6 +1547,10 @@ final class Messenger {
 
     /// Every propagation sync state change the app was told, in order.
     var syncReports: [LXMFRouter.TransferReport] { journal.syncReports.value }
+
+    /// Every link this client held a session key for, by link id, even one that opened and closed
+    /// inside one step of the world.
+    var sampledLinkKeys: [Data: (destination: Data, key: Data)] { journal.linkKeys.value }
 
     /// Links this client holds to `destination` that are not closed (pending, handshake or active).
     func openLinks(to destination: Data) -> Int {

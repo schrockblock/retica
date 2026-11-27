@@ -1994,12 +1994,16 @@ public struct LXMFRouter {
                 return .merge(.send(.delivered(messageHash: key.messageHash, leg: key.leg)), next)
 
             case let .resourceFailedOnLink(linkID, rejected):
-                // Reference `LXMessage.__resource_concluded` (LXMessage.py:597-606): REJECTED is
-                // terminal; any other failure tears the link down and returns the message to
-                // OUTBOUND, where the next pass counts an attempt after DELIVERY_RETRY_WAIT.
+                // Reference `LXMessage.__resource_concluded` (LXMessage.py:619-628): for a delivery
+                // copy REJECTED is terminal; any other failure tears the link down and returns the
+                // message to OUTBOUND, where the next pass counts an attempt after
+                // DELIVERY_RETRY_WAIT. A PROPAGATED copy has no REJECTED case: a node refusing the
+                // upload (over its per-sync limit, LXMRouter.py:2555-2559) is handled as any other
+                // failure, retried until the attempts run out (`__propagation_resource_concluded`,
+                // LXMessage.py:630-636).
                 guard let key = state.linkResourceInFlight.removeValue(forKey: linkID),
                       var pending = state.pendingDeliveries[key] else { return .none }
-                if rejected {
+                if rejected, key.leg == .delivery {
                     // The link stays up (reference does not tear it down on REJECTED): next copy.
                     let failed = fail(&state, key, reason: .rejected)
                     var next: Effect<Action> = .none

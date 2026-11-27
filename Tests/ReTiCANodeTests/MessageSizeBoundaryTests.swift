@@ -116,6 +116,9 @@ import ComposableArchitecture
 // | pull cap | 69840 | compressible | off, explicit, bob's limit 70 KB | 69984 → Resource 151 parts, 2 HMU; kept by the node |
 // | pull cap | 69871 | compressible | off, explicit, bob's limit 70 KB | 70000 → Resource 151 parts, 2 HMU; kept by the node |
 // | pull cap | 69872 | compressible | off, explicit, bob's limit 70 KB | 70016 → Resource 152 parts, 2 HMU; kept by the node |
+// | PN sync limit | 69871 | compressible | off, explicit, node's limits 64 / 70 KB | 70000 → Resource 151 parts, 2 HMU; collected |
+// | PN sync limit | 69872 | compressible | off, explicit, node's limits 64 / 70 KB | 70016 → refused at the advertisement; retried, failed |
+// | PN sync limit | 69872 | compressible | off, fallback, node's limits 64 / 70 KB | 70016 → refused at the advertisement; retried, failed |
 // | segment | 1048431 | compressible | off, explicit | 1048560 → Resource 2260 parts, 30 HMU; kept by the node |
 // | segment | 1048432 | compressible | off, explicit | 1048576 → Resource 2261 parts, 2 segments, 30 HMU; kept by the node |
 //
@@ -180,12 +183,11 @@ import ComposableArchitecture
 //   (`PushHubModel`); PushedLinkRequestTests covers the link-request push.
 // - PN per-transfer limit against the container (limit × 1000 vs the stored entry + 16): applied
 //   only when one node offers to a peer node (LXMPeer.py:364-381); one node here, no peering. GAP.
-// - PN per-SYNC limit, 10,240 KB (the one limit a reference node applies to an upload,
-//   LXMRouter.py:72, 2555-2559; lxmd.py:184; ReTiCA's LinkSession accepts every advertisement,
-//   LinkSession.swift:775-794): IS-14, probable, read only. GAP: one cell (packed 10,239,871 /
-//   10,239,872, containers 10,240,000 / 10,240,016, ~22,071 parts) ran over 17 minutes of wall
-//   time without finishing; it needs a seam that sets a smaller limit on both the node and the
-//   client.
+// - PN per-SYNC limit at its default, 10,240 KB (LXMRouter.py:72, 2555-2559; lxmd.py:184): one
+//   cell (packed 10,239,871, ~22,071 parts) ran over 17 minutes. The edge runs at a configured
+//   70 KB instead (the "PN sync limit" rows; IS-14, fixed); the default is pinned in
+//   `theEdgesAreWhereTheProductionCodePutsThem`. The floor (sync never below per-transfer,
+//   LXMRouter.py:185-186) is a unit test (IncomingResourceLimitTests).
 // - The pull cap at its default, 1000 KB: the same edge runs at bob's configured 70 KB (the 1 MB
 //   cells took 73-137 s each); the default and the `/get` carrying the configured value are unit
 //   tests (LXMFNodeSyncTests).
@@ -374,6 +376,11 @@ import ComposableArchitecture
         #expect(parts(432) == 2 && parts(526) == 2 && parts(446) == 2 && parts(256_144) == 553)
         #expect(parts(999_968) == 2156 && parts(1_048_560) == 2260)
         #expect(parts(69_968) == 151 && parts(70_000) == 151 && parts(70_001) == 151 && parts(70_016) == 152)
+        // The node's and the recipient's limits, by default (the cells run them at 70 KB).
+        #expect(LXMFPropagation.defaultPropagationSyncLimitKB * 1000 == 10_240_000)
+        let node = LXMFServiceNode.State(identity: bob.identity, endpoint: .tcp(TCPEndpoint.State(host: "h", port: 1, reconnectOnDrop: false)))
+        #expect(node.effectivePropagationSyncLimitKB == 10_240 && node.propagationTransferLimitKB == 256)
+        #expect(node.client.deliveryTransferLimitKB == 1000)
         // One segment.
         #expect(LinkSession.maxEfficientSize == 1_048_575)
         // The node's per-transfer limit and the client's pull cap, in bytes.
@@ -399,7 +406,7 @@ import ComposableArchitecture
     /// The matrix in this file's header is the parameter lists: every cell's row is in it.
     @Test func theMatrixInTheHeaderIsTheParameterLists() throws {
         let source = try String(contentsOfFile: #filePath, encoding: .utf8)
-        let rows = OnlineEdge.all.map(\.row) + OfflineEdge.all.map(\.row)
+        let rows = OnlineEdge.all.map(\.row) + OfflineEdge.all.map(\.row) + UploadRefusal.all.map(\.row)
             + PushEdge.all.map(\.row)
             + [Topology.sharedSegment, .throughRelay, .lan].flatMap { t in
                 [74, 75].map { "| hashmap (bz2) | searched: r random B + filler, 80,000 B content | mixed | \(t.testDescription) | "

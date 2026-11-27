@@ -15,17 +15,14 @@ import ComposableArchitecture
     /// to the node went by the method the reference rules give for its container, and the phone
     /// collects it once (or, past the pull cap, the node keeps it).
     ///
-    /// bob's pull cap runs at a configured 70 KB limit (the default's cells take minutes; see the
-    /// matrix).
-    ///
-    /// Not run: the node's per-sync limit (10,240 KB, the one limit a reference node applies to an
-    /// upload; IS-14). One cell is ~22,000 parts and ran over 17 minutes without finishing (fix
-    /// round 1); it needs a seam that sets a smaller limit on both sides. GAP, see the matrix.
+    /// The node's per-sync limit and bob's pull cap run at configured 70 KB limits (the defaults'
+    /// cells take minutes; see the matrix).
     @Test(arguments: OfflineEdge.all)
     func eachSideOfAnEdgeIsLeftWithTheNodeOnceAndCollected(_ edge: OfflineEdge) async {
         let world = MessagingWorld()
         let net = await world.sizeProduction(recipientStampCost: edge.stamped ? 1 : nil,
-                                             recipientDeliveryLimitKB: edge.recipientLimitKB)
+                                             recipientDeliveryLimitKB: edge.recipientLimitKB,
+                                             nodeLimitsKB: edge.nodeLimitsKB)
         let (alice, bob, node) = (net.alice, net.bob, net.node)
 
         world.unplug(bob.port)
@@ -96,6 +93,83 @@ import ComposableArchitecture
         #expect(node.storedCount == stored, "stored once")
         await world.shutDown()
     }
+
+    /// A node copy over the node's per-sync limit, to a phone that is off: the node refuses it at
+    /// its advertisement (LXMRouter.py:2555-2559), the sender retries as reference does
+    /// (`__propagation_resource_concluded` → OUTBOUND, LXMessage.py:630-636) and, its attempts run
+    /// out (5, LXMRouter.py:37), tells the person it failed. Nothing is stored and no part is ever
+    /// sent. The cost bound: at most 5 links and 5 advertisements to the node.
+    @Test(arguments: UploadRefusal.all)
+    func aCopyOverTheNodesSyncLimitIsRefusedRetriedAndFails(_ edge: UploadRefusal) async {
+        let world = MessagingWorld()
+        let net = await world.sizeProduction(recipientStampCost: nil, nodeLimitsKB: edge.nodeLimitsKB)
+        let (alice, bob, node) = (net.alice, net.bob, net.node)
+
+        world.unplug(bob.port)
+        let content = alice.content(packing: edge.packed, edge.payload, to: bob)
+        let keys = LinkKeys()
+        let start = world.elapsed
+        let sent = switch edge.send {
+        case .fallback: await alice.send(content: content, to: bob, fallbackToPropagation: true)
+        case .explicit: await alice.sendViaPropagation(content: content, to: bob)
+        }
+        let ended = await world.advance(upTo: 900, until: {
+            keys.harvest([alice])
+            return !alice.outcomes(of: sent).isEmpty
+        })
+        keys.harvest([alice])
+        let up = world.wire(from: alice.port, to: node.address, since: start, keys: keys)
+        #expect(ended, "no outcome in 900 s")
+        #expect(alice.outcomes(of: sent) == [.failed(sent)])
+        #expect(node.storedCount == 0)
+        #expect(up.parts == 0, "no part is sent: \(up)")
+        #expect(!up.advertisements.isEmpty
+                && up.advertisements.allSatisfy { $0.dataSize == UInt64(edge.container) }, "\(up)")
+        #expect((2...5).contains(up.advertisements.count), "retried, at most 5 attempts: \(up)")
+        #expect((2...5).contains(up.linkRequests), "one link per attempt, at most 5: \(up)")
+
+        await world.advance(seconds: 300, step: 10)
+        #expect(alice.outcomes(of: sent) == [.failed(sent)], "nothing more was reported")
+        #expect(world.wire(from: alice.port, to: node.address, since: start, keys: keys) == up,
+                "nothing more was sent to the node")
+        world.plug(bob.port)
+        let reports = bob.syncReports.count
+        await bob.sync()
+        let synced = await world.advance(upTo: 600, until: {
+            bob.syncReports.dropFirst(reports).contains { !$0.state.isInProgress && $0.state != .idle }
+        })
+        #expect(synced, "the sync ended")
+        #expect(bob.inbox.isEmpty)
+        await world.shutDown()
+    }
+}
+
+/// A node copy the node refuses: one side of the per-sync limit edge (the other is the
+/// "PN sync limit" row of `OfflineEdge.all`).
+struct UploadRefusal: Sendable, CustomTestStringConvertible {
+    let packed: Int
+    let payload: Payload
+    let send: OfflineEdge.Send
+    let container: Int
+    let nodeLimitsKB: NodeLimits
+
+    var testDescription: String {
+        "PN sync limit: \(packed) \(payload) \(send.rawValue) (node \(nodeLimitsKB.transfer)/\(nodeLimitsKB.sync) KB)"
+    }
+
+    var row: String {
+        "| PN sync limit | \(packed) | \(payload) | off, \(send.rawValue), node's limits "
+            + "\(nodeLimitsKB.transfer) / \(nodeLimitsKB.sync) KB | \(container) → refused at the advertisement; "
+            + "retried, failed |"
+    }
+
+    /// Container 70,016 > 70 KB × 1000 (P 69,872, the next 16-byte step past the 70,000 B container).
+    static let all: [UploadRefusal] = [
+        .init(packed: 69_872, payload: .compressible, send: .explicit, container: 70_016,
+              nodeLimitsKB: NodeLimits(transfer: 64, sync: 70)),
+        .init(packed: 69_872, payload: .compressible, send: .fallback, container: 70_016,
+              nodeLimitsKB: NodeLimits(transfer: 64, sync: 70)),
+    ]
 }
 
 /// One side of one edge on the node's path.
@@ -123,10 +197,14 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
     /// bob's delivery limit (`LXMFNode.State.deliveryTransferLimitKB`, the cap his `/get` sends);
     /// nil: the default, 1000 KB.
     let recipientLimitKB: UInt64?
+    /// The node's per-transfer / per-sync limits; nil: the defaults, 256 / 10,240 KB.
+    let nodeLimitsKB: NodeLimits?
 
     init(_ threshold: String, _ packed: Int, _ payload: Payload, _ send: Send, _ nodeCopy: WireMethod,
-         container: Int, collected: Bool = true, stamped: Bool = false, recipientLimitKB: UInt64? = nil) {
+         container: Int, collected: Bool = true, stamped: Bool = false, recipientLimitKB: UInt64? = nil,
+         nodeLimitsKB: NodeLimits? = nil) {
         self.recipientLimitKB = recipientLimitKB
+        self.nodeLimitsKB = nodeLimitsKB
         self.threshold = threshold
         self.packed = packed
         self.payload = payload
@@ -142,10 +220,12 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
     var testDescription: String {
         "\(threshold): \(packed)\(stamped ? "+34" : "") \(payload) \(send.rawValue)"
             + (recipientLimitKB.map { " (bob \($0) KB)" } ?? "")
+            + (nodeLimitsKB.map { " (node \($0.transfer)/\($0.sync) KB)" } ?? "")
     }
 
     var row: String {
-        let limit = recipientLimitKB.map { ", bob's limit \($0) KB" } ?? ""
+        let limit = (recipientLimitKB.map { ", bob's limit \($0) KB" } ?? "")
+            + (nodeLimitsKB.map { ", node's limits \($0.transfer) / \($0.sync) KB" } ?? "")
         return "| \(threshold) | \(packed)\(stamped ? " + stamp" : "") | \(payload) | off, \(send.rawValue)\(limit) | "
             + "\(container) → \(nodeCopy); \(collected ? "collected" : "kept by the node") |"
     }
@@ -217,6 +297,14 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
         .init("pull cap", 69_872, .compressible, .explicit,
               .resource(parts: 152, segments: 1, hashmapUpdates: 2, compressed: false), container: 70_016,
               collected: false, recipientLimitKB: 70),
+        // The node's per-sync limit, the one limit a node applies to an upload: data size ≤ limit
+        // × 1000 (LXMRouter.py:2555-2559). Run at 70 KB (per-transfer 64, so reference's floor does
+        // not raise it) instead of the 10,240 KB default, one cell of which ran over 17 minutes.
+        // The container at P 69,871 is exactly 70,000; the other side is
+        // `UploadRefusal.all` (refused, retried, failed).
+        .init("PN sync limit", 69_871, .compressible, .explicit,
+              .resource(parts: 151, segments: 1, hashmapUpdates: 2, compressed: false), container: 70_000,
+              nodeLimitsKB: NodeLimits(transfer: 64, sync: 70)),
         // One segment of the upload: container ≤ 1,048,575 (container = 160 + 16·⌊(packed − 16)/16⌋
         // once the entry needs bin32). Both are past the pull cap, so the node keeps them.
         .init("segment", 1_048_431, .compressible, .explicit,
