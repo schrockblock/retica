@@ -1129,7 +1129,9 @@ public struct LinkSession {
                         sending: packed, linkID: state.linkID, sessionKey: state.sessionKey,
                         interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
                         sdu: Self.resourceSDU, requestID: requestID, isResponse: false,
-                        rtt: .seconds(state.timingRTT ?? 1), id: newID))
+                        rtt: .seconds(state.timingRTT ?? 1),
+                        // The request's timeout is the advertisement's too (Link.py:592, Resource.py:386).
+                        advertisementTimeout: .seconds(timeout), id: newID))
                     return .merge(
                         .concatenate(.send(.delegate(.requestSent(requestID: requestID, path: path))),
                                      .send(.transfer(.element(id: newID, action: .advertise)))),

@@ -75,6 +75,10 @@ public struct ResourceTransfer {
         /// Sender: when the advertisement last went out, in seconds since 1970 (reference `adv_sent`,
         /// set at the advertisement and at each re-advertisement, Resource.py:552, :604).
         public var advertisedAt: Double? = nil
+        /// Sender: the advertisement's wait before PROCESSING_GRACE when the creator gave one
+        /// (reference's `timeout` argument, Resource.py:386: a request sent as a Resource passes its
+        /// own, Link.py:592). nil: `link.rtt · TRAFFIC_TIMEOUT_FACTOR` (:387).
+        public var advertisementTimeout: Duration? = nil
         /// Sender: reference's own `self.rtt`, nil from the advertisement (Resource.py:553) until the
         /// first part request, then the time from the advertisement to it (`request`,
         /// Resource.py:1011-1013). It, not the link's, drives TRANSFERRING (:649) and AWAITING_PROOF
@@ -100,9 +104,11 @@ public struct ResourceTransfer {
         public init(sending data: Data, linkID: Data, sessionKey: Data, interfaceID: InterfaceID,
                     prefix: Data, randomHash: Data, sdu: Int, requestID: Data? = nil, isResponse: Bool = false,
                     segmentIndex: UInt64 = 1, totalSegments: UInt64 = 1, originalHash: Data? = nil,
-                    totalDataSize: UInt64? = nil, rtt: Duration = .seconds(1), id: UUID = UUID()) {
+                    totalDataSize: UInt64? = nil, rtt: Duration = .seconds(1),
+                    advertisementTimeout: Duration? = nil, id: UUID = UUID()) {
             self.id = id
             self.role = .sender
+            self.advertisementTimeout = advertisementTimeout
             self.status = .idle
             self.interfaceID = interfaceID
             self.linkID = linkID
@@ -316,8 +322,8 @@ public struct ResourceTransfer {
                 switch s.status {
                 case .advertised:
                     // Reference: `adv_sent + link.rtt · TRAFFIC_TIMEOUT_FACTOR + PROCESSING_GRACE`
-                    // (Resource.py:387, :590).
-                    timeout = s.rtt * Const.trafficTimeoutFactor + Const.processingGrace
+                    // (Resource.py:387, :590), or the timeout the creator passed (:386).
+                    timeout = (s.advertisementTimeout ?? s.rtt * Const.trafficTimeoutFactor) + Const.processingGrace
                 case .transferring:
                     // Reference `rtt · timeout_factor · max_retries + SENDER_GRACE_TIME + max_extra_wait`
                     // (Resource.py:648-649), `timeout_factor` being the link's TRAFFIC_TIMEOUT_FACTOR

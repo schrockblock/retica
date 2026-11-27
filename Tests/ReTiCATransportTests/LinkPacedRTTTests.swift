@@ -241,6 +241,25 @@ private func advance(_ clock: TestClock<Duration>, _ seconds: Int,
     await store.send(.close)
 }
 
+/// M3: a request too large for a packet goes as a Resource whose advertisement waits the request's
+/// own timeout, `rtt · 6 + RESPONSE_MAX_GRACE_TIME · 1.125` (Link.py:577, passed at :592 and kept
+/// as `self.timeout`, Resource.py:386), plus PROCESSING_GRACE (:590): 12.25 s at rtt 0, not 1 s.
+@Test @MainActor func aRequestSentAsAResourceWaitsTheRequestsTimeoutForItsAdvertisement() async throws {
+    let clock = TestClock<Duration>()
+    let (store, _, _) = await pacedInitiator(owner: Identity(), bitrate: nil, clock: clock)
+    #expect(store.state.timingRTT == 0)
+    await store.send(.sendRequest(path: "/big", data: MsgPack.encode(.bin(Data(repeating: 0x5A, count: 2_000)))))
+    let transfer = try #require(store.state.transfers.first)
+    #expect(transfer.advertisement?.requestID != nil)
+    await clock.advance(by: .milliseconds(12_200))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.transfers.first?.advRetriesLeft == ResourceTransfer.Const.maxAdvRetries)
+    await clock.advance(by: .milliseconds(100))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.transfers.first?.advRetriesLeft == ResourceTransfer.Const.maxAdvRetries - 1)
+    await store.send(.close)
+}
+
 /// The guard: on TCP (10 Mbit/s) the floor is 0.16 ms, so the receipt still fails at 11.25 s, the
 /// keepalive is still 5 s and the stale time 60 s.
 @Test @MainActor func aFastLinksTimersAreUnchanged() async {
