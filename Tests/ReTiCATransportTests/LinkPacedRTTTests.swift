@@ -182,6 +182,34 @@ private func advance(_ clock: TestClock<Duration>, _ seconds: Int,
     await store.send(.close)
 }
 
+/// I4: the channel takes the timers' rtt too. Reference's Channel reads `link.rtt` for its window
+/// tier (Channel.py:249-252, RTT_SLOW 1.45 s) and its retry timeout
+/// (`1.5^(tries-1) · max(rtt · 2.5, 0.025) · (len(tx_ring) + 1.5)`, Channel.py:461-463), and on a
+/// paced radio that rtt carries the pacing. Measured ≈0 s, the channel opened at the medium
+/// window and resent an envelope after 62.5 ms; at the 8.08 s floor it opens at the slow window of
+/// one and waits 8.08 · 2.5 · 2.5 ≈ 50.5 s.
+@Test @MainActor func aPacedLinksChannelUsesTheTimersRtt() async throws {
+    let clock = TestClock<Duration>()
+    let (store, _, _) = await pacedInitiator(owner: Identity(), bitrate: longFast, clock: clock)
+    let rtt = try #require(store.state.timingRTT)
+    await store.send(.openChannel)
+    let channel = try #require(store.state.channel)
+    #expect(channel.window.window == 1 && channel.window.windowMax == 1)
+    let type = try #require(ChannelMessageType(0x0101))
+    await store.send(.registerChannelMessageType(type))
+    await store.send(.sendChannelMessage(type: type, payload: Data("hi".utf8), token: Data("t".utf8)))
+    let sent = try #require(store.state.channel?.tx.first)
+    #expect(abs(sent.timeout - rtt * 2.5 * 2.5) < 1e-9)
+    // A stream writer's close waits for the full window `link.rtt · len(tx_ring)` (Buffer.py:270-280):
+    // 8.08 s here, not 0.
+    await store.send(.closeStreamWriter(streamID: 1, token: Data("eof".utf8)))
+    await advance(clock, 7, store)
+    #expect(store.state.channel?.pendingStreamEOFs.count == 1, "still waiting at 7 s")
+    await advance(clock, 2, store)
+    #expect(store.state.channel?.pendingStreamEOFs.isEmpty == true, "tried once the wait ran out")
+    await store.send(.close)
+}
+
 /// The guard: on TCP (10 Mbit/s) the floor is 0.16 ms, so the receipt still fails at 11.25 s, the
 /// keepalive is still 5 s and the stale time 60 s.
 @Test @MainActor func aFastLinksTimersAreUnchanged() async {

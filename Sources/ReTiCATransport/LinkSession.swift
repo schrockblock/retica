@@ -142,7 +142,7 @@ public struct LinkSession {
         /// it, as reference's `max(measured, rtt)`, Link.py:608) never reaps a link kept alive at
         /// this cadence. nil until the handshake measured one.
         ///
-        /// `rtt` keeps the measurement, and the channel still uses it (not changed here).
+        /// `rtt` keeps the measurement. The channel and its stream writers use this one too.
         ///
         /// On LongFast this gives reference's 720 s stale time, so a link the peer has dropped is no
         /// longer reaped by unanswered 5 s keepalives after 60 s. LXMF tears its delivery link down

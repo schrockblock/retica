@@ -16,11 +16,13 @@ extension LinkSession {
         case exhausted
     }
 
-    /// `Link.get_channel()` (Link.py:1007-1014): idempotent. A closed link stays without one, so
+    /// `Link.get_channel()` (Link.py:1007-1014): idempotent. Every channel timer and window tier
+    /// reads the link's `timingRTT` (reference reads `link.rtt`, which on a paced radio carries the
+    /// pacing, see `LinkTiming.handshakeAirtime`). A closed link stays without one, so
     /// "channel is nil once the link has closed" holds whatever arrives late.
     func openChannel(_ state: inout State) {
         guard state.channel == nil, state.status != .closed else { return }
-        state.channel = ChannelState(window: ChannelSendWindow(linkRTT: state.rtt))
+        state.channel = ChannelState(window: ChannelSendWindow(linkRTT: state.timingRTT))
     }
 
     /// Drop the channel and cancel every retry timer it armed (`Channel._shutdown`, Channel.py:303-320,
@@ -115,9 +117,9 @@ extension LinkSession {
         // Emplace, then compute the timeout with the envelope counted (Channel.py:519-523).
         channel.tx.append(ChannelOutbound(sequence: sequence, raw: raw, token: token, tries: 1,
                                           packetHash: packetHash, sentAt: now, timeout: 0))
-        let timeout = ChannelSendWindow.timeout(tries: 1, linkRTT: state.rtt, txRingCount: channel.tx.count)
+        let timeout = ChannelSendWindow.timeout(tries: 1, linkRTT: state.timingRTT, txRingCount: channel.tx.count)
         channel.tx[channel.tx.count - 1].timeout = timeout
-        let extend = extendChannelTimeouts(&channel, linkRTT: state.rtt, now: now)  // Channel.py:524
+        let extend = extendChannelTimeouts(&channel, linkRTT: state.timingRTT, now: now)  // Channel.py:524
         state.channel = channel
         return .success(ChannelEnqueued(sequence: sequence,
                                         transmit: .send(.delegate(.transmit(state.interfaceID, wire))),
@@ -135,7 +137,7 @@ extension LinkSession {
               peer.validate(signature: signature, message: proofHash)
         else { return .none }
         let outbound = channel.tx.remove(at: index)
-        channel.window.delivered(linkRTT: state.rtt)
+        channel.window.delivered(linkRTT: state.timingRTT)
         state.channel = channel
         return .merge(.cancel(id: CancelID.channel(outbound.sequence)),
                       .concatenate(.send(.delegate(.channelMessageDelivered(token: outbound.token))),
@@ -159,11 +161,11 @@ extension LinkSession {
             effects.append(.send(.delegate(.transmit(state.interfaceID, wire))))
         }
         channel.tx[index].sentAt = now
-        let timeout = ChannelSendWindow.timeout(tries: channel.tx[index].tries, linkRTT: state.rtt,
+        let timeout = ChannelSendWindow.timeout(tries: channel.tx[index].tries, linkRTT: state.timingRTT,
                                                 txRingCount: channel.tx.count)
         channel.tx[index].timeout = timeout
         effects.append(channelTimer(sequence, after: timeout))                 // Channel.py:489
-        effects.append(extendChannelTimeouts(&channel, linkRTT: state.rtt, now: now))  // Channel.py:490
+        effects.append(extendChannelTimeouts(&channel, linkRTT: state.timingRTT, now: now))  // Channel.py:490
         state.channel = channel
         return .resent(.merge(effects))
     }
