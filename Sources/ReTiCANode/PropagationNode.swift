@@ -96,12 +96,15 @@ public struct PropagationNode {
                 let perMessageOverhead = 16
                 var cumulativeSize = 24
                 var served: [Data] = []
+                // The size counted is the STORED entry, stamp included, though it is served without
+                // the stamp: reference reads the message file and counts `len(lxmf_data)` before it
+                // strips the stamp (LXMF 1.3.0 LXMRouter.py:1757-1768).
                 for entry in candidates {
-                    let stripped = LXMFPropagation.strippedCore(lxmfData: entry.lxmfData)   // serve stampless (reference LXMRouter.py:1551)
-                    let nextSize = cumulativeSize + stripped.count + perMessageOverhead
+                    let stored = entry.lxmfData.count
+                    let nextSize = cumulativeSize + stored + perMessageOverhead
                     if let limit = transferLimitBytes, nextSize > limit { continue }   // skip — do not stop
-                    served.append(stripped)
-                    cumulativeSize += stripped.count + perMessageOverhead
+                    served.append(LXMFPropagation.strippedCore(lxmfData: entry.lxmfData))   // serve stampless (:1767)
+                    cumulativeSize = nextSize
                 }
                 var effects: [Effect<Action>] = [
                     .send(.delegate(.deliverMessages(destinationHash: destinationHash, entries: served)))

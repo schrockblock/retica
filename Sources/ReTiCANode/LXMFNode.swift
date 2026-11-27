@@ -304,6 +304,13 @@ public struct LXMFNode {
         /// (LXMessage.py:280-301, LXMF 1.3.0); a ticket only counts if this node holds it.
         public var enforceDeliveryStamps: Bool = false
 
+        /// Our per-transfer delivery limit in KB, reference `delivery_per_transfer_limit` (default
+        /// `LXMFNode.deliveryTransferLimitKB`, 1000). It is the cap sent as the third element of
+        /// the phase-2 `/get` (LXMF 1.3.0 LXMRouter.py:1810), which a node reads as
+        /// `float(data[2])*1000` bytes and SKIPS every stored message over (:1746, :1765), so 0
+        /// means "serve nothing" — never set 0.
+        public var deliveryTransferLimitKB: UInt64 = LXMFNode.deliveryTransferLimitKB
+
         /// Hashes of messages whose delivery-stamp search is currently in flight, oldest first.
         ///
         /// **This exists because a cancelled search cannot report its own failure.**
@@ -706,11 +713,9 @@ public struct LXMFNode {
         case handedOver
     }
 
-    /// Per-transfer accept limit (KB) sent as the third element of the phase-2 /get payload. lxmd
-    /// (LXMRouter.py:1528) reads `float(data[2])*1000` as a byte cap and SKIPS every message larger
-    /// than it — so 0 means "serve nothing". A generous positive value (1000 KB ≈ 1 MB) defers to the
-    /// PN, which caps at min(client, its own limit). Never send 0.
-    public static let propagationTransferLimitKB: UInt64 = 1000
+    /// The default of `State.deliveryTransferLimitKB`: reference `LXMRouter.DELIVERY_LIMIT`, 1000 KB
+    /// (LXMF 1.3.0 LXMRouter.py:174, `delivery_per_transfer_limit`).
+    public static let deliveryTransferLimitKB: UInt64 = 1000
 
     /// Highest delivery stamp cost we will do proof-of-work for when a peer advertises one in its
     /// `lxmf.delivery` announce app-data.
@@ -1764,7 +1769,7 @@ public struct LXMFNode {
                 state.syncPhase[linkID] = .awaitingMessages
                 let payload = MsgPack.encode(.array([.array(wants.map { .bin($0) }),
                                                      .array(haves.map { .bin($0) }),
-                                                     .uint(LXMFNode.propagationTransferLimitKB)]))
+                                                     .uint(state.deliveryTransferLimitKB)]))
                 return .send(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get", data: payload)))
 
             // --- Propagation sync: dispatch on responseReceived based on phase ---

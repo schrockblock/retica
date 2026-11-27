@@ -162,11 +162,14 @@ extension MessagingWorld {
 
 extension MessagingWorld {
     /// `production()` (two phones and a node behind one relay, ratchets on), with bob demanding a
-    /// delivery stamp of `recipientStampCost` when given.
-    func sizeProduction(recipientStampCost: Double?) async -> ProductionNetwork {
-        guard let recipientStampCost else { return await production() }
+    /// delivery stamp of `recipientStampCost` and holding a delivery limit of
+    /// `recipientDeliveryLimitKB` (the cap his `/get` sends) when given.
+    func sizeProduction(recipientStampCost: Double?, recipientDeliveryLimitKB: UInt64? = nil) async -> ProductionNetwork {
         let alice = messenger("alice", on: [.uplink], ratchets: true)
-        let bob = messenger("bob", on: [.uplink], ratchets: true, configure: { $0.deliveryStampCost = recipientStampCost })
+        let bob = messenger("bob", on: [.uplink], ratchets: true, configure: { state in
+            if let recipientStampCost { state.deliveryStampCost = recipientStampCost }
+            if let recipientDeliveryLimitKB { state.deliveryTransferLimitKB = recipientDeliveryLimitKB }
+        })
         let node = propagationHost("node", on: [.uplink])
         let hub = relay()
         await hub.comeOnline()

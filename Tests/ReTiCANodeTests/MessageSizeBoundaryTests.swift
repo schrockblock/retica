@@ -106,10 +106,10 @@ import ComposableArchitecture
 // | PN transfer limit | 256001 | incompressible | off, fallback | 256144 → Resource 553 parts, 7 HMU; collected (IS-11) |
 // | PN transfer limit | 256000 + stamp | incompressible | off, fallback | 256176 → Resource 553 parts, 7 HMU; collected |
 // | PN transfer limit | 256001 + stamp | incompressible | off, fallback | 256176 → Resource 553 parts, 7 HMU; collected (IS-11) |
-// | pull cap | 999839 | compressible | off, explicit | 999968 → Resource 2156 parts, 29 HMU; collected |
-// | pull cap | 999840 | compressible | off, explicit | 999984 → Resource 2156 parts, 29 HMU; kept by the node (IS-12) |
-// | pull cap | 999871 | compressible | off, explicit | 1000000 → Resource 2156 parts, 29 HMU; kept by the node (IS-12) |
-// | pull cap | 999872 | compressible | off, explicit | 1000016 → Resource 2156 parts, 29 HMU; kept by the node |
+// | pull cap | 69839 | compressible | off, explicit, bob's limit 70 KB | 69968 → Resource 151 parts, 2 HMU; collected |
+// | pull cap | 69840 | compressible | off, explicit, bob's limit 70 KB | 69984 → Resource 151 parts, 2 HMU; kept by the node |
+// | pull cap | 69871 | compressible | off, explicit, bob's limit 70 KB | 70000 → Resource 151 parts, 2 HMU; kept by the node |
+// | pull cap | 69872 | compressible | off, explicit, bob's limit 70 KB | 70016 → Resource 152 parts, 2 HMU; kept by the node |
 // | segment | 1048431 | compressible | off, explicit | 1048560 → Resource 2260 parts, 30 HMU; kept by the node |
 // | segment | 1048432 | compressible | off, explicit | 1048576 → Resource 2261 parts, 2 segments, 30 HMU; kept by the node |
 //
@@ -180,9 +180,11 @@ import ComposableArchitecture
 //   10,239,872, containers 10,240,000 / 10,240,016, ~22,071 parts) ran over 17 minutes of wall
 //   time without finishing; it needs a seam that sets a smaller limit on both the node and the
 //   client.
-// - Stamped segment and pull-cap rows (~1 MB uploads, 73-137 s a cell): GAP. The stamp is part
-//   of `packed` and shifts them by 34 B as on the stamped rows that run, but the pull-cap pair's
-//   reference / ReTiCA offset (the propagation stamp) is not re-checked with a delivery stamp.
+// - The pull cap at its default, 1000 KB: the same edge runs at bob's configured 70 KB (the 1 MB
+//   cells took 73-137 s each); the default and the `/get` carrying the configured value are unit
+//   tests (LXMFNodeSyncTests).
+// - Stamped segment and pull-cap rows: GAP. The stamp is part of `packed` and shifts them by 34 B
+//   as on the stamped rows that run, but the pull-cap pair is not re-checked with a delivery stamp.
 // - MAX_B64 3500 as an exact byte pair: it bounds a sum of base64 lengths (multiples of 4) of
 //   packets that grow in 16 B steps; only the count edge (5 / 6 full packets) is reachable.
 // - Fragments on hub, uplink, tcpServer, LAN: no fragmentation (HDLC frames, AutoInterface MTU).
@@ -367,6 +369,11 @@ import ComposableArchitecture
         #expect(container(304) == 446 && container(304) > Link.mdu)
         #expect(container(34_143) == 34_270 && container(34_144) == 34_286)
         #expect(container(256_000) == 256_144)
+        #expect(container(69_839) == 69_968 && container(69_840) == 69_984)
+        #expect(container(69_871) == 70_000 && container(69_872) == 70_016)
+        // The pull cap at 70 KB counts the stored entry (container − 16, its stamp included):
+        // 24 + entry + 16 ≤ 70,000 holds for 69,839 and fails for 69,840.
+        #expect(24 + (container(69_839) - 16) + 16 <= 70_000 && 24 + (container(69_840) - 16) + 16 > 70_000)
         #expect(container(1_048_431) == 1_048_560 && container(1_048_432) == 1_048_576)
         #expect(container(1_048_431) <= LinkSession.maxEfficientSize && container(1_048_432) > LinkSession.maxEfficientSize)
         // Parts of a Resource of `size` bytes that bz2 does not shrink.
@@ -378,11 +385,12 @@ import ComposableArchitecture
         #expect(parts(34_283) == Resource.hashmapMaxLen && parts(34_284) == Resource.hashmapMaxLen + 1)
         #expect(parts(432) == 2 && parts(526) == 2 && parts(446) == 2 && parts(256_144) == 553)
         #expect(parts(999_968) == 2156 && parts(1_048_560) == 2260)
+        #expect(parts(69_968) == 151 && parts(70_000) == 151 && parts(70_001) == 151 && parts(70_016) == 152)
         // One segment.
         #expect(LinkSession.maxEfficientSize == 1_048_575)
         // The node's per-transfer limit and the client's pull cap, in bytes.
         #expect(LXMFPropagation.defaultPropagationTransferLimitKB * 1000 == 256_000)
-        #expect(LXMFNode.propagationTransferLimitKB * 1000 == 1_000_000)
+        #expect(LXMFNode.deliveryTransferLimitKB * 1000 == 1_000_000)
         // Radio fragments.
         let landandair = LandandairCodec()
         #expect(landandair.split(Data(count: 199), index: 0).count == 1)
