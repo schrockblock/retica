@@ -1390,4 +1390,37 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
     for _ in 0...ResourceTransfer.Const.proofRetries { await store.send(.senderDeadline) }
 }
 
+/// I2: a sender waiting for its next part request gives up after reference's
+/// `rtt · timeout_factor(6) · MAX_RETRIES(16) + SENDER_GRACE_TIME(10) + Σ(r+1)·PER_RETRY_DELAY`
+/// (Resource.py:351, :648-649): 1 s · 96 + 10 + 68 = 174 s, not `rtt · 4 · 16 + 10` (74 s).
+@Test func aSenderWaitsReferencesTimeForTheNextRequest() async {
+    let (store, clock, now) = timedSender(incompressibleData(count: 100), linkRTT: .seconds(1))
+    #expect(store.state.parts.count > 1)
+    await store.send(.advertise)
+    await store.send(.received(partRequest(store.state, first: 1)))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.status == .transferring)
+    await pass(173.5, clock, now, store)
+    #expect(store.state.status == .transferring)
+    await pass(0.5, clock, now, store)
+    #expect(store.state.status == .failed)
+}
+
+/// I2: reference sets `retries_left = 3` whenever a served request leaves every part sent
+/// (Resource.py:1104-1106), so a re-request after a proof timeout restores the proof's retries.
+@Test func aReRequestAfterEveryPartWasSentRestoresTheProofRetries() async {
+    let (store, clock, now) = timedSender(incompressibleData(count: 100), linkRTT: .seconds(1))
+    await store.send(.advertise)
+    await store.send(.received(partRequest(store.state)))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.status == .awaitingProof)
+    await pass(13, clock, now, store)                                       // 1 · 3 + 10
+    #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries - 1)
+    await store.send(.received(partRequest(store.state, first: 1)))         // the receiver asks again
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.status == .awaitingProof)
+    #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries)
+    for _ in 0...ResourceTransfer.Const.proofRetries { await store.send(.senderDeadline) }
+}
+
 }

@@ -230,6 +230,8 @@ public struct ResourceTransfer {
         static let retryGrace: Duration = .milliseconds(250)
         static let perRetryDelay: Duration = .milliseconds(500)
         static let senderGrace: Duration = .seconds(10)
+        /// `max_extra_wait = Σ (r+1) · PER_RETRY_DELAY` over MAX_RETRIES (Resource.py:648): 68 s.
+        static let maxExtraWait: Duration = perRetryDelay * ((1...maxRetries).reduce(0, +))
         static let processingGrace: Duration = .seconds(1)
         /// A link's part size: MTU 500 − HEADER_MAXSIZE 35 − IFAC_MIN_SIZE 1 (Resource.py:346).
         public static let defaultSDU = 464
@@ -317,7 +319,11 @@ public struct ResourceTransfer {
                     // (Resource.py:387, :590).
                     timeout = s.rtt * Const.trafficTimeoutFactor + Const.processingGrace
                 case .transferring:
-                    timeout = rtt * Const.partTimeoutFactor * Const.maxRetries + Const.senderGrace
+                    // Reference `rtt · timeout_factor · max_retries + SENDER_GRACE_TIME + max_extra_wait`
+                    // (Resource.py:648-649), `timeout_factor` being the link's TRAFFIC_TIMEOUT_FACTOR
+                    // (:351). On a fast link (rtt ≈ 0) that is 78 s, as reference.
+                    timeout = rtt * Const.trafficTimeoutFactor * Const.maxRetries + Const.senderGrace
+                        + Const.maxExtraWait
                 case .awaitingProof:
                     timeout = rtt * Const.proofTimeoutFactor + Const.senderGrace
                 default:
@@ -501,6 +507,7 @@ public struct ResourceTransfer {
                     }
                     if state.sentIndices.count == state.parts.count {
                         state.status = .awaitingProof
+                        state.proofRetriesLeft = Const.proofRetries       // `retries_left = 3` (Resource.py:1106)
                     }
                     effects.append(progress(&state))
                     effects.append(armSenderWatchdog(state))
