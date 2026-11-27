@@ -22,95 +22,15 @@ import Foundation
 // names the timer that sets it. A bound over 60 s for a recipient the hub reaches throughout would
 // be a finding.
 
-/// IS-1's cause, shared by every IS-1 string: four differences from reference named by the final
-/// review (F2), and a fifth, (e), found by a simulated fix in the final-review fix wave. A fix that
-/// only culls the route (with its announce blobs) and clears knownPaths, without (c) to (e), still
-/// misses two bounds, and those wrappers staying recorded while the others surface is a correct
-/// failure, because reference meets them: just-left, its first pathless retry is the 30 s attempt
-/// and the 7 s wait puts the resend at 37 s [ran, simulated fix], past 32 s (reference: (d));
-/// long ago, the send asks for no path until the 10 s retry, then waits 7 s: 17 s [ran], past 5 s
-/// (reference: (e)).
-private let staleLANCause = """
-    (a) ReTiCA never removes a route whose interface went (Transport.swift:1411-1427), where \
-    reference RNS culls it within 5 s (Transport.py:1141-1144, tables_cull_interval :345); \
-    (b) the router's knownPaths is never told that Transport dropped a route: Transport has no \
-    path-removed delegate (Transport.swift:785-840), and its age-only expiry sweep deletes learned \
-    rows and tells nobody either (Transport.swift:2207-2223), so the opportunistic retry resends on \
-    the held route and asks for no path while knownPaths holds bob (LXMFRouter.swift:1147-1155), \
-    where reference asks Transport.has_path at every attempt (LXMRouter.py:3111); Transport sends \
-    each copy into the departed LAN peer (Transport.swift:1307) or, once that interface is gone, \
-    fails it .interfaceUnavailable (:1275-1278), or .notLearned once the route is gone \
-    (:1271-1273), and nothing consumes that .sendFailed (TransportEndpoint.swift:710-711); \
-    (c) a pathless retry waits out the whole 7 s even when its path is answered at once \
-    (LXMFRouter.swift:1150-1151; .learnedPath releases only a direct link awaiting a path, \
-    :1753-1762), where reference sends on the next 4 s pass (attempt_due, LXMRouter.py:2014); \
-    (d) for a peer that left seconds ago, reference's time comes from dropping and rediscovering a \
-    path two attempts were sent on (LXMRouter.py:3120-3135), not from the cull; (e) an opportunistic \
-    send to a destination the router holds no path for is handed to Transport anyway (which fails \
-    it .notLearned, Transport.swift:1271-1273) and asks for no path until its 10 s retry \
-    (LXMFRouter.swift:1383-1392), where reference asks at once \
-    (LXMRouter.py:2105-2108), which is what meets the long-ago bound; so a fix needs to drop routes \
-    whose interface went (with their announce blobs, or the hub's replayed answer is taken as seen \
-    and dropped, Transport.swift:1758-1783), clear knownPaths for them (or have the router consult \
-    Transport), release a pathless retry when its path is answered, rediscover after two attempts \
-    on the same path, and ask for an unknown path at the send
-    """
-
-/// IS-1: what the person sees, and why (see the Task 2 report).
-private let staleLANShortMessage = """
-    IS-1: a short message to bob, who is on the hub throughout, is only stored on the node (at 20 s) \
-    and never reaches him directly. Cause: \(staleLANCause)
-    """
-
-/// IS-1 seen in the route itself, either size: a minute after alice evicted bob's LAN peer, her
-/// route to him is still the LAN's. Reference has culled it 5 s after the eviction. This is the
-/// state the other IS-1 wrappers start from, so it is wrapped rather than required: a fix that
-/// culls the route makes this wrapper surface ("Known issue was not recorded") instead of
-/// stopping the test before the others run (final review F1).
-private let staleLANRouteKept = """
-    IS-1 (route): a minute after alice evicted bob's LAN peer, her route to bob is still the LAN's; \
-    ReTiCA never removes a route whose interface went (Transport.swift:1411-1427), where reference \
-    RNS culls it within 5 s of the interface going (Transport.py:1141-1144, tables_cull_interval \
-    :345; the AutoInterface peer is removed from Transport at its timeout, AutoInterface.py:687-703)
-    """
-
-/// The IS-1 route expectation, wrapped for every size.
-@MainActor private func expectRouteCulled(_ body: () -> Void) {
-    withKnownIssue(Comment(rawValue: staleLANRouteKept)) { body() }
-}
-
-/// One expectation of an IS-1 scenario, wrapped as the known issue for `.tiny` only. Each
-/// expectation gets its own wrapper, so a fix that makes any one of them pass fails the test (the
-/// known issue is no longer recorded) instead of hiding behind the others that still fail.
-@MainActor private func expectIS1(_ size: MessageSize, _ body: () -> Void) {
-    withKnownIssue(Comment(rawValue: staleLANShortMessage)) { body() } when: { size == .tiny }
-}
-
-/// IS-1, its push manifestation (the user's reported bug): what is lost, and why (see the Task 3
-/// report). Comes off when the fix for stale LAN paths lands.
-///
-/// What it costs, narrowed to the evidence: the packet itself is never pushed, and alice is never
-/// shown "delivered". The message still reaches bob through the node copy stored at 20 s:
-/// ReTiCAMsgr syncs from the propagation node on every hub (TCP-client) connect, so on opening
-/// the app (AppFeature.swift:2021-2026, :343, app abfea3a); and rns-push sends a "propagated
-/// arrival" push if its `propagation_store` watcher watches that node's lxmd store
-/// (interface.py:397-399, store_watch.py:11-12, dispatcher.py:71-74, :91-92, :147-151), which is
-/// unverified for the deployed hub. Neither is modelled here: `foreground(injecting:)` does not
-/// sync, so bob's empty inbox after opening the app is partly the harness.
-private let staleLANToSleepingPhone = """
-    IS-1 (push): a short message to bob, whose phone is asleep (off the LAN, hub socket closed, \
-    the hub holding his dormant slot), never reaches the hub, so the packet is never pushed and \
-    alice is never told it was delivered; it falls back to the node (stored at 20 s), from which \
-    bob gets it on his next sync or a propagated-arrival push if the hub watches that node \
-    (neither modelled here). In reference the hub's answer to the path request routes the \
-    message to the push interface. Cause: \(staleLANCause)
-    """
-
-/// One expectation of the reported-bug scenario's `.tiny` case, wrapped as IS-1 (push). Each gets its
-/// own wrapper, so a fix that makes any one pass fails the test instead of hiding behind the others.
-@MainActor private func expectStaleToSleeping(_ body: () -> Void) {
-    withKnownIssue(Comment(rawValue: staleLANToSleepingPhone)) { body() }
-}
+// IS-1 (fixed on branch fix/stale-route, d526fad e69395a 86aed2d c58cfdb): ReTiCA kept a route on a
+// LAN peer that had gone and resent a short message into it, so a recipient still on the hub got it
+// only from the node, and a sleeping phone was never pushed. The scenarios below were written while
+// it was open, each expectation wrapped as a known issue; they now hold as written. The fix, as
+// reference does it: (a) Transport culls a route whose (spawned) interface went and reports every
+// removal (RNS 1.6.0 Transport.py:1141-1144); (b) the router forgets a removed path and checks it
+// at every attempt (LXMF 1.3.0 LXMRouter.py:3111); (c) a copy waiting for its path goes when the
+// path arrives (:2014); (d) after two attempts on one path it drops and rediscovers it
+// (:3120-3135); (e) a send with no path asks at once (:2105-2108). See docs/messaging-scenarios.md.
 
 @Suite(.timeLimit(.minutes(20))) @MainActor struct InterfaceSwitchingTests {
 
@@ -180,7 +100,7 @@ private let staleLANToSleepingPhone = """
         // TransportEndpoint.swift:426), the router parks and asks for a path, and the hub's answer
         // re-homes the stranded route (Transport.swift:1761-1773) in the same instant; the park's
         // own timer (`pathRequestWaitSeconds`, 7 s) never runs out.
-        // `.tiny` (IS-1): the bound is reference's worst case, not a measurement. The first copy goes
+        // `.tiny` (was IS-1): the bound is reference's worst case, not a measurement. The first copy goes
         // into the dead interface; reference culls the route within 5 s (RNS Transport.py:1141-1144,
         // `tables_cull_interval` 5 s :345). LXMF's outbound pass runs on a fixed 4 s cadence
         // (`jobs`, LXMRouter.py:978-983; `PROCESSING_INTERVAL`, :38), not timed from the send, so
@@ -189,13 +109,13 @@ private let staleLANToSleepingPhone = """
         // the message goes on the next pass, which an answered path makes due (`attempt_due`,
         // :2014), in (14, 18] s. About 16-17 s typically, 18 s at worst.
         let bound: Duration = size == .tiny ? .seconds(18) : .seconds(1)
-        expectIS1(size) { #expect(alice.outcomes(of: sent.hash).isConfirmed(sent.hash)) }
-        expectIS1(size) { #expect(bob.inbox.count == 1) }
-        expectIS1(size) { #expect(bob.arrivalMedia(since: sent.mark) == [.uplink], "it travelled by the hub") }
-        expectIS1(size) { #expect((sent.took ?? .seconds(9999)) <= bound) }
+        #expect(alice.outcomes(of: sent.hash).isConfirmed(sent.hash))
+        #expect(bob.inbox.count == 1)
+        #expect(bob.arrivalMedia(since: sent.mark) == [.uplink], "it travelled by the hub")
+        #expect((sent.took ?? .seconds(9999)) <= bound)
 
         await world.advance(seconds: 90, step: 5)
-        expectIS1(size) { #expect(bob.inbox.count == 1, "once") }
+        #expect(bob.inbox.count == 1, "once")
         #expect(!alice.outcomes(of: sent.hash).contains(.failed(sent.hash)))
         await world.shutDown()
     }
@@ -250,22 +170,22 @@ private let staleLANToSleepingPhone = """
         // from, keeps the LAN route (Transport.swift:1804-1808) and the second link goes into the
         // LAN too. It times out at 30 s, after the eviction, and the next answer re-homes the
         // stranded route onto the hub (Transport.swift:1761-1773).
-        // `.tiny` (IS-1): 32 s is reference's worst case. Its passes run on a fixed 4 s cadence
+        // `.tiny` (was IS-1): 32 s is reference's worst case. Its passes run on a fixed 4 s cadence
         // (`jobs`, LXMRouter.py:978-983), not timed from the send. Its 1st and 2nd copies (0 s,
         // and the first pass after the 10 s retry wait, in (10, 14] s, :38-39) go on the LAN path
         // it still holds (peer timeout 22 s, AutoInterface.py:61); the 3rd attempt, in (20, 28] s,
         // finds either a path two attempts were sent on, which it drops and rediscovers
         // (:3120-3135), or no path (peer evicted and culled), for which it asks (:3113-3118); the
         // hub answers at once and the next pass sends it (:2014), in (24, 32] s. About 28 s
-        // typically. The drop-and-rediscover rule, not the cull, is what meets this bound (part (d)
-        // of `staleLANCause`).
-        expectIS1(size) { #expect(alice.outcomes(of: sent.hash).isConfirmed(sent.hash)) }
-        expectIS1(size) { #expect(bob.inbox.count == 1) }
-        expectIS1(size) { #expect(bob.arrivalMedia(since: sent.mark) == [.uplink], "it travelled by the hub") }
-        expectIS1(size) { #expect((sent.took ?? .seconds(9999)) <= .seconds(32)) }
+        // typically. The drop-and-rediscover rule, not the cull, is what meets this bound (IS-1
+        // fix part (d)).
+        #expect(alice.outcomes(of: sent.hash).isConfirmed(sent.hash))
+        #expect(bob.inbox.count == 1)
+        #expect(bob.arrivalMedia(since: sent.mark) == [.uplink], "it travelled by the hub")
+        #expect((sent.took ?? .seconds(9999)) <= .seconds(32))
 
         await world.advance(seconds: 90, step: 5)
-        expectIS1(size) { #expect(bob.inbox.count == 1, "once") }
+        #expect(bob.inbox.count == 1, "once")
         #expect(!alice.outcomes(of: sent.hash).contains(.failed(sent.hash)))
         await world.shutDown()
     }
@@ -281,26 +201,26 @@ private let staleLANToSleepingPhone = """
         world.leaveLAN(bob)
         await world.advance(seconds: 60, step: 5)
         // The premise is the situation (bob was evicted at alice; the route was the LAN's before he
-        // left, above), not the defect: that the route is still the LAN's now is IS-1 itself.
+        // left, above). The route still being the LAN's now was IS-1 itself, so it is an expectation.
         try #require(autoInterfaces(of: alice) == 0, "alice evicted bob's LAN peer")
-        expectRouteCulled { #expect(world.routeMedium(from: alice, to: bob) != .lan, "reference has culled the LAN route by now") }
+        #expect(world.routeMedium(from: alice, to: bob) != .lan, "reference has culled the LAN route by now")
 
         let sent = await sendUntilConfirmed(size, from: alice, to: bob, in: world)
         print("MEASURE aRecipientWhoLeftTheLANLongAgo \(size) took \(seconds(sent.took)) outcomes \(alice.outcomes(of: sent.hash))")
-        // `.resource`: 0 s, no timer, as when the sender's own LAN went down: the stale-route gate
-        // fails the link at once and the hub's answer re-homes the stranded route.
-        // `.tiny` (IS-1): the bound is what reference meets. Reference culled the route 5 s after
+        // `.resource`: 0 s, no timer: the LAN route was culled at the eviction, so the link finds no
+        // path, the router parks and asks, and the hub's answer gives the route at once.
+        // `.tiny` (was IS-1): the bound is what reference meets. Reference culled the route 5 s after
         // the eviction (RNS Transport.py:1141-1144, :345), so at the send it has no path, asks for
         // one at once (LXMRouter.py:2105-2108), and sends on the next 4 s outbound pass after the
         // hub's answer (`PROCESSING_INTERVAL`, :38; `attempt_due`, :2014). At most about 5 s.
         let bound: Duration = size == .tiny ? .seconds(5) : .seconds(1)
-        expectIS1(size) { #expect(alice.outcomes(of: sent.hash).isConfirmed(sent.hash)) }
-        expectIS1(size) { #expect(bob.inbox.count == 1) }
-        expectIS1(size) { #expect(bob.arrivalMedia(since: sent.mark) == [.uplink], "it travelled by the hub") }
-        expectIS1(size) { #expect((sent.took ?? .seconds(9999)) <= bound) }
+        #expect(alice.outcomes(of: sent.hash).isConfirmed(sent.hash))
+        #expect(bob.inbox.count == 1)
+        #expect(bob.arrivalMedia(since: sent.mark) == [.uplink], "it travelled by the hub")
+        #expect((sent.took ?? .seconds(9999)) <= bound)
 
         await world.advance(seconds: 90, step: 5)
-        expectIS1(size) { #expect(bob.inbox.count == 1, "once") }
+        #expect(bob.inbox.count == 1, "once")
         #expect(!alice.outcomes(of: sent.hash).contains(.failed(sent.hash)))
         await world.shutDown()
     }
@@ -551,9 +471,8 @@ private let staleLANToSleepingPhone = """
     /// hub's own LAN peer of the phone. It does not bear on this scenario: here the packet never
     /// leaves alice for the hub.
     ///
-    /// `.tiny` is wrapped as IS-1 (see `staleLANToSleepingPhone`), each expectation on its own. The
-    /// wrappers come off when the fix for stale LAN paths lands (Task 0 found none on any branch,
-    /// 2026-11-26).
+    /// `.tiny` was wrapped as IS-1 (push), each expectation on its own, until the stale-route fix
+    /// (see the note at the top of this file); it now holds as written.
     @Test(arguments: [MessageSize.tiny, .resource], SleepingPhone.allCases)
     func aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushed(size: MessageSize, asleep: SleepingPhone) async throws {
         let (world, net) = await network()
@@ -566,11 +485,10 @@ private let staleLANToSleepingPhone = """
         try #require(bob.store.state.endpoint.transport.interfaces[bob.relaySlotID] == nil, "bob's hub socket is closed")
         if asleep == .longEnoughToBeEvicted {
             await world.advance(seconds: 60, step: 5)
-            // The premise is the eviction (and the LAN route before he slept, above). That the
-            // route is still the LAN's a minute later is IS-1 itself, so it is wrapped, not
-            // required: a fix that culls it surfaces here instead of stopping the test (F1).
+            // The premise is the eviction (and the LAN route before he slept, above). The route
+            // still being the LAN's a minute later was IS-1 itself, so it is an expectation.
             try #require(autoInterfaces(of: alice) == 0, "alice evicted bob's LAN peer")
-            expectRouteCulled { #expect(world.routeMedium(from: alice, to: bob) != .lan, "reference has culled the LAN route by now") }
+            #expect(world.routeMedium(from: alice, to: bob) != .lan, "reference has culled the LAN route by now")
         } else {
             try #require(autoInterfaces(of: alice) == 1, "alice still holds bob's LAN peer")
             // Reference holds the LAN path too while the peer is registered, so this is a premise.
@@ -598,23 +516,23 @@ private let staleLANToSleepingPhone = """
             // (:3120-3135), or, once the peer is evicted and the path culled (5 s,
             // Transport.py:1141-1144, :345), asks for one (:3113-3118). The hub answers from its
             // standing path, and the next pass sends (`attempt_due`, :2014), in (24, 32] s. About
-            // 28 s typically. The rediscover rule, not the cull, meets it (`staleLANCause` (d)).
+            // 28 s typically. The rediscover rule, not the cull, meets it (IS-1 fix part (d)).
             // `.longEnoughToBeEvicted`: ≤ 5 s. The path was culled 5 s after the eviction, so at the
             // send reference has none, asks at once (LXMRouter.py:2105-2108) and sends on the next
             // 4 s pass after the answer.
             let bound: Duration = asleep == .justNow ? .seconds(32) : .seconds(5)
-            expectStaleToSleeping { #expect(world.pushedPackets(for: bob).count >= 1, "the hub pushed it") }
-            expectStaleToSleeping { #expect((took ?? .seconds(9999)) <= bound) }
+            #expect(world.pushedPackets(for: bob).count >= 1, "the hub pushed it")
+            #expect((took ?? .seconds(9999)) <= bound)
 
             // Bob opens the app: the pushed packets are handed in as his hub socket comes back.
             await bob.foreground(injecting: world.pushedPackets(for: bob, includingLinkRequests: true))
             await world.advance(upTo: 30, until: { alice.outcomes(of: hash).isConfirmed(hash) })
             print("MEASURE asleep \(size) \(asleep) after foreground inbox \(bob.inbox.count) outcomes \(alice.outcomes(of: hash))")
-            expectStaleToSleeping { #expect(bob.inbox.count == 1, "the pushed packet delivers it") }
-            expectStaleToSleeping { #expect(alice.outcomes(of: hash).isConfirmed(hash), "alice is told it was delivered") }
+            #expect(bob.inbox.count == 1, "the pushed packet delivers it")
+            #expect(alice.outcomes(of: hash).isConfirmed(hash), "alice is told it was delivered")
 
             await world.advance(seconds: 90, step: 5)
-            expectStaleToSleeping { #expect(bob.inbox.count == 1, "once") }
+            #expect(bob.inbox.count == 1, "once")
             #expect(!alice.outcomes(of: hash).contains(.failed(hash)))
 
         default:
