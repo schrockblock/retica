@@ -43,6 +43,75 @@ import Testing
     #expect(w.window == 3); #expect(w.windowMax == 8)
 }
 
+// MARK: - Rate tiers (RNS Resource.py:59-100, :871-875, :930-940)
+
+@Test func tierConstantsAreReferences() {
+    #expect(ResourceWindow.maxWindowFast == 75)            // WINDOW_MAX_FAST
+    #expect(ResourceWindow.maxWindowVerySlow == 4)         // WINDOW_MAX_VERY_SLOW
+    #expect(ResourceWindow.fastRateThreshold == 4)         // WINDOW_MAX_SLOW - WINDOW - 2
+    #expect(ResourceWindow.verySlowRateThreshold == 2)     // VERY_SLOW_RATE_THRESHOLD
+    #expect(ResourceWindow.rateFast == 6250)               // (50*1000)/8 bytes/s
+    #expect(ResourceWindow.rateVerySlow == 250)            // (2*1000)/8 bytes/s
+}
+
+@Test func fourFastRoundsOpenTheFastCeiling() {
+    var w = ResourceWindow()
+    for _ in 0..<3 { w = w.notingRoundDataRate(6251) }
+    #expect(w.windowMax == 10)                             // three rounds are not enough
+    w = w.notingRoundDataRate(6251)
+    #expect(w.windowMax == 75)                             // the fourth reaches FAST_RATE_THRESHOLD
+    #expect(w.fastRateRounds == 4)
+    // The window then grows past the slow cap.
+    for _ in 0..<10 { w = w.grown() }
+    #expect(w.window == 14)
+}
+
+@Test func theRequestResponseRateCountsTowardTheFastCeilingToo() {
+    var w = ResourceWindow()
+    w = w.notingRequestResponseRate(7000)
+    w = w.notingRoundDataRate(7000)
+    w = w.notingRequestResponseRate(7000)
+    #expect(w.windowMax == 10)
+    w = w.notingRoundDataRate(7000)
+    #expect(w.windowMax == 75)
+}
+
+@Test func theFastRateIsStrictlyAboveFiftyKilobits() {
+    var w = ResourceWindow()
+    for _ in 0..<8 { w = w.notingRoundDataRate(6250); w = w.notingRequestResponseRate(6250) }
+    #expect(w.windowMax == 10)
+    #expect(w.fastRateRounds == 0)
+}
+
+@Test func twoVerySlowRoundsCapTheCeilingAtFourAndLeaveTheWindow() {
+    var w = ResourceWindow().grown().grown()               // window 6, as after two rounds
+    w = w.notingRoundDataRate(249)
+    #expect(w.windowMax == 10)
+    w = w.notingRoundDataRate(249)
+    #expect(w.windowMax == 4)                              // Resource.py:940
+    #expect(w.window == 6)                                 // reference sets only window_max
+    #expect(w.verySlowRateRounds == 2)
+    // A third very slow round changes nothing more.
+    let after = w.notingRoundDataRate(10)
+    #expect(after == w)
+}
+
+@Test func theVerySlowCeilingNeedsNoFastRoundAndARateUnderTwoKilobits() {
+    var fastOnce = ResourceWindow().notingRequestResponseRate(9000)
+    for _ in 0..<4 { fastOnce = fastOnce.notingRoundDataRate(100) }
+    #expect(fastOnce.windowMax == 10)                      // fast_rate_rounds != 0: never very slow
+    var atThreshold = ResourceWindow()
+    for _ in 0..<4 { atThreshold = atThreshold.notingRoundDataRate(250) }
+    #expect(atThreshold.windowMax == 10)                   // strictly below RATE_VERY_SLOW
+}
+
+@Test func theRequestResponseRateNeverCountsAsVerySlow() {
+    var w = ResourceWindow()
+    for _ in 0..<4 { w = w.notingRequestResponseRate(10) }
+    #expect(w.windowMax == 10)
+    #expect(w.verySlowRateRounds == 0)
+}
+
 @Test func shrunkStopsAtWindowMin() {
     var w = ResourceWindow(window: 2, windowMin: 2, windowMax: 10, flexibility: 4)
     w = w.shrunk()   // window == windowMin -> no change to window
