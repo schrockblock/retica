@@ -82,15 +82,15 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
                                                      payload: msg.opportunisticPayload, messageHash: h)))
     // The rest follows reference's path rules (rewritten in Task 2; nothing answers here): the
     // third attempt drops and rediscovers the path two were sent on (LXMRouter.py:3120-3135), the
-    // fourth and fifth ask for it (:3113-3118), each a path wait (7 s) after the last, and the path
-    // wait after the fifth exhausts the copy.
+    // fourth to sixth ask for it (:3113-3118), each a path wait (7 s) after the last, and the path
+    // wait after the sixth exhausts the copy (reference's six attempts, :3108).
     store.exhaustivity = .off
     for wait in [LXMFDelivery.retryWaitSeconds, LXMFDelivery.pathRequestWaitSeconds,
-                 LXMFDelivery.pathRequestWaitSeconds] {
+                 LXMFDelivery.pathRequestWaitSeconds, LXMFDelivery.pathRequestWaitSeconds] {
         await clock.advance(by: .seconds(wait))
         await store.skipReceivedActions(strict: false)
     }
-    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == LXMFDelivery.maxAttempts)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == LXMFDelivery.opportunisticAttemptLimit)
     store.exhaustivity = .on
     await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
     await store.receive(.pathWaitElapsed(messageHash: h, leg: .delivery)) {

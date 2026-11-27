@@ -50,6 +50,7 @@ private func makeStore(_ state: LXMFRouter.State, clock: TestClock<Duration>) ->
         $0.pendingDeliveries[.delivery(h)]?.sentOnPath = false
         $0.pendingDeliveries[.delivery(h)]?.awaitingPath = true
         $0.knownPaths.remove(msg.destinationHash)
+        $0.pathRequestTimes[msg.destinationHash] = lxmfClockStamp(clock)   // the rediscovery's request
         $0.fallbackEligible.remove(h)
         $0.pendingPropagatedCopies.insert(h)
     }
@@ -103,6 +104,7 @@ private func makeStore(_ state: LXMFRouter.State, clock: TestClock<Duration>) ->
         $0.establishAttempts[dest] = LXMFDelivery.propagationFallbackAfterAttempts
         $0.fallbackEligible.remove(h)
         $0.pendingPropagatedCopies.insert(h)
+        $0.pathRequestTimes[dest] = lxmfClockStamp(clock)   // the park's request, recorded (REF :1996)
     }
     await store.receive(.delegate(.propagationFallbackDue(messageHash: h)))
     await store.receive(.delegate(.requestPath(destinationHash: dest)))
@@ -352,11 +354,12 @@ private func confirmOnce(_ store: TestStore<LXMFRouter.State, LXMFRouter.Action>
     store.exhaustivity = .off   // the PN link's idle timer runs on by design
 }
 
-/// A send never marked eligible fails after its last attempt (~41 s on TCP with nothing answering).
-/// Rewritten in Task 2 for reference's per-attempt path rules: sends at 0 and 10 s; the third
-/// attempt drops and rediscovers the path (20 s, LXMRouter.py:3120-3135); with no answer the fourth
-/// and fifth ask for it (27, 34 s, :3113-3118), each after a path wait (7 s); the next fails (41 s).
-/// It used to resend on the path every 10 s and fail at 50 s.
+/// A send never marked eligible fails after its last attempt (48 s on TCP with nothing answering,
+/// reference's time). Rewritten in Task 2 for reference's per-attempt path rules: sends at 0 and
+/// 10 s; the third attempt drops and rediscovers the path (20 s, LXMRouter.py:3120-3135); with no
+/// answer the fourth to sixth ask for it (27, 34, 41 s, :3113-3118), each after a path wait (7 s);
+/// the next fails (48 s, `delivery_attempts` 6 > 5, :3108, :3147-3149). It used to resend on the
+/// path every 10 s and fail at 50 s.
 @Test @MainActor func fallbackIneligibleSendKeepsTodaysFailure() async {
     let msg = makeMessage()
     let h = msg.hash
@@ -364,13 +367,14 @@ private func confirmOnce(_ store: TestStore<LXMFRouter.State, LXMFRouter.Action>
     let store = makeStore(pathTo(msg.destinationHash), clock: clock)
     await store.send(.send(message: msg, desiredMethod: .opportunistic))
     for wait in [LXMFDelivery.retryWaitSeconds, LXMFDelivery.retryWaitSeconds,
-                 LXMFDelivery.pathRequestWaitSeconds, LXMFDelivery.pathRequestWaitSeconds] {
+                 LXMFDelivery.pathRequestWaitSeconds, LXMFDelivery.pathRequestWaitSeconds,
+                 LXMFDelivery.pathRequestWaitSeconds] {
         await clock.advance(by: .seconds(wait))
         await store.skipReceivedActions(strict: false)
     }
-    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == LXMFDelivery.maxAttempts)
+    #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == LXMFDelivery.opportunisticAttemptLimit)
     store.exhaustivity = .on
-    await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))   // t = 41 s
+    await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))   // t = 48 s
     await store.receive(.pathWaitElapsed(messageHash: h, leg: .delivery)) {
         $0.pendingDeliveries[.delivery(h)] = nil
     }

@@ -76,9 +76,21 @@ private final class Harness {
         store.exhaustivity = .off
     }
 
+    /// A second message to the same destination, for the burst rows.
+    lazy var second = LXMessage.create(source: Identity(), destinationHash: msg.destinationHash,
+                                       timestamp: 1700000001.5, title: Data("t".utf8), content: Data("second".utf8))
+    /// Virtual seconds since the harness started.
+    private(set) var elapsed = 0
+    /// When each `.failed` was recorded, in virtual seconds.
+    private(set) var failedAt: [Int] = []
+
     func settle() async { await store.skipReceivedActions(strict: false) }
     func send() async {
         await store.send(.send(message: msg, desiredMethod: .opportunistic))
+        await settle()
+    }
+    func sendSecond() async {
+        await store.send(.send(message: second, desiredMethod: .opportunistic))
         await settle()
     }
     func advance(_ seconds: Int) async {
@@ -86,6 +98,9 @@ private final class Harness {
         for _ in 0..<seconds {
             await clock.advance(by: .seconds(1))
             await settle()
+            elapsed += 1
+            let failures = out.value.filter { $0 == .failed }.count
+            while failedAt.count < failures { failedAt.append(elapsed) }
         }
     }
     /// The record since `mark`.
@@ -184,28 +199,89 @@ private final class Harness {
         await h.finish()
     }
 
-    /// Cost guard: the path requests one stale message costs, from its send until its copy fails,
-    /// are no more than reference's (LXMF 1.3.0), with nothing ever answering.
+    /// Cost guard: the path requests a stale message costs, from its send until its copy fails,
+    /// are no more than reference's (LXMF 1.3.0), with nothing ever answering; and the copy does not
+    /// give up before reference does (fewer requests by failing early is not cheaper, it is stricter).
     ///
-    /// Reference's count, derived from the code (MAX_DELIVERY_ATTEMPTS 5 :37, the attempt loop
+    /// Reference, derived from the code (MAX_DELIVERY_ATTEMPTS 5 :37, the attempt loop
     /// `delivery_attempts <= attempt_limit` :3108, MAX_PATHLESS_TRIES 1 :44, PATH_REQUEST_WAIT 7 :40,
-    /// DELIVERY_RETRY_WAIT 10 :39; `request_path`'s 7 s debounce :1986-1999 never bites, the
-    /// requests being 7 s apart):
+    /// DELIVERY_RETRY_WAIT 10 :39, `request_path`'s 7 s debounce :1986-1999):
     ///  - a path held but stale: attempts 0 and 1 send (0 s, 10 s); attempt 2 drops and rediscovers
     ///    (20 s, request 1, :3120-3135); attempts 3, 4 and 5 find no path and ask (27, 34, 41 s,
-    ///    requests 2-4, :3113-3118); at 48 s `delivery_attempts` 6 > 5 fails it (:3147-3149). 4.
+    ///    requests 2-4, :3113-3118); at 48 s `delivery_attempts` 6 > 5 fails it (:3147-3149). 4, 48 s.
     ///  - no path at the send: the pre-emptive request (0 s, :2105-2108); attempt 0 sends pathless
-    ///    at 7 s (:3137); attempts 1-5 ask (17, 24, 31, 38, 45 s); 52 s fails. 6.
-    @Test(arguments: [true, false])
-    func pathRequestsPerStaleMessageAreAtMostReferences(pathHeldAtTheSend: Bool) async {
+    ///    at 7 s (:3137); attempts 1-5 ask (17, 24, 31, 38, 45 s); 52 s fails. 6, 52 s.
+    ///  - a burst of two messages to the destination, sent together: the same counts. Each message
+    ///    makes its attempts at the same instants, and `request_path` asks once per destination per
+    ///    7 s; in the held case the second finds the path the first dropped gone and asks, debounced
+    ///    (:3113-3117).
+    @Test(arguments: [true, false], [false, true])
+    func pathRequestsPerStaleMessageAreAtMostReferences(pathHeldAtTheSend: Bool, burstOfTwo: Bool) async {
         let reference = pathHeldAtTheSend ? 4 : 6
+        let referenceFailsAt = pathHeldAtTheSend ? 48 : 52
         let h = Harness(pathKnown: pathHeldAtTheSend)
         await h.send()
+        if burstOfTwo { await h.sendSecond() }
         await h.advance(120)
         let requests = h.out.value.filter { $0 == .requestPath || $0 == .rediscover }.count
-        print("MEASURE pathRequestsPerStaleMessage held \(pathHeldAtTheSend) \(h.out.value)")
-        #expect(h.out.value.last == .failed, "the copy ran its course: \(h.out.value)")
+        let messages = burstOfTwo ? 2 : 1
+        #expect(h.failedAt.count == messages, "every copy ran its course: \(h.out.value)")
         #expect(requests >= 1, "it looked for the path")
-        #expect(requests <= reference, "\(requests) path requests, reference makes \(reference)")
+        #expect(requests <= reference, "\(requests) path requests, reference makes \(reference): \(h.out.value)")
+        #expect(h.failedAt.allSatisfy { $0 >= referenceFailsAt },
+                "failed at \(h.failedAt) s, reference fails at \(referenceFailsAt) s")
+    }
+
+    /// The opportunistic attempt budget is reference's six (`delivery_attempts` 0..5, :3108): a
+    /// stale path the network answers gets five sends, and fails at 50 s, as in reference (sends at
+    /// 0, 10 s, rediscovery at 20 s answered at once, sends at 20, 30, 40 s, failure at 50 s).
+    @Test func anAnsweredRediscoveryLeavesReferencesFiveSends() async {
+        let h = Harness(pathKnown: true)
+        await h.send()
+        await h.advance(2 * LXMFDelivery.retryWaitSeconds)
+        #expect(h.out.value == [.send, .send, .rediscover])
+        await h.store.send(.learnedPath(destinationHash: h.dest))
+        await h.settle()
+        await h.advance(60)
+        #expect(h.out.value == [.send, .send, .rediscover, .send, .send, .send, .failed], "\(h.out.value)")
+        #expect(h.failedAt == [50], "fails at reference's 50 s: \(h.failedAt)")
+    }
+
+    /// (d) with a request already pending (`path_request_pending`, LXMRouter.py:3125-3126): the
+    /// rediscovery keeps the path and asks nothing, and since the path is held the copy is due on the
+    /// next pass (`attempt_due`, :2014), 4 s later, not 7.
+    @Test func aRediscoveryWhileARequestIsPendingKeepsThePathAndGoesOnTheNextPass() async {
+        let h = Harness(pathKnown: true)
+        await h.send()                                               // 0 s: m1 attempt 1
+        await h.advance(15)                                          // 10 s: m1 attempt 2
+        await h.store.send(.pathsRemoved(destinationHashes: [h.dest]))
+        await h.sendSecond()                                         // 15 s: m2 asks (pending from 15 s)
+        await h.advance(1)
+        await h.store.send(.learnedPath(destinationHash: h.dest))   // 16 s: answered, m2 goes
+        await h.settle()
+        #expect(h.out.value == [.send, .send, .requestPath, .send])
+        await h.advance(4)                                           // 20 s: m1 attempt 3
+        #expect(h.out.value == [.send, .send, .requestPath, .send], "nothing dropped or asked at 20 s")
+        #expect(h.store.state.knownPaths.contains(h.dest), "the path is kept")
+        await h.advance(LXMFDelivery.processingIntervalSeconds - 1)
+        #expect(h.out.value.count == 4, "not before the next pass")
+        await h.advance(1)
+        #expect(h.out.value == [.send, .send, .requestPath, .send, .send], "m1 goes on the next pass, 24 s")
+        await h.store.send(.delivered(messageHash: h.second.hash, leg: .delivery))
+        await h.finish()
+    }
+
+    /// I2: a burst to one destination with no path asks once, not once per message (reference's
+    /// `request_path` debounce, LXMRouter.py:1986-1999).
+    @Test func aBurstToADestinationWithNoPathAsksOnce() async {
+        let h = Harness(pathKnown: false)
+        await h.send()
+        await h.sendSecond()
+        #expect(h.out.value == [.requestPath], "one request for both: \(h.out.value)")
+        await h.store.send(.learnedPath(destinationHash: h.dest))
+        await h.settle()
+        #expect(h.out.value == [.requestPath, .send, .send], "both go when the path arrives")
+        await h.store.send(.delivered(messageHash: h.second.hash, leg: .delivery))
+        await h.finish()
     }
 }

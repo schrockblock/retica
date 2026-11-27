@@ -173,7 +173,23 @@ private func nodeThatLostBobsLANPeer(_ me: Identity, _ bob: Identity, _ clock: T
         await store.skipReceivedActions(strict: false)
         #expect(store.state.waitingForPeerCost[dest] == nil)
         #expect(store.state.learnedPeers[dest] == nil, "a copy of an old announce is not bob being heard")
+
+        // The next send to bob is stamped too: the cost the route's announce carries is kept, as
+        // reference's handler keeps it (`update_stamp_cost`, Handlers.py:17-18), with no peer row.
+        let next = LXMessage.create(source: me, destinationHash: dest, timestamp: sentAt + 1, title: Data(),
+                                    content: Data("again".utf8))
+        await store.send(.sendMessage(message: next, fallbackToPropagation: false))
+        let handedNext = LockIsolated<LXMessage?>(nil)
+        await store.receive({ action in
+            guard case let .router(.send(sent, _)) = action, sent.hash == next.hash else { return false }
+            handedNext.setValue(sent)
+            return true
+        }, timeout: .seconds(30))
+        let secondSent = try #require(handedNext.value, "the next send was handed to the router")
+        #expect(secondSent.stamp != nil && secondSent.validateStamp(targetCost: cheapCost),
+                "the next send is stamped at the announced cost")
         await store.send(.cancelOutbound(messageHash: m.hash))
+        await store.send(.cancelOutbound(messageHash: next.hash))
         await store.skipReceivedActions(strict: false)
     }
 }

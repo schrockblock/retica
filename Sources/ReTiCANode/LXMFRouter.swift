@@ -310,6 +310,13 @@ public struct LXMFRouter {
         /// hand off at the release, as nothing hands off while held. Bound: a subset of
         /// `fallbackEligible`, emptied at every release.
         public var handOffsDeferred: Set<Data> = []
+        /// Destination → when this router last asked for its path (an instant of the router's
+        /// clock), reference's `path_request_times` (LXMF 1.3.0 LXMRouter.py:1986-2005). A request
+        /// within `pathRequestWaitSeconds` of the last is not repeated (`request_path`'s debounce),
+        /// and a destination asked for within it has a request pending (`path_request_pending`), so a
+        /// rediscovery waits for that answer instead of dropping the path again. Bound: entries
+        /// older than the wait are pruned at every write, as reference prunes (:1995).
+        public var pathRequestTimes: [Data: AnyHashable] = [:]
         public init() {}
     }
 
@@ -789,11 +796,39 @@ public struct LXMFRouter {
             /// An opportunistic copy asked for its path: its next attempt is `PATH_REQUEST_WAIT` from
             /// now unless the path arrives first (reference `schedule_attempt(path_request=True)`,
             /// LXMRouter.py:2016-2020).
-            func pathWaitTimer(_ key: DeliveryKey) -> Effect<Action> {
+            func pathWaitTimer(_ key: DeliveryKey,
+                               seconds: Int = LXMFDelivery.pathRequestWaitSeconds) -> Effect<Action> {
                 .run { send in
-                    try await clock.sleep(for: .seconds(LXMFDelivery.pathRequestWaitSeconds))
+                    try await clock.sleep(for: .seconds(seconds))
                     await send(.pathWaitElapsed(messageHash: key.messageHash, leg: key.leg))
                 }.cancellable(id: CancelID.pathWait(key), cancelInFlight: true)
+            }
+            /// A request for `dest`'s path went out within the path request wait (reference
+            /// `path_request_pending`, LXMRouter.py:2001-2005).
+            func pathRequestPending(_ state: State, _ dest: Data) -> Bool {
+                guard let stamp = state.pathRequestTimes[dest],
+                      let age = lxmfClockAge(of: stamp, on: clock) else { return false }
+                return age < .seconds(LXMFDelivery.pathRequestWaitSeconds)
+            }
+            /// Record a request for `dest`'s path now, pruning the records the wait has outlived
+            /// (reference :1995-1996).
+            func notePathRequest(_ state: inout State, _ dest: Data) {
+                let window = Duration.seconds(LXMFDelivery.pathRequestWaitSeconds)
+                var times = state.pathRequestTimes
+                for (other, stamp) in times where (lxmfClockAge(of: stamp, on: clock).map { $0 >= window } ?? true) {
+                    times[other] = nil
+                }
+                times[dest] = lxmfClockStamp(clock)
+                state.pathRequestTimes = times
+            }
+            /// Ask for `dest`'s path, unless this router asked within the path request wait (reference
+            /// `request_path`, LXMRouter.py:1986-1999: one request per destination per wait, however
+            /// many messages or links want it). `force`: ask anyway (a hold's release, whose earlier
+            /// request may have died with the socket); it is still recorded.
+            func requestPath(_ state: inout State, _ dest: Data, force: Bool = false) -> Effect<Action> {
+                guard force || !pathRequestPending(state, dest) else { return .none }
+                notePathRequest(&state, dest)
+                return .send(.delegate(.requestPath(destinationHash: dest)))
             }
             /// Stop both of `key`'s timers. Each `.cancel` acts where it is constructed (TCA cancels
             /// eagerly), so call this only where the timers are to stop.
@@ -1207,26 +1242,26 @@ public struct LXMFRouter {
                     if triesBefore >= LXMFDelivery.maxPathlessTries && !pathKnown {
                         // No path after a pathless try: ask for one instead of sending, and wait for
                         // it (:3113-3119). Its arrival runs the next attempt at once (`.learnedPath`).
+                        // The request is debounced as reference's `request_path` is (:3117,
+                        // :1986-1999); the wait and the counted attempt are not.
                         pending.awaitingPath = true
                         state.pendingDeliveries[key] = pending
-                        return .merge(.send(.delegate(.requestPath(destinationHash: destinationHash))),
-                                      pathWaitTimer(key))
+                        return .merge(requestPath(&state, destinationHash), pathWaitTimer(key))
                     }
                     if triesBefore == LXMFDelivery.maxPathlessTries + 1 && pathKnown && sentOnPathBefore {
                         // Two attempts sent on this path and no proof: drop the path and rediscover it
                         // (:3120-3136). Forgotten here at once; the host drops Transport's route and
                         // asks again, and the answer runs the next attempt.
-                        // A request for this destination already waiting for its answer (another
-                        // copy's, or a link's park) is waited for instead, as reference does when
-                        // `path_request_pending` (:3125-3126).
-                        let alreadyAsking = state.directLinks[destinationHash] == .awaitingPath
-                            || state.pendingDeliveries.contains { other in
-                                other.key != key && other.value.awaitingPath
-                                    && other.value.resend.destinationHash == destinationHash
-                            }
                         pending.awaitingPath = true
                         state.pendingDeliveries[key] = pending
-                        guard !alreadyAsking else { return pathWaitTimer(key) }
+                        if pathRequestPending(state, destinationHash) {
+                            // A request for this path is already out (another copy's, a link's
+                            // park): wait for its answer, path kept (:3125-3126). The path is still
+                            // held, so reference's next pass makes this copy due (`attempt_due`,
+                            // :2014, `awaiting_path` and `has_path`): within a pass, not 7 s.
+                            return pathWaitTimer(key, seconds: LXMFDelivery.processingIntervalSeconds)
+                        }
+                        notePathRequest(&state, destinationHash)   // :3129
                         state.knownPaths.remove(destinationHash)
                         return .merge(.send(.delegate(.rediscoverPath(destinationHash: destinationHash))),
                                       pathWaitTimer(key))
@@ -1306,7 +1341,7 @@ public struct LXMFRouter {
                         : requestLink
                 }
                 state.directLinks[dest] = .awaitingPath
-                return .merge(.send(.delegate(.requestPath(destinationHash: dest))), pathRequestTimer(dest))
+                return .merge(requestPath(&state, dest), pathRequestTimer(dest))   // REF :3229
             }
             /// The link to `dest` is gone. Drop it, and re-establish iff work remains. Shared by
             /// `.linkClosed` and `.pathLostAndClosed` — the only difference between them is whether
@@ -1437,7 +1472,18 @@ public struct LXMFRouter {
                     return resend(&state, key, pending.resend)
                 }
                 pending.attempts += 1
-                if pending.attempts > LXMFDelivery.maxAttempts {
+                // An opportunistic copy makes reference's six attempts: `delivery_attempts` 0
+                // through `MAX_DELIVERY_ATTEMPTS` (5) are each processed (`<= attempt_limit`, LXMF
+                // 1.3.0 LXMRouter.py:3108) and the next fails (:3147-3149). Link and propagated
+                // copies keep `maxAttempts`, which already allows more than reference's direct rule
+                // (`delivery_attempts < attempt_limit` after counting, :3216-3220: four links).
+                let limit: Int
+                if case .opportunistic = pending.resend {
+                    limit = LXMFDelivery.opportunisticAttemptLimit
+                } else {
+                    limit = LXMFDelivery.maxAttempts
+                }
+                if pending.attempts > limit {
                     return fail(&state, key)
                 }
                 state.pendingDeliveries[key] = pending
@@ -1530,8 +1576,8 @@ public struct LXMFRouter {
                     // `handle_outbound`, LXMRouter.py:2104-2109, 2121).
                     if !state.knownPaths.contains(message.destinationHash) {
                         state.pendingDeliveries[key] = PendingDelivery(resend: resend, attempts: 0, awaitingPath: true)
-                        return .merge(.send(.delegate(.requestPath(destinationHash: message.destinationHash))),
-                                      pathWaitTimer(key))
+                        // Debounced (`request_path`, :2107 → :1986-1999): N sends ask once.
+                        return .merge(requestPath(&state, message.destinationHash), pathWaitTimer(key))
                     }
                     arm(&state, key, resend)
                     state.pendingDeliveries[key]?.sentOnPath = true
@@ -2150,7 +2196,7 @@ public struct LXMFRouter {
                     handOffs.append(startFallbackIfEligible(&state, key.messageHash))
                 }
                 return .merge(charges, .merge(handOffs),
-                              .send(.delegate(.requestPath(destinationHash: dest))), pathRequestTimer(dest))
+                              requestPath(&state, dest), pathRequestTimer(dest))
 
             case let .linkRetryWaitElapsed(dest):
                 // Ended early (an establishment, a link, a give-up, a cancel): nothing to do.
@@ -2225,7 +2271,7 @@ public struct LXMFRouter {
                         // before the hold may have died with the socket).
                         effects.append(dueParks.contains(dest)
                             ? .send(.pathRequestDeadline(destinationHash: dest))
-                            : .send(.delegate(.requestPath(destinationHash: dest))))
+                            : requestPath(&state, dest, force: true))
                     } else if !state.propagationLinkRetryWaits.contains(dest) {
                         // Establishment the hold deferred. A node still in its retry wait is left
                         // to its timer (`.linkRetryWaitElapsed`).
@@ -2388,4 +2434,14 @@ extension LXMFRouter.ResendInfo {
         if case .opportunistic = self { return false }
         return true
     }
+}
+
+/// `clock`'s now, type-erased for `State.pathRequestTimes` (the router's clock is an existential,
+/// so its instant type is only known here, where it is opened).
+func lxmfClockStamp<C: Clock<Duration>>(_ clock: C) -> AnyHashable { AnyHashable(clock.now) }
+
+/// Time since `stamp` (made by `lxmfClockStamp` on the same clock); nil for a stamp of another clock.
+func lxmfClockAge<C: Clock<Duration>>(of stamp: AnyHashable, on clock: C) -> Duration? {
+    guard let then = stamp.base as? C.Instant else { return nil }
+    return then.duration(to: clock.now)
 }

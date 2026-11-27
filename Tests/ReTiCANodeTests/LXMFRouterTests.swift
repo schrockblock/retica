@@ -534,7 +534,8 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
     await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }
     // Rewritten for reference behaviour (Task 2): every retry used to resend on the path. Now the
     // third attempt drops and rediscovers the path two were sent on (LXMRouter.py:3120-3135), and
-    // the answer sends the fourth at once. Attempts 1-5, then the next (6 > max) fails.
+    // the answer sends the fourth at once. Attempts 1-6 (reference processes `delivery_attempts`
+    // 0..5, LXMRouter.py:3108), then the next fails (:3147-3149), at 50 s.
     await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
     await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }   // 2
     await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
@@ -543,7 +544,9 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
     await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }   // 4
     await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
     await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }   // 5
-    #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == LXMFDelivery.maxAttempts)
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }   // 6
+    #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == LXMFDelivery.opportunisticAttemptLimit)
     await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
     await store.receive { action in
         if case let .delegate(.deliveryFailed(h)) = action { #expect(h == msg.hash); return true }

@@ -46,13 +46,14 @@ private func advanceToTheFinalRetry(_ store: TestStore<LXMFRouter.State, LXMFRou
 
 /// The same for the DELIVERY copy, whose attempts follow reference's path rules (Task 2; nothing
 /// answers here): sends at 0 and 10 s, the third attempt drops and rediscovers the path (20 s,
-/// LXMRouter.py:3120-3135), the fourth and fifth ask for it (27, 34 s), and the path wait after the
-/// fifth (41 s, a `.pathWaitElapsed`) is the final attempt.
+/// LXMRouter.py:3120-3135), the fourth to sixth ask for it (27, 34, 41 s), and the path wait after
+/// the sixth (48 s, a `.pathWaitElapsed`; reference's six attempts, :3108) is the final one.
 @MainActor
 private func advanceToTheDeliveryCopysFinalAttempt(_ store: TestStore<LXMFRouter.State, LXMFRouter.Action>,
                                                    _ clock: TestClock<Duration>) async {
     for wait in [LXMFDelivery.retryWaitSeconds, LXMFDelivery.retryWaitSeconds,
-                 LXMFDelivery.pathRequestWaitSeconds, LXMFDelivery.pathRequestWaitSeconds] {
+                 LXMFDelivery.pathRequestWaitSeconds, LXMFDelivery.pathRequestWaitSeconds,
+                 LXMFDelivery.pathRequestWaitSeconds] {
         await clock.advance(by: .seconds(wait))
         await store.skipReceivedActions(strict: false)
     }

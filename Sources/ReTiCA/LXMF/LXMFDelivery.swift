@@ -41,6 +41,13 @@ public enum LXMFDelivery {
     /// sending; the attempt after that many sent on a path drops the path and rediscovers it (LXMF
     /// 1.3.0 `LXMRouter.MAX_PATHLESS_TRIES`, LXMRouter.py:44; used at :3113 and :3120).
     public static let maxPathlessTries = 1
+    /// Counted attempts an opportunistic copy may make before it fails: reference processes
+    /// `delivery_attempts` 0 through `MAX_DELIVERY_ATTEMPTS` (`<= attempt_limit`, LXMF 1.3.0
+    /// LXMRouter.py:3108, failing at :3147-3149), six in all. Link copies keep `maxAttempts`.
+    public static let opportunisticAttemptLimit = maxAttempts + 1
+    /// Seconds between reference's outbound passes (`LXMRouter.PROCESSING_INTERVAL`, LXMRouter.py:38):
+    /// the latest a copy waiting for a path that is held is attempted (`attempt_due`, :2014).
+    public static let processingIntervalSeconds = 4
     /// Seconds a direct link may carry no LXMF traffic before the router tears it down — a higher GC
     /// than the Link-level keepalive watchdog (RNS `LXMRouter.LINK_MAX_INACTIVITY`).
     public static let linkMaxInactivitySeconds = 600
