@@ -2142,10 +2142,25 @@ public struct LXMFNode {
                 // 2756-2801). The identity is the one the route already carried (the router got it
                 // with the announce, or `rehydrateLearnedDestinations` restored it). Unsent
                 // hand-overs are re-stamped only by an announce bringing a cost, and this brings
-                // none new. A send in the first-contact cost wait (`waitingForPeerCost`) is not
-                // released here: it waits for a fresh announce or its own timer, as it did before a
-                // replayed answer was reported at all.
-                return .send(.router(.learnedPath(destinationHash: h)))
+                // none new.
+                let learnedPath = Effect<Action>.send(.router(.learnedPath(destinationHash: h)))
+                // A send in the first-contact cost wait (`waitingForPeerCost`) goes now. It waited
+                // because no route was held, so no cost could be known; a route is held now, and its
+                // announce's app data carries the cost. Reference runs its delivery announce handler
+                // on such a copy (it forgot the path's blobs with the path) and makes a message
+                // waiting for its path due at once (LXMF 1.3.0 Handlers.py:15-32). The cost is read
+                // from the route's app data, and `learnedPeers` is not written: no announce arrived,
+                // so bob is not "heard" now.
+                guard state.waitingForPeerCost[h] != nil, let route = state.endpoint.learned[h] else { return learnedPath }
+                let cost = h == LXMessage.deliveryHash(identityHash: route.identity.hash)
+                    ? route.appData.flatMap(LXMFAnnounceData.parse)?.stampCost : nil
+                return .concatenate(learnedPath, handOverWaitingSends(&state, destinationHash: h, announcedCost: cost))
+
+            case let .endpoint(.transport(.delegate(.pathsRemoved(hashes)))):
+                // Transport removed these routes (a culled spawned interface, an expiry, a drop): the
+                // router forgets them, so its next attempt asks for a path, as reference asks
+                // `Transport.has_path` at every attempt (LXMRouter.py:3111).
+                return .send(.router(.pathsRemoved(destinationHashes: hashes)))
 
             case let .router(.delegate(.messageDelivered(message, validated, method))):
                 // Remember a ticket the sender gave us, first, as reference `lxmf_delivery` does
@@ -2330,6 +2345,15 @@ public struct LXMFNode {
             case let .router(.delegate(.requestLink(dest))):
                 state.linkRequestedAt[dest] = date.now
                 return .send(.endpoint(.openLink(destinationHash: dest)))
+
+            case let .router(.delegate(.rediscoverPath(dest))):
+                // Reference `drop_path`, then `request_path` (LXMF 1.3.0 LXMRouter.py:3129-3134). The
+                // drop is reduced before the request (one `.concatenate`), so the request finds no
+                // route, and the answer, even a copy of the announce the dropped route came from, is
+                // taken as the route and reported (`.pathConfirmed`). Not through `.requestPath`
+                // below: that would hand the router back the route it is rediscovering.
+                return .concatenate(.send(.endpoint(.transport(.dropPath(destinationHash: dest)))),
+                                    .send(.endpoint(.requestPath(destinationHash: dest))))
 
             case let .router(.delegate(.requestPath(dest))):
                 let request = Effect<Action>.send(.endpoint(.requestPath(destinationHash: dest)))
@@ -3111,11 +3135,12 @@ public struct LXMFNode {
     /// `get_announce_app_data` (LXMRouter.py:1172-1174, LXMF 1.3.0): a conforming peer never emits 0.
     /// A negative cost gets no stamp, where reference's `generate_stamp` raises (RNS/Stamps.py:255).
     private func deliveryStampCost(_ state: State, destinationHash: Data) -> Double? {
-        guard let peer = state.learnedPeers[destinationHash],
-              let cost = peer.stampCost,
-              LXStamper.costInRange(cost),
-              cost <= LXMFNode.maxDeliveryStampCost
-        else { return nil }
+        state.learnedPeers[destinationHash]?.stampCost.flatMap(LXMFNode.payableDeliveryStampCost)
+    }
+
+    /// `cost`, if it is one we stamp for: in range and within `maxDeliveryStampCost`.
+    static func payableDeliveryStampCost(_ cost: Double) -> Double? {
+        guard LXStamper.costInRange(cost), cost <= LXMFNode.maxDeliveryStampCost else { return nil }
         return cost
     }
 
@@ -3152,7 +3177,7 @@ public struct LXMFNode {
     /// (LXMRouter.py:2080-2084) and has this gap. A path we already hold means we did hear the
     /// announce, so an absent cost really is absent and nothing waits.
     private func deliverySend(_ state: inout State, message: LXMessage, method: LXMFRouter.DeliveryMethod,
-                              waitForUnknownCost: Bool = true) -> Effect<Action> {
+                              waitForUnknownCost: Bool = true, announcedCost: Double? = nil) -> Effect<Action> {
         refreshNextHopRetryWait(&state, message.destinationHash)
         let dest = message.destinationHash
         // A ticket from the peer replaces the stamp: no cost wait and no search, so nothing to report
@@ -3166,6 +3191,7 @@ public struct LXMFNode {
         }
         guard message.stamp == nil,
               let cost = deliveryStampCost(state, destinationHash: dest)
+                ?? announcedCost.flatMap(LXMFNode.payableDeliveryStampCost)
         else { return handOverNow(&state, message, method) }
         if !state.inFlightDeliveryStamps.contains(message.hash) {
             state.inFlightDeliveryStamps.append(message.hash)
@@ -3399,8 +3425,12 @@ public struct LXMFNode {
     ///
     /// `costMayArriveLater`: the wait ran out with no announce, so a send that goes over unstamped
     /// is remembered in `unstampedHandOvers`, to be re-stamped if the announce comes after all.
+    ///
+    /// `announcedCost`: the cost read from the route's announce when no peer row holds one
+    /// (`.pathConfirmed`); `learnedPeers` wins when it has one.
     private func handOverWaitingSends(_ state: inout State, destinationHash dest: Data,
-                                      costMayArriveLater: Bool = false) -> Effect<Action> {
+                                      costMayArriveLater: Bool = false,
+                                      announcedCost: Double? = nil) -> Effect<Action> {
         guard let waiting = state.waitingForPeerCost.removeValue(forKey: dest) else { return .none }
         // `.cancel(id:)` cancels when constructed (86ee622); the guard above keeps this to a real hand-over.
         var effects: [Effect<Action>] = [.cancel(id: CancelID.peerCostWait(dest))]
@@ -3409,7 +3439,8 @@ public struct LXMFNode {
                ticketStamped(state, send.message) == nil {     // a ticketed copy is stamped already
                 state.unstampedHandOvers[dest, default: []].append(send)
             }
-            effects.append(deliverySend(&state, message: send.message, method: send.method, waitForUnknownCost: false))
+            effects.append(deliverySend(&state, message: send.message, method: send.method, waitForUnknownCost: false,
+                                        announcedCost: announcedCost))
         }
         return .merge(effects)
     }

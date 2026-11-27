@@ -37,6 +37,10 @@ public enum LXMFDelivery {
     /// Seconds to wait after requesting a path before the next opportunistic delivery attempt (RNS
     /// `LXMRouter.PATH_REQUEST_WAIT`; distinct from `retryWaitSeconds`).
     public static let pathRequestWaitSeconds = 7
+    /// Attempts an opportunistic copy makes before a missing path makes it ask for one instead of
+    /// sending; the attempt after that many sent on a path drops the path and rediscovers it (LXMF
+    /// 1.3.0 `LXMRouter.MAX_PATHLESS_TRIES`, LXMRouter.py:44; used at :3113 and :3120).
+    public static let maxPathlessTries = 1
     /// Seconds a direct link may carry no LXMF traffic before the router tears it down — a higher GC
     /// than the Link-level keepalive watchdog (RNS `LXMRouter.LINK_MAX_INACTIVITY`).
     public static let linkMaxInactivitySeconds = 600

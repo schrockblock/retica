@@ -122,9 +122,13 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
 
 // MARK: - LXMF-4b outbound
 
+/// With a path known. (With none, the send asks for one first, as reference does,
+/// LXMRouter.py:2105-2108: `routerOpportunisticPathlessRetryRequestsPath`.)
 @Test @MainActor func routerSendsSmallMessageOpportunistically() async {
     let msg = makeMessage(source: Identity(), content: "small")
-    let store = TestStore(initialState: LXMFRouter.State()) { LXMFRouter() } withDependencies: {
+    var initial = LXMFRouter.State()
+    initial.knownPaths.insert(msg.destinationHash)
+    let store = TestStore(initialState: initial) { LXMFRouter() } withDependencies: {
         $0.continuousClock = TestClock()
     }
     store.exhaustivity = .off
@@ -483,7 +487,9 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
 @Test @MainActor func routerArmsRetryTimerOnOpportunisticSend() async {
     let msg = makeMessage(source: Identity(), content: "small")
     let clock = TestClock()
-    let store = TestStore(initialState: LXMFRouter.State()) { LXMFRouter() } withDependencies: {
+    var initial = LXMFRouter.State()
+    initial.knownPaths.insert(msg.destinationHash)   // a path known: the send goes at once
+    let store = TestStore(initialState: initial) { LXMFRouter() } withDependencies: {
         $0.continuousClock = clock
     }
     store.exhaustivity = .off
@@ -497,7 +503,9 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
 @Test @MainActor func routerDeliveredConfirmsAndCancelsRetry() async {
     let msg = makeMessage(source: Identity(), content: "small")
     let clock = TestClock()
-    let store = TestStore(initialState: LXMFRouter.State()) { LXMFRouter() } withDependencies: {
+    var initial = LXMFRouter.State()
+    initial.knownPaths.insert(msg.destinationHash)   // a path known: the send goes at once
+    let store = TestStore(initialState: initial) { LXMFRouter() } withDependencies: {
         $0.continuousClock = clock
     }
     store.exhaustivity = .off
@@ -524,11 +532,18 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
     store.exhaustivity = .off
     await store.send(.send(message: msg, desiredMethod: .opportunistic))
     await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }
-    // 4 retries re-emit the send (attempts 2..5); the 5th advance (attempts → 6 > max) fails.
-    for _ in 0..<(LXMFDelivery.maxAttempts - 1) {
-        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
-        await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }   // re-emit
-    }
+    // Rewritten for reference behaviour (Task 2): every retry used to resend on the path. Now the
+    // third attempt drops and rediscovers the path two were sent on (LXMRouter.py:3120-3135), and
+    // the answer sends the fourth at once. Attempts 1-5, then the next (6 > max) fails.
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }   // 2
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    await store.receive { if case .delegate(.rediscoverPath) = $0 { return true }; return false }      // 3
+    await store.send(.learnedPath(destinationHash: msg.destinationHash))
+    await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }   // 4
+    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }   // 5
+    #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == LXMFDelivery.maxAttempts)
     await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
     await store.receive { action in
         if case let .delegate(.deliveryFailed(h)) = action { #expect(h == msg.hash); return true }
@@ -539,6 +554,11 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
 
 // MARK: - LXMF-4c-2 opportunistic pathless-retry
 
+/// No known path. Rewritten for reference behaviour (Task 2 of the stale-route fix): it used to send
+/// first and ask only at the 10 s retry. Now the send asks at once and counts nothing (LXMF 1.3.0
+/// LXMRouter.py:2105-2108); the path wait (7 s) running out makes the first, pathless, attempt
+/// (`delivery_attempts` 0 < `MAX_PATHLESS_TRIES`, :3113, 3137-3143); every later attempt with no
+/// path asks again instead of sending (:3113-3118), 7 s apart.
 @Test @MainActor func routerOpportunisticPathlessRetryRequestsPath() async {
     let msg = makeMessage(source: Identity(), content: "small")
     let clock = TestClock()
@@ -547,9 +567,17 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
     }
     store.exhaustivity = .off
     await store.send(.send(message: msg, desiredMethod: .opportunistic))
-    await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }   // best-effort try #1
+    await store.receive { action in
+        if case let .delegate(.requestPath(dest)) = action { #expect(dest == msg.destinationHash); return true }
+        return false
+    }
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == 0)
+    // The path wait runs out: the first attempt is sent, pathless.
+    await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
+    await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }
     #expect(store.state.pendingDeliveries[.delivery(msg.hash)]?.attempts == 1)
-    // No known path → the first retry requests a path instead of resending.
+    // Still no path → the retry requests a path instead of resending.
     await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
     await store.receive { action in
         if case let .delegate(.requestPath(dest)) = action { #expect(dest == msg.destinationHash); return true }
@@ -565,7 +593,10 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
     store.exhaustivity = .on
 }
 
-/// Learning a path mid-flight lets the next opportunistic retry resume sending (not another requestPath).
+/// Learning a path while the copy waits for it sends it at once, not after the path wait.
+/// Rewritten for reference behaviour (Task 2): it used to resend only when the 7 s wait ran out.
+/// Reference makes a message waiting for its path due when the path arrives (LXMF 1.3.0
+/// Handlers.py:23-32; `attempt_due`, LXMRouter.py:2014).
 @Test @MainActor func routerOpportunisticResumesSendingAfterLearnedPath() async {
     let msg = makeMessage(source: Identity(), content: "small")
     let clock = TestClock()
@@ -574,12 +605,9 @@ private func makeMessage(source: Identity, recipientIdentityHash: Data = Identit
     }
     store.exhaustivity = .off
     await store.send(.send(message: msg, desiredMethod: .opportunistic))
-    await store.receive { if case .delegate(.sendOpportunistic) = $0 { return true }; return false }
-    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
-    await store.receive { if case .delegate(.requestPath) = $0 { return true }; return false }   // pathless retry
+    await store.receive { if case .delegate(.requestPath) = $0 { return true }; return false }   // no path: ask
     await store.send(.learnedPath(destinationHash: msg.destinationHash))
-    // Path now known → next retry resends opportunistically instead of requesting a path again.
-    await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
+    // Path now known → the copy goes at once, with no clock advance.
     await store.receive { action in
         if case let .delegate(.sendOpportunistic(dest, _, _)) = action { #expect(dest == msg.destinationHash); return true }
         return false

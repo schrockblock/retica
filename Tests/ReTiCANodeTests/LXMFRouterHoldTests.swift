@@ -33,7 +33,8 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     let store = makeStore(pathTo(msg.destinationHash), clock: clock)
     await store.send(.send(message: msg, desiredMethod: .opportunistic)) {
         $0.pendingDeliveries[.delivery(h)] = LXMFRouter.PendingDelivery(
-            resend: .opportunistic(destinationHash: msg.destinationHash, payload: msg.opportunisticPayload), attempts: 1)
+            resend: .opportunistic(destinationHash: msg.destinationHash, payload: msg.opportunisticPayload), attempts: 1,
+            sentOnPath: true)
     }
     await store.receive(.delegate(.sendOpportunistic(destinationHash: msg.destinationHash,
                                                      payload: msg.opportunisticPayload, messageHash: h)))
@@ -79,15 +80,20 @@ private func heldOpportunisticSend(_ msg: LXMessage, clock: TestClock<Duration>)
     }
     await store.receive(.delegate(.sendOpportunistic(destinationHash: msg.destinationHash,
                                                      payload: msg.opportunisticPayload, messageHash: h)))
+    // The rest follows reference's path rules (rewritten in Task 2; nothing answers here): the
+    // third attempt drops and rediscovers the path two were sent on (LXMRouter.py:3120-3135), the
+    // fourth and fifth ask for it (:3113-3118), each a path wait (7 s) after the last, and the path
+    // wait after the fifth exhausts the copy.
     store.exhaustivity = .off
-    for _ in 0..<(LXMFDelivery.maxAttempts - 2) {
-        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    for wait in [LXMFDelivery.retryWaitSeconds, LXMFDelivery.pathRequestWaitSeconds,
+                 LXMFDelivery.pathRequestWaitSeconds] {
+        await clock.advance(by: .seconds(wait))
+        await store.skipReceivedActions(strict: false)
     }
-    await store.skipReceivedActions(strict: false)
     #expect(store.state.pendingDeliveries[.delivery(h)]?.attempts == LXMFDelivery.maxAttempts)
     store.exhaustivity = .on
-    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
-    await store.receive(.retryDue(messageHash: h, leg: .delivery)) {
+    await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
+    await store.receive(.pathWaitElapsed(messageHash: h, leg: .delivery)) {
         $0.pendingDeliveries[.delivery(h)] = nil
     }
     await store.receive(.delegate(.deliveryFailed(messageHash: h)))

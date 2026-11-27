@@ -44,6 +44,22 @@ private func advanceToTheFinalRetry(_ store: TestStore<LXMFRouter.State, LXMFRou
     await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
 }
 
+/// The same for the DELIVERY copy, whose attempts follow reference's path rules (Task 2; nothing
+/// answers here): sends at 0 and 10 s, the third attempt drops and rediscovers the path (20 s,
+/// LXMRouter.py:3120-3135), the fourth and fifth ask for it (27, 34 s), and the path wait after the
+/// fifth (41 s, a `.pathWaitElapsed`) is the final attempt.
+@MainActor
+private func advanceToTheDeliveryCopysFinalAttempt(_ store: TestStore<LXMFRouter.State, LXMFRouter.Action>,
+                                                   _ clock: TestClock<Duration>) async {
+    for wait in [LXMFDelivery.retryWaitSeconds, LXMFDelivery.retryWaitSeconds,
+                 LXMFDelivery.pathRequestWaitSeconds, LXMFDelivery.pathRequestWaitSeconds] {
+        await clock.advance(by: .seconds(wait))
+        await store.skipReceivedActions(strict: false)
+    }
+    store.exhaustivity = .on
+    await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
+}
+
 @Test @MainActor func copyOutcomeDeliveryFailedWaitsForEveryCopy() async {
     let msg = makeMessage()
     let clock = TestClock()
@@ -67,8 +83,8 @@ private func advanceToTheFinalRetry(_ store: TestStore<LXMFRouter.State, LXMFRou
     await store.send(.sendViaPropagation(message: msg, propagationPacked: small))
     await store.send(.delivered(messageHash: msg.hash, leg: .propagated))
     await store.receive(.delegate(.propagationAccepted(messageHash: msg.hash)))
-    await advanceToTheFinalRetry(store, clock)
-    await store.receive(.retryDue(messageHash: msg.hash, leg: .delivery)) {
+    await advanceToTheDeliveryCopysFinalAttempt(store, clock)
+    await store.receive(.pathWaitElapsed(messageHash: msg.hash, leg: .delivery)) {
         $0.pendingDeliveries[.delivery(msg.hash)] = nil
     }
     // Exhaustive no-op: both copies are settled, so this does nothing — but it fails if a stray
@@ -128,8 +144,8 @@ private func advanceToTheFinalRetry(_ store: TestStore<LXMFRouter.State, LXMFRou
     await store.send(.send(message: msg, desiredMethod: .opportunistic))
     await store.send(.sendViaPropagation(message: msg, propagationPacked: small))
     #expect(store.state.propagationQueue[pn]?.count == 1)
-    await advanceToTheFinalRetry(store, clock)
-    await store.receive(.retryDue(messageHash: msg.hash, leg: .delivery)) {
+    await advanceToTheDeliveryCopysFinalAttempt(store, clock)
+    await store.receive(.pathWaitElapsed(messageHash: msg.hash, leg: .delivery)) {
         $0.pendingDeliveries[.delivery(msg.hash)] = nil
     }
 }

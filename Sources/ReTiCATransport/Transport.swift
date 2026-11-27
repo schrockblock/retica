@@ -846,9 +846,8 @@ public struct Transport {
             ///
             /// A host has nothing to do on it. It exists for whoever waits for a route to this
             /// destination: `LXMFNode`'s router, parked after a link failed or with its only route on
-            /// a gone interface. It does not release a send waiting in `LXMFNode`'s first-contact
-            /// stamp-cost wait (`waitingForPeerCost`) when a route is held but no cost is known: that
-            /// waits for a fresh announce or its own timer.
+            /// a gone interface, or a send in `LXMFNode`'s first-contact stamp-cost wait
+            /// (`waitingForPeerCost`), which it releases with the cost the route's announce carries.
             case pathConfirmed(destinationHash: Data, hops: UInt8)
             /// The routes to `destinationHashes` left the path table: their spawned interface went
             /// (`InterfaceProfile.spawned`, reference's cull, Transport.py:1141-1144), they expired

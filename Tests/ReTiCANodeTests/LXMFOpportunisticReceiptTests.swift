@@ -39,7 +39,9 @@ private func makeNode() -> TestStore<LXMFNode.State, LXMFNode.Action> {
 
 @Test @MainActor func opportunisticReceiptSendCarriesTheMessageHash() async {
     let msg = makeMessage()
-    let store = makeRouter(LXMFRouter.State())
+    var state = LXMFRouter.State()
+    state.knownPaths.insert(msg.destinationHash)   // a path known: the send goes at once
+    let store = makeRouter(state)
     await store.send(.send(message: msg, desiredMethod: .opportunistic))
     await store.receive(.delegate(.sendOpportunistic(destinationHash: msg.destinationHash,
                                                      payload: msg.opportunisticPayload,

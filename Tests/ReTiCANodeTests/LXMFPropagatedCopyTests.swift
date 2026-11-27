@@ -28,18 +28,22 @@ private func routerStore(_ state: LXMFRouter.State, _ clock: TestClock<Duration>
     return store
 }
 
-/// Drive the delivery copy (opportunistic, path known) to the retry that exhausts it, leaving the
-/// store exhaustive just before that retry is received.
+/// Drive the delivery copy (opportunistic, path known, nothing answering) to the attempt that
+/// exhausts it, leaving the store exhaustive just before that attempt is received. Rewritten in
+/// Task 2 for reference's per-attempt path rules: sends at 0 and 10 s, the third attempt drops and
+/// rediscovers the path (20 s, LXMRouter.py:3120-3135), the fourth and fifth ask for it (27, 34 s,
+/// :3113-3118), and the path wait after the fifth (41 s) exhausts it.
 @MainActor
 private func exhaustTheDeliveryCopy(_ store: TestStore<LXMFRouter.State, LXMFRouter.Action>,
                                     _ clock: TestClock<Duration>, _ m: LXMessage) async {
-    for _ in 0..<(LXMFDelivery.maxAttempts - 1) {
-        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    for wait in [LXMFDelivery.retryWaitSeconds, LXMFDelivery.retryWaitSeconds,
+                 LXMFDelivery.pathRequestWaitSeconds, LXMFDelivery.pathRequestWaitSeconds] {
+        await clock.advance(by: .seconds(wait))
+        await store.skipReceivedActions(strict: false)
     }
-    await store.skipReceivedActions(strict: false)
     store.exhaustivity = .on
-    await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
-    await store.receive(.retryDue(messageHash: m.hash, leg: .delivery)) {
+    await clock.advance(by: .seconds(LXMFDelivery.pathRequestWaitSeconds))
+    await store.receive(.pathWaitElapsed(messageHash: m.hash, leg: .delivery)) {
         $0.pendingDeliveries[.delivery(m.hash)] = nil
     }
 }

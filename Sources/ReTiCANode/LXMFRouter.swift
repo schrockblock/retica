@@ -13,6 +13,10 @@ public struct LXMFRouter {
     @Dependency(\.continuousClock) var clock
     private enum CancelID: Hashable {
         case retry(DeliveryKey); case idle(Data); case pathRequest(Data); case linkRetryWait(Data)
+        /// An opportunistic copy's wait for its path. Apart from `retry` so that a wait the path's
+        /// arrival ended, whose task had not started when it was cancelled, cannot cancel the retry
+        /// timer armed by the attempt that followed (TCA registers a `.run`'s id when its task starts).
+        case pathWait(DeliveryKey)
     }
 
     @ObservableState
@@ -54,7 +58,9 @@ public struct LXMFRouter {
         /// destinationHash → direct-link state (reuse an active link, or one being established).
         public var directLinks: [Data: LinkStatus] = [:]
         /// destinationHash → we have a learned path to it. Gates direct-link establishment: with no
-        /// path, request one first (RNS process_outbound, LXMRouter.py:2829-2838).
+        /// path, request one first (RNS process_outbound, LXMRouter.py:2829-2838). Read at every
+        /// opportunistic attempt too, as reference reads `Transport.has_path` (LXMRouter.py:3111), so
+        /// it follows Transport: in on `.learnedPath`, out on `.pathsRemoved` (and a rediscovery).
         public var knownPaths: SplitSet<Data> = []
         /// destinationHash → messages queued until a direct link to it becomes active.
         var outboundQueue: [Data: [LXMessage]] = [:]
@@ -361,15 +367,26 @@ public struct LXMFRouter {
         /// The Resource transfer in flight for this copy started while held. Nothing could carry it,
         /// so a hold that kills it gives its attempt back (ruling R56).
         public var startedWhileHeld: Bool
+        /// An opportunistic copy whose last attempt was sent while a path was known (reference
+        /// `sent_on_path`, LXMRouter.py:3139). Two such attempts with no proof make the next one
+        /// drop and rediscover the path (:3120-3135).
+        public var sentOnPath: Bool
+        /// An opportunistic copy that asked for its path and waits for it (reference `awaiting_path`,
+        /// LXMRouter.py:2020, 3124): the path's arrival (`.learnedPath`) runs its next attempt at
+        /// once, and its path wait timer (`CancelID.pathWait`) runs it if no path comes.
+        public var awaitingPath: Bool
         /// Explicit because the synthesised memberwise init on a `public struct` is INTERNAL,
         /// which made this type public in name only — no other module could construct one.
         public init(resend: ResendInfo, attempts: Int, phase: Phase = .retrying,
-                    prepaid: Bool = false, startedWhileHeld: Bool = false) {
+                    prepaid: Bool = false, startedWhileHeld: Bool = false,
+                    sentOnPath: Bool = false, awaitingPath: Bool = false) {
             self.resend = resend
             self.attempts = attempts
             self.phase = phase
             self.prepaid = prepaid
             self.startedWhileHeld = startedWhileHeld
+            self.sentOnPath = sentOnPath
+            self.awaitingPath = awaitingPath
         }
     }
     /// Why a copy failed for good; the terminal delegate says which.
@@ -508,7 +525,22 @@ public struct LXMFRouter {
         case propagationLinkSignal(linkID: Data, signal: UInt64)
         case linkEstablished(destinationHash: Data, linkID: Data)
         case linkClosed(destinationHash: Data)
+        /// A path to `destinationHash` is held now (Transport learned or confirmed one). Besides
+        /// recording it in `knownPaths`, it ends the wait of every opportunistic copy waiting for
+        /// that path (`PendingDelivery.awaitingPath`): the copy's next attempt runs now, as
+        /// reference's delivery announce handler makes a message waiting for its path due at once
+        /// (LXMF 1.3.0 Handlers.py:23-32) and `attempt_due` does on the next pass (LXMRouter.py:2014).
         case learnedPath(destinationHash: Data)
+        /// Transport removed its routes to these destinations (`Transport.Action.Delegate.pathsRemoved`:
+        /// a culled spawned interface, an expiry, a `.dropPath`). They leave `knownPaths`, so the next
+        /// attempt for each finds no path, as reference's `RNS.Transport.has_path` does at every
+        /// attempt (LXMRouter.py:3111). Nothing else changes: reference reacts at the next attempt.
+        case pathsRemoved(destinationHashes: Set<Data>)
+        /// Internal: the path wait of an opportunistic copy (`LXMFDelivery.pathRequestWaitSeconds`)
+        /// ran out with no path answered. Ignored unless the copy still waits for its path: an answer
+        /// already ran its attempt (`learnedPath`), and its own timer may not have been cancelled in
+        /// time (a `.run`'s cancel id registers only when its task starts).
+        case pathWaitElapsed(messageHash: Data, leg: Leg)
         /// The link the last establishment attempt for this destination asked for never sent its
         /// request (`LXMFNode`: a `.pathStale` failure with little clock behind it): that attempt is
         /// not counted. Sent just before the `.pathLostAndClosed` it explains.
@@ -631,6 +663,11 @@ public struct LXMFRouter {
             case sendOpportunistic(destinationHash: Data, payload: Data, messageHash: Data)
             case requestLink(destinationHash: Data)
             case requestPath(destinationHash: Data)
+            /// Drop the path held to `destinationHash` and ask for it again: an opportunistic copy
+            /// was sent on that path twice with no proof (reference `drop_path` then `request_path`,
+            /// LXMRouter.py:3120-3135). The router has already taken it out of `knownPaths`. The host
+            /// drops the route in Transport BEFORE asking, so the answer is taken as a new route.
+            case rediscoverPath(destinationHash: Data)
             case sendDirect(linkID: Data, data: Data, asResource: Bool)
             case sendPropagated(linkID: Data, propagationPacked: Data)
             case sendPropagatedPacket(linkID: Data, propagationPacked: Data, messageHash: Data)
@@ -749,6 +786,20 @@ public struct LXMFRouter {
                     await send(.retryDue(messageHash: key.messageHash, leg: key.leg))
                 }.cancellable(id: CancelID.retry(key), cancelInFlight: true)
             }
+            /// An opportunistic copy asked for its path: its next attempt is `PATH_REQUEST_WAIT` from
+            /// now unless the path arrives first (reference `schedule_attempt(path_request=True)`,
+            /// LXMRouter.py:2016-2020).
+            func pathWaitTimer(_ key: DeliveryKey) -> Effect<Action> {
+                .run { send in
+                    try await clock.sleep(for: .seconds(LXMFDelivery.pathRequestWaitSeconds))
+                    await send(.pathWaitElapsed(messageHash: key.messageHash, leg: key.leg))
+                }.cancellable(id: CancelID.pathWait(key), cancelInFlight: true)
+            }
+            /// Stop both of `key`'s timers. Each `.cancel` acts where it is constructed (TCA cancels
+            /// eagerly), so call this only where the timers are to stop.
+            func cancelTimers(_ key: DeliveryKey) -> Effect<Action> {
+                .merge(.cancel(id: CancelID.retry(key)), .cancel(id: CancelID.pathWait(key)))
+            }
             /// Arm `key`'s retry timer at its destination's wait. EVERY delivery-retry site uses this
             /// (the path-request wait is separate); `key` is armed in `pendingDeliveries` first.
             func deliveryRetryTimer(_ state: State, _ key: DeliveryKey) -> Effect<Action> {
@@ -791,7 +842,7 @@ public struct LXMFRouter {
             func armHeld(_ state: inout State, _ key: DeliveryKey, _ resend: ResendInfo) -> Effect<Action> {
                 state.pendingDeliveries[key] = PendingDelivery(resend: resend, attempts: 0)
                 state.retriesDueWhileHeld.insert(key)
-                return .cancel(id: CancelID.retry(key))
+                return cancelTimers(key)
             }
             /// A propagated copy that is a link packet still awaiting its receipt: armed, retrying (a
             /// Resource copy is `.transferring` or `.queued`), and small enough to go as a packet.
@@ -907,7 +958,7 @@ public struct LXMFRouter {
                     : .deliveryConfirmed(messageHash: key.messageHash)
                 // The settled copy may have been the last work for a link still re-establishing.
                 let abandoned = abandonIfIdle(state, settled.resend.destinationHash)
-                return .merge(.cancel(id: CancelID.retry(key)), dropped, abandoned, .send(.delegate(outcome)))
+                return .merge(cancelTimers(key), dropped, abandoned, .send(.delegate(outcome)))
             }
             /// The delivery copy of `hash` succeeded: its propagated copy is not needed, so one that has
             /// not gone out is dropped silently — still in its stamp search (`LXMFNode` stops that
@@ -928,7 +979,7 @@ public struct LXMFRouter {
                 var cancelRetry: Effect<Action> = .none
                 if state.pendingDeliveries[key]?.attempts == 0 {
                     state.pendingDeliveries[key] = nil
-                    cancelRetry = .cancel(id: CancelID.retry(key))
+                    cancelRetry = cancelTimers(key)
                 }
                 return .merge([cancelRetry] + emptied.map { abandonIfIdle(state, $0) })
             }
@@ -1131,7 +1182,7 @@ public struct LXMFRouter {
                               && $0.value.resend.needsLink }
                     .keys.sorted { $0.messageHash.lexicographicallyPrecedes($1.messageHash) }
                 for key in stranded {
-                    effects.append(.cancel(id: CancelID.retry(key)))
+                    effects.append(cancelTimers(key))
                     effects.append(fail(&state, key))
                 }
                 // Resource copies waiting for this destination's link have no timer of their own.
@@ -1145,11 +1196,43 @@ public struct LXMFRouter {
                 let hash = key.messageHash
                 switch info {
                 case let .opportunistic(destinationHash, payload):
-                    if !state.knownPaths.contains(destinationHash) {
-                        // Pathless opportunistic retry: request a path instead of resending, and wait longer.
+                    // Reference's per-attempt path check (LXMF 1.3.0 LXMRouter.py:3110-3143), with its
+                    // `delivery_attempts` as it stood before this attempt (ours is already counted).
+                    guard var pending = state.pendingDeliveries[key] else { return .none }
+                    let triesBefore = pending.attempts - 1
+                    let pathKnown = state.knownPaths.contains(destinationHash)
+                    let sentOnPathBefore = pending.sentOnPath
+                    pending.awaitingPath = false
+                    pending.sentOnPath = false
+                    if triesBefore >= LXMFDelivery.maxPathlessTries && !pathKnown {
+                        // No path after a pathless try: ask for one instead of sending, and wait for
+                        // it (:3113-3119). Its arrival runs the next attempt at once (`.learnedPath`).
+                        pending.awaitingPath = true
+                        state.pendingDeliveries[key] = pending
                         return .merge(.send(.delegate(.requestPath(destinationHash: destinationHash))),
-                                      retryTimer(key, LXMFDelivery.pathRequestWaitSeconds))
+                                      pathWaitTimer(key))
                     }
+                    if triesBefore == LXMFDelivery.maxPathlessTries + 1 && pathKnown && sentOnPathBefore {
+                        // Two attempts sent on this path and no proof: drop the path and rediscover it
+                        // (:3120-3136). Forgotten here at once; the host drops Transport's route and
+                        // asks again, and the answer runs the next attempt.
+                        // A request for this destination already waiting for its answer (another
+                        // copy's, or a link's park) is waited for instead, as reference does when
+                        // `path_request_pending` (:3125-3126).
+                        let alreadyAsking = state.directLinks[destinationHash] == .awaitingPath
+                            || state.pendingDeliveries.contains { other in
+                                other.key != key && other.value.awaitingPath
+                                    && other.value.resend.destinationHash == destinationHash
+                            }
+                        pending.awaitingPath = true
+                        state.pendingDeliveries[key] = pending
+                        guard !alreadyAsking else { return pathWaitTimer(key) }
+                        state.knownPaths.remove(destinationHash)
+                        return .merge(.send(.delegate(.rediscoverPath(destinationHash: destinationHash))),
+                                      pathWaitTimer(key))
+                    }
+                    pending.sentOnPath = pathKnown
+                    state.pendingDeliveries[key] = pending
                     return .merge(.send(.delegate(.sendOpportunistic(destinationHash: destinationHash, payload: payload,
                                                                      messageHash: hash))),
                                   deliveryRetryTimer(state, key))
@@ -1306,6 +1389,63 @@ public struct LXMFRouter {
                 state.establishAttempts[dest] = nil
                 return orphaned
             }
+            /// `key`'s next attempt is due: its retry wait ran out (`.retryDue`), its path wait did
+            /// (`.pathWaitElapsed`), or the path it waited for arrived (`.learnedPath`). Counts and
+            /// makes the attempt, or records it as due while held.
+            func attempt(_ state: inout State, _ key: DeliveryKey) -> Effect<Action> {
+                let (hash, leg) = (key.messageHash, key.leg)
+                guard var pending = state.pendingDeliveries[key] else { return .none }
+                // Only a `.retrying` copy has a timer. One whose Resource is in flight (or queued
+                // behind one) is decided by its transfer, so a stray retry must not count or resend.
+                guard pending.phase == .retrying else { return .none }
+                // Held (`setHold`'s rule): the wait ran out, so the copy is due; it counts and sends
+                // nothing now, and no timer is armed. The release acts on it once.
+                guard !state.held else {
+                    state.retriesDueWhileHeld.insert(key)
+                    state.dueAwaitingLink.remove(key)
+                    return .none
+                }
+                state.dueAwaitingLink.remove(key)
+                // A propagated copy whose node link is being reopened sends nothing, so it is charged
+                // nothing: reference counts a propagated attempt only when it starts a link or a path
+                // request, and waits while one is pending (LXMRouter.py:3273-3284). The node's
+                // establishment budget bounds the wait; `giveUp` fails this copy when it runs out.
+                if leg == .propagated, state.isReopeningLink(to: pending.resend.destinationHash) {
+                    return deliveryRetryTimer(state, key)
+                }
+                // R55: a delivery link copy whose link is down or still being set up counts nothing
+                // now: nothing can go on the wire for it. It stays due, with no timer: the next link
+                // request (or park path request) for its destination counts its attempt
+                // (`chargeDueLinkCopies`), and `.linkEstablished` sends it at once. Reference waits the
+                // same way while the link is pending (LXMRouter.py:3208-3210). A copy whose attempts
+                // are spent fails now, as the clock alone fails it: the terminal state does not wait
+                // for the link. Otherwise the destination's establishment saga bounds the wait:
+                // `giveUp` fails the copy when that budget runs out.
+                if leg == .delivery, case let .direct(dest, _, _) = pending.resend {
+                    let linkUp: Bool
+                    if case .active = state.directLinks[dest] { linkUp = true } else { linkUp = false }
+                    if !linkUp {
+                        if pending.attempts >= LXMFDelivery.maxAttempts { return fail(&state, key) }
+                        state.dueAwaitingLink.insert(key)
+                        return .none
+                    }
+                }
+                // A request already counted this attempt (R55): the send on its link is part of it.
+                if pending.prepaid {
+                    pending.prepaid = false
+                    state.pendingDeliveries[key] = pending
+                    return resend(&state, key, pending.resend)
+                }
+                pending.attempts += 1
+                if pending.attempts > LXMFDelivery.maxAttempts {
+                    return fail(&state, key)
+                }
+                state.pendingDeliveries[key] = pending
+                // A stalled delivery copy hands off to the propagation node, and keeps retrying (A2).
+                let handOff = leg == .delivery && pending.attempts >= LXMFDelivery.propagationFallbackAfterAttempts
+                    ? startFallbackIfEligible(&state, hash) : .none
+                return .merge(handOff, resend(&state, key, pending.resend))
+            }
             switch action {
             case let .rehydrateDedup(seenHashes, transientIds):
                 // Insert hashes one by one through the RingSet's normal insert path.
@@ -1385,7 +1525,16 @@ public struct LXMFRouter {
                     let resend = ResendInfo.opportunistic(destinationHash: message.destinationHash,
                                                           payload: message.opportunisticPayload)
                     if state.held { return armHeld(&state, key, resend) }
+                    // No path: ask for one now and wait for it, counting nothing; the attempt runs
+                    // when the path arrives (`.learnedPath`) or the wait runs out (reference
+                    // `handle_outbound`, LXMRouter.py:2104-2109, 2121).
+                    if !state.knownPaths.contains(message.destinationHash) {
+                        state.pendingDeliveries[key] = PendingDelivery(resend: resend, attempts: 0, awaitingPath: true)
+                        return .merge(.send(.delegate(.requestPath(destinationHash: message.destinationHash))),
+                                      pathWaitTimer(key))
+                    }
                     arm(&state, key, resend)
+                    state.pendingDeliveries[key]?.sentOnPath = true
                     return .merge(.send(.delegate(.sendOpportunistic(destinationHash: message.destinationHash,
                                                                      payload: message.opportunisticPayload,
                                                                      messageHash: message.hash))),
@@ -1579,7 +1728,7 @@ public struct LXMFRouter {
                 let hash = list.remove(at: index)
                 state.propagationPacketsOnLink[linkID] = list.isEmpty ? nil : list
                 let key = DeliveryKey.propagated(hash)
-                return .merge(.cancel(id: CancelID.retry(key)), fail(&state, key, reason: .rejected))
+                return .merge(cancelTimers(key), fail(&state, key, reason: .rejected))
 
             case let .linkEstablished(dest, linkID):
                 // Defensive (unreachable through `establish` today, which only runs with no active
@@ -1658,7 +1807,7 @@ public struct LXMFRouter {
                     }
                 }
                 for key in waiting {
-                    effects.append(.concatenate(.cancel(id: CancelID.retry(key)),
+                    effects.append(.concatenate(cancelTimers(key),
                                                 .send(.retryDue(messageHash: key.messageHash, leg: key.leg))))
                 }
                 // Always arm — not only when a queue was drained. A link re-established for a
@@ -1692,7 +1841,7 @@ public struct LXMFRouter {
                     pending.prepaid = prepaidBefore
                     state.pendingDeliveries[key] = pending
                     state.dueAwaitingLink.insert(key)
-                    effects.append(.cancel(id: CancelID.retry(key)))
+                    effects.append(cancelTimers(key))
                 }
                 if state.directLinks[dest] == .establishing { state.refundedLinkRequests.insert(dest) }
                 if let attempts = state.establishAttempts[dest], attempts > 0 {
@@ -1714,7 +1863,7 @@ public struct LXMFRouter {
                 var effects: [Effect<Action>] = []
                 let key = DeliveryKey.delivery(hash)
                 if state.pendingDeliveries.removeValue(forKey: key) != nil {
-                    effects.append(.cancel(id: CancelID.retry(key)))
+                    effects.append(cancelTimers(key))
                 }
                 // A park or establishment for this destination is left alone: the `learnedPath` that
                 // follows opens the link, and the stamped copy queues behind it when it comes back.
@@ -1751,6 +1900,21 @@ public struct LXMFRouter {
                 // give up with few or no link attempts. The bound is on the whole establishment
                 // saga, not on either half.
                 state.knownPaths.insert(dest)
+                // Every opportunistic copy waiting for this path makes its attempt now: reference's
+                // delivery announce handler makes it due at once (Handlers.py:23-32), and
+                // `attempt_due` does on the next 4 s pass (LXMRouter.py:2014). Its path wait stops.
+                let waiting = state.pendingDeliveries
+                    .filter { $0.value.awaitingPath && $0.value.resend.destinationHash == dest }
+                    .keys.sorted { $0.messageHash.lexicographicallyPrecedes($1.messageHash) }
+                if !waiting.isEmpty {
+                    var released: [Effect<Action>] = []
+                    for key in waiting {
+                        released.append(.cancel(id: CancelID.pathWait(key)))
+                        released.append(attempt(&state, key))
+                    }
+                    if state.directLinks[dest] == .awaitingPath { released.append(establish(&state, dest)) }
+                    return .merge(released)
+                }
                 if state.directLinks[dest] == .awaitingPath {
                     // Route through establish() so there is exactly ONE counted emitter of
                     // requestLink. Behaviour is unchanged (knownPaths now contains dest, so
@@ -1759,6 +1923,13 @@ public struct LXMFRouter {
                     // .awaitingPath to .establishing — no extra cancel needed here.
                     return establish(&state, dest)
                 }
+                return .none
+
+            case let .pathsRemoved(dests):
+                // One copy out and back for the whole report (a sweep can remove thousands).
+                var knownPaths = state.knownPaths
+                for dest in dests { knownPaths.remove(dest) }
+                state.knownPaths = knownPaths
                 return .none
 
             case let .delivered(hash, leg):
@@ -1841,7 +2012,7 @@ public struct LXMFRouter {
                     let key = DeliveryKey(messageHash: hash, leg: leg)
                     guard let pending = state.pendingDeliveries.removeValue(forKey: key) else { continue }
                     touched.append(pending.resend.destinationHash)
-                    effects.append(.cancel(id: CancelID.retry(key)))
+                    effects.append(cancelTimers(key))
                     switch pending.phase {
                     case .retrying:
                         break
@@ -1935,58 +2106,14 @@ public struct LXMFRouter {
                 return .merge(effects)
 
             case let .retryDue(hash, leg):
+                return attempt(&state, DeliveryKey(messageHash: hash, leg: leg))
+
+            case let .pathWaitElapsed(hash, leg):
+                // Stale when the path's arrival already ran the attempt (`.learnedPath` cancels this
+                // timer, but a cancel misses a `.run` whose task has not started).
                 let key = DeliveryKey(messageHash: hash, leg: leg)
-                guard var pending = state.pendingDeliveries[key] else { return .none }
-                // Only a `.retrying` copy has a timer. One whose Resource is in flight (or queued
-                // behind one) is decided by its transfer, so a stray retry must not count or resend.
-                guard pending.phase == .retrying else { return .none }
-                // Held (`setHold`'s rule): the wait ran out, so the copy is due; it counts and sends
-                // nothing now, and no timer is armed. The release acts on it once.
-                guard !state.held else {
-                    state.retriesDueWhileHeld.insert(key)
-                    state.dueAwaitingLink.remove(key)
-                    return .none
-                }
-                state.dueAwaitingLink.remove(key)
-                // A propagated copy whose node link is being reopened sends nothing, so it is charged
-                // nothing: reference counts a propagated attempt only when it starts a link or a path
-                // request, and waits while one is pending (LXMRouter.py:3273-3284). The node's
-                // establishment budget bounds the wait; `giveUp` fails this copy when it runs out.
-                if leg == .propagated, state.isReopeningLink(to: pending.resend.destinationHash) {
-                    return deliveryRetryTimer(state, key)
-                }
-                // R55: a delivery link copy whose link is down or still being set up counts nothing
-                // now: nothing can go on the wire for it. It stays due, with no timer: the next link
-                // request (or park path request) for its destination counts its attempt
-                // (`chargeDueLinkCopies`), and `.linkEstablished` sends it at once. Reference waits the
-                // same way while the link is pending (LXMRouter.py:3208-3210). A copy whose attempts
-                // are spent fails now, as the clock alone fails it: the terminal state does not wait
-                // for the link. Otherwise the destination's establishment saga bounds the wait:
-                // `giveUp` fails the copy when that budget runs out.
-                if leg == .delivery, case let .direct(dest, _, _) = pending.resend {
-                    let linkUp: Bool
-                    if case .active = state.directLinks[dest] { linkUp = true } else { linkUp = false }
-                    if !linkUp {
-                        if pending.attempts >= LXMFDelivery.maxAttempts { return fail(&state, key) }
-                        state.dueAwaitingLink.insert(key)
-                        return .none
-                    }
-                }
-                // A request already counted this attempt (R55): the send on its link is part of it.
-                if pending.prepaid {
-                    pending.prepaid = false
-                    state.pendingDeliveries[key] = pending
-                    return resend(&state, key, pending.resend)
-                }
-                pending.attempts += 1
-                if pending.attempts > LXMFDelivery.maxAttempts {
-                    return fail(&state, key)
-                }
-                state.pendingDeliveries[key] = pending
-                // A stalled delivery copy hands off to the propagation node, and keeps retrying (A2).
-                let handOff = leg == .delivery && pending.attempts >= LXMFDelivery.propagationFallbackAfterAttempts
-                    ? startFallbackIfEligible(&state, hash) : .none
-                return .merge(handOff, resend(&state, key, pending.resend))
+                guard state.pendingDeliveries[key]?.awaitingPath == true else { return .none }
+                return attempt(&state, key)
 
             case let .idleDeadline(dest, linkID):
                 // Close ONLY the link this timer was armed for. A stale timer from a prior link on
@@ -2072,7 +2199,7 @@ public struct LXMFRouter {
                     if case .opportunistic = pending.resend { canTransmit = true }
                     if case .active = state.directLinks[pending.resend.destinationHash] { canTransmit = true }
                     if canTransmit {
-                        effects.append(.concatenate(.cancel(id: CancelID.retry(key)),
+                        effects.append(.concatenate(cancelTimers(key),
                                                     .send(.retryDue(messageHash: key.messageHash, leg: key.leg))))
                     } else if key.leg == .delivery {
                         // Its link is down: as `.retryDue` does, it fails if its attempts are spent,
