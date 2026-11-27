@@ -140,8 +140,9 @@ private func makeAnnouncePacket(identity: Identity, appName: String, aspects: [S
                                                      aspects: ["svc"], hops: 3, emitted: 1000)
     clientEvents.yield(.data(HDLC.frame(announceRaw)))
     await store.receive { if case .delegate(.pathLearned) = $0 { return true }; return false }
-    #expect(store.state.learned[destHash]?.interfaceID != serverIfID)
-    #expect(store.state.learned[destHash] != nil)
+    let clientIfID = try #require(store.state.tcpClients.first?.interfaceID)
+    #expect(clientIfID != serverIfID)
+    #expect(store.state.learned[destHash]?.interfaceID == clientIfID)
 
     // Drop BOTH drivers' interfaces: client first (2→1, maintenance must stay up), then the server
     // connection (1→0, the node's LAST interface → maintenance stops).
@@ -156,6 +157,37 @@ private func makeAnnouncePacket(identity: Identity, appName: String, aspects: [S
     await store.skipReceivedActions(strict: false)
     #expect(store.state.learned[destHash] != nil,
             "with all interfaces gone maintenance is stopped, so no tick sweeps the path")
+
+    await store.send(.stop)
+    await store.skipReceivedActions(strict: false)
+}
+
+/// A dropped client keeps its routes (it reconnects under its id); a client SLOT removed for good
+/// takes them, whether it was connected or had already dropped (reference `_detach_interface`,
+/// Reticulum.py:886-902, then the cull, Transport.py:1141-1144).
+@Test(arguments: [true, false]) @MainActor
+func removingATCPClientSlotTakesItsRoutes(whileConnected: Bool) async throws {
+    let (store, clientEvents, serverEvents, _, _) = makeClientPlusServer()
+    await store.send(.start)
+    clientEvents.yield(.connected)
+    serverEvents.yield(.started)
+    await store.skipReceivedActions(strict: false)
+    let clientIfID = try #require(store.state.tcpClients.first?.interfaceID)
+
+    let (announceRaw, destHash) = makeAnnouncePacket(identity: Identity(), appName: "app",
+                                                     aspects: ["svc"], hops: 3, emitted: 1000)
+    clientEvents.yield(.data(HDLC.frame(announceRaw)))
+    await store.receive { if case .delegate(.pathLearned) = $0 { return true }; return false }
+    if !whileConnected {
+        clientEvents.yield(.disconnected(reason: nil))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.interfaces[clientIfID] == nil)
+        #expect(store.state.learned[destHash] != nil, "a drop keeps the client's route")
+    }
+
+    await store.send(.removeTCPClient(clientIfID))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.learned[destHash] == nil, "a removed slot's routes go with it")
 
     await store.send(.stop)
     await store.skipReceivedActions(strict: false)

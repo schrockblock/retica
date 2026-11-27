@@ -489,6 +489,9 @@ public struct TransportEndpoint {
                     effects.append(.send(.linkPlane(.interfaceDisconnected(id))))
                     effects.append(contentsOf: maintenanceStopEffect(state, departing: id))
                 }
+                // Gone for good, unlike a drop: its routes go too, registered or not (reference
+                // `_detach_interface`, Reticulum.py:886-902; see `Transport.Action.interfaceRemoved`).
+                effects.append(.send(.transport(.interfaceRemoved(id))))
                 // Removing the element makes `forEach` cancel the slot's effects; cancellation
                 // stops the stream reader but never closes the socket, so close it here. Evict
                 // FIRST (synchronously): a slot re-added for the same host:port in the meantime

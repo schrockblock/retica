@@ -600,6 +600,15 @@ public struct Transport {
     public enum Action: Equatable {
         case interfaceConnected(InterfaceID, InterfaceProfile)
         case interfaceDisconnected(InterfaceID)
+        /// The interface is gone for good (its slot removed, not dropped to reconnect): every route
+        /// on it is removed and reported, whatever its kind, as reference `_detach_interface`
+        /// removes the interface and its spawned children from Transport (RNS 1.6.0
+        /// Reticulum.py:886-902) and the cull then takes their paths (Transport.py:1141-1144).
+        /// Send it after `.interfaceDisconnected` (which does the rest of the departure), or alone
+        /// for an id that already left. A spawned interface needs none: its routes go at its
+        /// `.interfaceDisconnected`. `TransportEndpoint.removeTCPClient` sends it; a host that drops a
+        /// radio slot sends it for the slot's id.
+        case interfaceRemoved(InterfaceID)
         /// Register a local destination. `linkCost` is the link-request stamp cost it announces when
         /// `stampDestinations` is on: nil means `NetworkStamp.defaultLinkRequestCost` (reference
         /// `LR_COST`), and a value is clamped to 0...`NetworkStamp.linkCostCap`, NaN to 0, as reference
@@ -1397,7 +1406,7 @@ public struct Transport {
             // and assigned once (see `.maintenanceTick`). The known rows stay: they are not the path
             // table.
             //
-            // The announce blobs: an expiry (`keepBlobs: false`) drops them too, as before. A cull or
+            // The announce blobs: an expiry (`expiry: true`) drops them too, as before. A cull or
             // a drop keeps them, and the seen-blob guard in `.received` adopts a copy of an announce
             // already taken for a destination with no route, reporting it as `.pathConfirmed`.
             // Reference keeps the blobs inside the path entry (RNS 1.6.0 Transport.py:2508, 2726) and
@@ -1406,8 +1415,15 @@ public struct Transport {
             // is that the host is not told the destination announced when only a hub's cache spoke
             // (`SendAfterFailureTests.aContactWhoseOnlyRouteDroppedIsNotShownAsFreshlyHeardWhenTheHubRemembersThem`).
             // A kept ring goes with its known row (`.maintenanceTick`) or the working set.
-            func removeRoutes(_ dests: [Data], keepBlobs: Bool, _ state: inout State) -> Effect<Action> {
+            //
+            // The store deletion carries the removed rows, so a save of the same row that lands after
+            // it (its `.run` started earlier but ran later) does not write the route back
+            // (`DestinationStore.removePaths`).
+            func removeRoutes(_ dests: [Data], expiry: Bool, _ state: inout State) -> Effect<Action> {
                 guard !dests.isEmpty else { return .none }
+                let removed = dests.compactMap { dest in
+                    state.learned[dest].map { DestinationStore.Record(hash: dest, learned: $0) }
+                }
                 var learned = state.learned
                 var announceCache = state.announceCache
                 for dest in dests {
@@ -1416,14 +1432,21 @@ public struct Transport {
                 }
                 state.learned = learned
                 state.announceCache = announceCache
-                if !keepBlobs {
+                if expiry {
                     var announceBlobs = state.announceBlobs
                     for dest in dests { announceBlobs[dest] = nil }
                     state.announceBlobs = announceBlobs
                 }
                 return .merge(
                     .send(.delegate(.pathsRemoved(destinationHashes: Set(dests)))),
-                    .run { [destinationStore] _ in await destinationStore.removePaths(dests) })
+                    .run { [destinationStore] _ in await destinationStore.removePaths(removed) })
+            }
+
+            // The destinations whose route leaves on `id`: one scan of the path table.
+            func routes(on id: InterfaceID, _ state: State) -> [Data] {
+                state.learned.rows(inPieces: 0, count: 256)
+                    .filter { _, entry in entry.interfaceID == id }
+                    .map(\.key)
             }
 
             // A pushed packet takes the ordinary `.received` path; only the decrypt site reads the flag.
@@ -1470,19 +1493,15 @@ public struct Transport {
 
             case let .interfaceDisconnected(id):
                 // A spawned interface (a LAN peer, an accepted connection, a BLE session) is gone for
-                // good: every route through it goes now, its blobs with it, and each removal is
-                // reported. Reference removes the interface from `Transport.interfaces` and culls its
-                // paths on the next cull pass, at most `tables_cull_interval` (5 s) later
-                // (Transport.py:345, 1014, 1141-1144); here it is done at the departure, which is
-                // never later. One scan of the path table, at a departure only. Routes on any other
-                // interface (a client that reconnects under its id, a radio) are kept, as reference
-                // keeps that interface object; see `InterfaceProfile.spawned`.
-                var culled: [Data] = []
-                if state.interfaces[id]?.spawned == true {
-                    culled = state.learned.rows(inPieces: 0, count: 256)
-                        .filter { _, entry in entry.interfaceID == id }
-                        .map(\.key)
-                }
+                // good: every route through it goes now (its blobs are kept, see `removeRoutes`), and
+                // the removals are reported. Reference removes the interface from
+                // `Transport.interfaces` and culls its paths on the next cull pass, at most
+                // `tables_cull_interval` (5 s) later (Transport.py:345, 1014, 1141-1144); here it is
+                // done at the departure, which is never later. One scan of the path table, at a
+                // departure only. Routes on any other interface (a client that reconnects under its
+                // id, a radio) are kept, as reference keeps that interface object; see
+                // `InterfaceProfile.spawned` and `.interfaceRemoved`.
+                let culled = state.interfaces[id]?.spawned == true ? routes(on: id, state) : []
                 state.interfaces[id] = nil
                 state.announceAllowedAt[id] = nil
                 state.announceQueues[id] = nil
@@ -1499,7 +1518,10 @@ public struct Transport {
                 state.interfaceConnectedAt[id] = nil
                 return .merge(.cancel(id: CancelID.announceDrain(id)),
                               .cancel(id: CancelID.ingressRelease(id)),
-                              removeRoutes(culled, keepBlobs: true, &state))
+                              removeRoutes(culled, expiry: false, &state))
+
+            case let .interfaceRemoved(id):
+                return removeRoutes(routes(on: id, state), expiry: false, &state)
 
             case let .registerLocalDestination(destination, linkCost):
                 // The cost it announces: absent means `LR_COST`, a re-registration replaces it.
@@ -2292,7 +2314,7 @@ public struct Transport {
                     }.map(\.key)
                 // Blob and cached-announce GC piggyback on path expiry; each expiry is reported
                 // (`.pathsRemoved`) and its store row deleted, as every route removal is.
-                let expiryEffect = removeRoutes(expiredPaths, keepBlobs: false, &state)
+                let expiryEffect = removeRoutes(expiredPaths, expiry: true, &state)
                 // Known destinations outlive their path; one goes only once it is pathless AND
                 // unheard for `knownDestinationExpiry` (reference `clean_known_destinations`,
                 // Identity.py:285-338 — see the constant for the divergence).
@@ -2587,7 +2609,7 @@ public struct Transport {
 
             case let .dropPath(destinationHash):
                 guard state.learned[destinationHash] != nil else { return .none }
-                return removeRoutes([destinationHash], keepBlobs: true, &state)
+                return removeRoutes([destinationHash], expiry: false, &state)
 
             case let .pathRequestStampSearchEnded(destinationHash, tag, request):
                 // Cancelled meanwhile (`.cancelPathRequestStamps`): the search no longer counts. A

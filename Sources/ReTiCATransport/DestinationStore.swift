@@ -105,12 +105,19 @@ public struct DestinationStore: Sendable {
     public var ingest: @Sendable (_ announce: AnnounceIngest) async -> Void
     /// Records whose hash sorts after `after` (nil: from the start), ascending by hash, at most `limit`.
     public var loadPage: @Sendable (_ after: Data?, _ limit: Int) async -> [Record]
-    /// Deletes the path (learned) row of each destination, leaving its known and peer rows.
-    /// `Transport` calls it when it removes a route from state (an interface's cull, an expiry, a
-    /// `.dropPath`), so a later load does not bring the removed route back. A save that arrives
-    /// after it with a path writes that path again. Must return promptly. A store that does not
-    /// implement it keeps the row until its expiry.
-    public var removePaths: @Sendable (_ hashes: [Data]) async -> Void
+    /// Deletes path (learned) rows, leaving the known and peer rows. Each record names a destination
+    /// and, in `learned`, the route `Transport` removed from state (an interface's cull or removal,
+    /// an expiry, a `.dropPath`), so a later load does not bring it back. Must return promptly.
+    ///
+    /// Order-independent against `save`: Transport's save of a route and its later removal run in
+    /// separate effects, so the save can land after the removal. The store must end without the
+    /// removed row either way, and must still take a different row saved later:
+    ///  - the stored path equals the removed row: delete it;
+    ///  - otherwise (none stored, or another row): delete the stored path only if it is older than
+    ///    the removed row, and remember the removed row; the next save whose path equals it has
+    ///    that part dropped (once), as the late save it is.
+    /// A store that does not implement it keeps the row until its expiry.
+    public var removePaths: @Sendable (_ removed: [Record]) async -> Void
 
     public init(save: @escaping @Sendable (_ records: [Record]) async -> Void,
                 load: @escaping @Sendable (_ hashes: [Data]) async -> [Record],
@@ -118,7 +125,7 @@ public struct DestinationStore: Sendable {
                 flush: @escaping @Sendable () async -> Void,
                 ingest: @escaping @Sendable (_ announce: AnnounceIngest) async -> Void,
                 loadPage: @escaping @Sendable (_ after: Data?, _ limit: Int) async -> [Record],
-                removePaths: @escaping @Sendable (_ hashes: [Data]) async -> Void = { _ in }) {
+                removePaths: @escaping @Sendable (_ removed: [Record]) async -> Void = { _ in }) {
         self.save = save
         self.load = load
         self.expire = expire
@@ -142,16 +149,33 @@ public struct DestinationStore: Sendable {
     /// never suspends and an exhaustive `TestStore` never sees its effect still running.
     public static func inMemory() -> DestinationStore {
         let table = LockIsolated<[Data: Record]>([:])
+        // Removed path rows whose save may still land (see `removePaths`). Locked inside `table`'s
+        // lock only, so the two never deadlock.
+        let removedPaths = LockIsolated<[Data: LearnedDestination]>([:])
         return DestinationStore(
             save: { records in
+                // One `withValue` per table per call: each copies the whole dictionary out and back.
+                // `removedPaths` is only touched under `table`'s lock, so it is read and written back
+                // once per call here.
                 table.withValue { table in
-                    for record in records {
+                    var removed = removedPaths.value
+                    let before = removed.count
+                    for var record in records {
+                        if let learned = record.learned, removed[record.hash] == learned {
+                            removed[record.hash] = nil
+                            record.learned = nil
+                            if record.isEmpty { continue }
+                        }
                         if var held = table[record.hash] {
                             held.absorb(record)
                             table[record.hash] = held
                         } else {
                             table[record.hash] = record
                         }
+                    }
+                    if removed.count != before {
+                        let kept = removed
+                        removedPaths.setValue(kept)
                     }
                 }
             },
@@ -192,13 +216,21 @@ public struct DestinationStore: Sendable {
                 let rest = after.map { after in sorted.filter { after.lexicographicallyPrecedes($0.hash) } } ?? sorted
                 return Array(rest.prefix(max(0, limit)))
             },
-            removePaths: { hashes in
+            removePaths: { removed in
                 table.withValue { table in
-                    for hash in hashes {
-                        guard var held = table[hash] else { continue }
-                        held.learned = nil
-                        table[hash] = held.isEmpty ? nil : held
+                    var pending = removedPaths.value
+                    for record in removed {
+                        guard let gone = record.learned else { continue }
+                        let stored = table[record.hash]?.learned
+                        if stored != gone { pending[record.hash] = gone }
+                        if let stored, stored == gone || stored.learnedAt < gone.learnedAt,
+                           var held = table[record.hash] {
+                            held.learned = nil
+                            table[record.hash] = held.isEmpty ? nil : held
+                        }
                     }
+                    let kept = pending
+                    removedPaths.setValue(kept)
                 }
             }
         )

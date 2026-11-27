@@ -57,12 +57,16 @@ public struct InterfaceProfile: Equatable, Sendable {
     /// (an AutoInterface peer, AutoInterface.py:687-703; a TCP-server connection, TCPInterface.py:454-455)
     /// and then culls every path through it within `tables_cull_interval` (Transport.py:345,
     /// 1141-1144). So Transport drops the routes on a spawned interface at its `.interfaceDisconnected`.
-    /// `AutoEndpoint`, `TCPServerEndpoint` and `BLEEndpoint` (a peer's id changes with each session,
-    /// the same shape by analogy; reference has no BLE interface) set it. A client interface or a
-    /// radio keeps it off: reference keeps that interface object while it reconnects
+    /// `AutoEndpoint`, `TCPServerEndpoint` and `BLEEndpoint` set it, forcing it on any profile they
+    /// are given. Stock RNS 1.6.0 has no BLE interface; the local BLE fork's `BLEPeerInterface` (one
+    /// per peer; here a peer's id changes with each session) calls `Transport.remove_interface` in
+    /// its teardown (`Reticulum/RNS/Interfaces/BLEInterface.py:327-336`), the same shape. A client
+    /// interface or a radio keeps it off: reference keeps that interface object while it reconnects
     /// (TCPInterface.py:431-433 reconnects an initiator and never removes it), so its paths survive
     /// a drop, and here a route on it is kept, stranded, until its id returns or a live announce
-    /// re-homes it (see `Transport.State.reachableLearned`).
+    /// re-homes it (see `Transport.State.reachableLearned`). Such an interface removed for good
+    /// (reference `_detach_interface`, Reticulum.py:886-902, removes it and its spawned children)
+    /// is culled by `Transport.Action.interfaceRemoved`.
     public var spawned: Bool = false
 
     public init(name: String, bitrate: Int, mode: InterfaceMode = .full,

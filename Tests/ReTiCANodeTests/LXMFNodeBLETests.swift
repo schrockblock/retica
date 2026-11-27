@@ -191,22 +191,8 @@ private func teardown(_ store: TestStore<LXMFNode.State, LXMFNode.Action>) async
 /// interface A, A disconnects (its route is culled with it, as reference culls it), message sent
 /// (no path, so a path is requested at once and the message waits), peer returns as interface B
 /// with a genuinely different InterfaceID (new HELLO token), B announces, path re-learned on B,
-/// and the waiting message opens a link on B. (Phases 2-3 rewritten 2026-11-26; the paragraphs
-/// below describe the stale-path bounce they used to pin, which `BLEEndpointLinkTests` and the
-/// gate's own tests still cover for interfaces that are not spawned.)
-///
-/// Budget assertion: `establishAttempts[dest] == 1` after the .pathStale bounce. ONE attempt is
-/// correct and is the whole point — the first `establish` legitimately charges it while
-/// `knownPaths` still holds the dest (that is the call that emits the `requestLink` which the gate
-/// then rejects); the park that follows is free, because only the `knownPaths.contains` branch of
-/// `establish` increments and the `.awaitingPath` branch never does. So the assertion pins "the
-/// stale binding costs exactly one attempt, not the whole budget" — the pre-fix cascade reached
-/// `maxAttempts` here.
-///
-/// It is NOT an ordering catcher: under a clear/close reversal this value is still 1. The ordering
-/// discriminator lives in `stalePathLinkFailureRequestsAPathInsteadOfRetryingTheLink`, where no
-/// attempt is charged at all because the failure is injected directly rather than following a
-/// genuine `requestLink`.
+/// and the waiting message opens a link on B. (Phases 2-3 rewritten 2026-11-26: they used to pin a
+/// stale-path bounce off a route that outlived its interface, which reference does not have.)
 ///
 /// Harness extension: added `peerTokenB`, `channel2`, `handle2` file-level constants and a
 /// parameterized `bringPeerOnlineWith` helper (the original `bringPeerOnline` now delegates to it).

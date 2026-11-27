@@ -41,6 +41,24 @@ private func hubCopy(of original: Data, asPathResponse: Bool) -> Data {
     return try! p.packed()
 }
 
+/// Holds every save until `open()` (the removal ran), and records whether one had to wait.
+private actor SaveGate {
+    private var isOpen = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private(set) var saveWaited = false
+    func wait() async {
+        guard !isOpen else { return }
+        saveWaited = true
+        await withCheckedContinuation { waiting.append($0) }
+    }
+    func open() {
+        isOpen = true
+        let resumed = waiting
+        waiting = []
+        for continuation in resumed { continuation.resume() }
+    }
+}
+
 /// Transport, with every `.pathsRemoved` it reports written to `removed`, one element per report.
 @MainActor
 private func makeTransport(_ removed: LockIsolated<[Set<Data>]>, now: LockIsolated<Date>,
@@ -63,9 +81,10 @@ private func makeTransport(_ removed: LockIsolated<[Set<Data>]>, now: LockIsolat
 
 @MainActor @Suite struct TransportRouteCullTests {
 
-    /// A route learned on a LAN peer, then the peer is evicted: within 5 s no route, no blobs, no
-    /// cached announce, and no path row in the store.
-    @Test func aRouteOnADisconnectedInterfaceIsGoneWithinFiveSeconds() async {
+    /// Routes learned on a LAN peer, then the peer is evicted: at the departure itself (no time
+    /// passes; reference allows up to 5 s) no route and no cached announce, no path row in the
+    /// store, and one report for both. The blobs are kept (see `aCulledRoutesBlobsGoWithItsKnownRow`).
+    @Test func aRouteOnADepartedLANPeerIsGoneAtTheDeparture() async {
         let removed = LockIsolated<[Set<Data>]>([])
         let now = LockIsolated(t0)
         let destinationStore = DestinationStore.inMemory()
@@ -83,7 +102,7 @@ private func makeTransport(_ removed: LockIsolated<[Set<Data>]>, now: LockIsolat
         #expect(await destinationStore.load([dest]).first?.learned != nil)
 
         await store.send(.interfaceDisconnected(lan))
-        now.setValue(t0 + 5)
+        #expect(store.state.learned[dest] == nil, "gone in the reduce of the departure")
         await store.finish()
 
         // Both routes on the peer go, reported together.
@@ -206,6 +225,69 @@ private func makeTransport(_ removed: LockIsolated<[Set<Data>]>, now: LockIsolat
         await store.send(.maintenanceTick)
         #expect(store.state.knownDestinations[dest] == nil)
         #expect(store.state.announceBlobs[dest] == nil)
+    }
+
+    /// A route learned and culled at once: Transport's save of the route and its removal run in
+    /// separate effects, and here the save is held until the removal has run, the order the
+    /// scheduler may pick. The store still ends without the row, and a later, different route
+    /// (the hub's copy) is stored.
+    @Test func aRouteLearnedAndCulledAtOnceLeavesNoRowEvenWhenItsSaveLandsLast() async {
+        let removed = LockIsolated<[Set<Data>]>([])
+        let now = LockIsolated(t0)
+        let inner = DestinationStore.inMemory()
+        let removalRan = SaveGate()
+        let gated = DestinationStore(
+            save: { records in
+                await removalRan.wait()
+                await inner.save(records)
+            },
+            load: inner.load, expire: inner.expire, flush: inner.flush,
+            ingest: inner.ingest, loadPage: inner.loadPage,
+            removePaths: { records in
+                await inner.removePaths(records)
+                await removalRan.open()
+            })
+        let store = makeTransport(removed, now: now, store: gated)
+        let (raw, dest) = announce(Identity())
+        await store.send(.interfaceConnected(lan, .auto))
+        await store.send(.interfaceConnected(hub, .tcpClient))
+        await store.send(.received(lan, raw))
+        await store.send(.interfaceDisconnected(lan))
+        await store.finish()
+
+        #expect(removed.value == [[dest]])
+        #expect(await removalRan.saveWaited, "the save really landed after the removal")
+        #expect(await inner.load([dest]).first?.learned == nil, "the late save did not write the route back")
+
+        await store.send(.received(hub, hubCopy(of: raw, asPathResponse: true)))
+        await store.finish()
+        #expect(await inner.load([dest]).first?.learned?.interfaceID == hub, "a later route is stored")
+    }
+
+    /// An interface removed for good (a TCP-client slot dropped, a radio slot removed) takes its
+    /// routes, whatever its kind: reference `_detach_interface` removes it from Transport
+    /// (Reticulum.py:886-902) and the cull takes its paths. Before that, its drop kept them.
+    @Test func anInterfaceRemovedForGoodTakesItsRoutes() async {
+        let removed = LockIsolated<[Set<Data>]>([])
+        let now = LockIsolated(t0)
+        let destinationStore = DestinationStore.inMemory()
+        let store = makeTransport(removed, now: now, store: destinationStore)
+        let (onHub, hubDest) = announce(Identity())
+        let (onLAN, lanDest) = announce(Identity())
+        await store.send(.interfaceConnected(hub, .tcpClient))
+        await store.send(.interfaceConnected(lan, .auto))
+        await store.send(.received(hub, onHub))
+        await store.send(.received(lan, onLAN))
+        await store.send(.interfaceDisconnected(hub))
+        await store.finish()
+        #expect(store.state.learned[hubDest] != nil, "a client's drop keeps its route")
+
+        await store.send(.interfaceRemoved(hub))
+        await store.finish()
+        #expect(removed.value == [[hubDest]])
+        #expect(store.state.learned[hubDest] == nil)
+        #expect(await destinationStore.load([hubDest]).first?.learned == nil)
+        #expect(store.state.learned[lanDest]?.interfaceID == lan, "only the removed interface's routes go")
     }
 
     /// The guard: a departure takes only the routes on the interface that went. A route on another

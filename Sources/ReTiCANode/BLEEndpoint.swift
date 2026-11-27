@@ -42,7 +42,9 @@ public struct BLEEndpoint {
             self.ble = BLEInterface.State(localIdentity: localIdentity, maxPeers: maxPeers,
                                           l2capEnabled: l2capEnabled)
             // A peer's id is its session's, so an id that went never returns: a spawned interface,
-            // whose routes go with it (`InterfaceProfile.spawned`).
+            // whose routes go with it (`InterfaceProfile.spawned`), as the BLE fork's
+            // `BLEPeerInterface.teardown` removes the peer from Transport
+            // (`Reticulum/RNS/Interfaces/BLEInterface.py:327-336`).
             var profile = profile
             profile.spawned = true
             self.profile = profile
