@@ -221,5 +221,55 @@ struct TCPListenerLiveTests {
             return
         }
     }
+
+    // 5. Cancelling the consumer of the listen stream (what TCA's `.cancel` does to the listen
+    //    effect) must release the port: a new dial is refused. Without `onTermination` the
+    //    NWListener stays bound and accepting.
+    @Test func cancellingTheListenTaskClosesThePort() async throws {
+        let (port, listener, events) = try await startedListener()
+        defer { Task { await listener.stop() } }
+
+        // Positive control: the port accepts while the stream is consumed.
+        let control = TCPConnection.liveValue
+        let controlEvents = control.open("127.0.0.1", port)
+        #expect(await nextClient(controlEvents) == .connected)
+        await control.close()
+
+        let consumer = Task { for await _ in events {} }
+        consumer.cancel()
+        await consumer.value
+        try await Task.sleep(for: .milliseconds(300))
+
+        let client = TCPConnection.liveValue
+        defer { Task { await client.close() } }
+        let clientEvents = client.open("127.0.0.1", port)
+        let first = await nextClient(clientEvents)
+        #expect(first != .connected, "port still accepting after the listen task was cancelled")
+    }
+
+    // 6. A second `listen` without a `stop` replaces the session; the old session's accepted
+    //    connections are cancelled, so each must be reported `.closed` (on the new stream, the
+    //    only one anybody still consumes) or the endpoint keeps a ghost interface for it.
+    @Test func restartWithoutStopReportsOldConnectionsClosed() async throws {
+        let (port, listener, events) = try await startedListener()
+        defer { Task { await listener.stop() } }
+
+        let client = TCPConnection.liveValue
+        defer { Task { await client.close() } }
+        let clientEvents = client.open("127.0.0.1", port)
+        #expect(await nextClient(clientEvents) == .connected)
+        let id = try #require(await awaitAccepted(events), "listener never reported .accepted")
+
+        let port2 = try await freePort()
+        let events2 = listener.listen(port2)
+
+        var sawClosed = false
+        for _ in 0..<4 {
+            let ev = await next(events2)
+            if case let .closed(closedID, _) = ev, closedID == id { sawClosed = true; break }
+            if ev == nil { break }
+        }
+        #expect(sawClosed, "old session's connection was never reported .closed")
+    }
 }
 #endif

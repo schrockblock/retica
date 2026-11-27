@@ -66,7 +66,16 @@ extension TCPListener: DependencyKey {
         return TCPListener(
             listen: { port in
                 AsyncStream { continuation in
-                    Task { await actor.start(port: port, continuation: continuation) }
+                    // Cancelling the consumer (TCA `.cancel` of the listen effect) must release
+                    // the port. The token stops a SUPERSEDED stream's termination from tearing
+                    // down the session that replaced it; the flag covers a termination that
+                    // lands before `start` has run.
+                    let session = ListenSession()
+                    continuation.onTermination = { _ in
+                        session.terminate()
+                        Task { await actor.terminate(session) }
+                    }
+                    Task { await actor.start(port: port, continuation: continuation, session: session) }
                 }
             },
             send: { conn, data in await actor.send(conn, data) },
@@ -103,7 +112,15 @@ extension DependencyValues {
 /// remove the entry, so a stale callback finds no connection and does nothing beyond a final
 /// `.closed`. We additionally guard the listener continuation with a generation so a superseded
 /// `NWListener` (from a second `start`) cannot yield into the current stream.
+private final class ListenSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private var terminated = false
+    var isTerminated: Bool { lock.lock(); defer { lock.unlock() }; return terminated }
+    func terminate() { lock.lock(); terminated = true; lock.unlock() }
+}
+
 private actor NWListenerActor {
+    private var currentSession: ListenSession?
     private var listener: NWListener?
     private var continuation: AsyncStream<TCPListenerEvent>.Continuation?
     private var connections: [TCPConnID: NWConnection] = [:]
@@ -111,14 +128,33 @@ private actor NWListenerActor {
     /// Distinguishes the current listener session from a superseded one.
     private var generation: UInt64 = 0
 
-    func start(port: UInt16, continuation: AsyncStream<TCPListenerEvent>.Continuation) {
+    /// The consumer of `session`'s stream went away: stop, but only if that session is still the
+    /// current one (a restart replaces it, and its old stream's termination must not kill the new).
+    func terminate(_ session: ListenSession) {
+        guard currentSession === session else { return }
+        stop()
+    }
+
+    func start(
+        port: UInt16,
+        continuation: AsyncStream<TCPListenerEvent>.Continuation,
+        session: ListenSession
+    ) {
+        // Cancelled before we ever ran: never bind.
+        if session.isTerminated { return }
         generation &+= 1
         let gen = generation
         // Tear down any prior listener/stream so a reused actor never leaks a continuation.
+        currentSession = session
         self.continuation?.finish()
         self.listener?.cancel()
+        self.listener = nil
+        // The old stream's consumer is gone (a restart cancels it), so report each dropped
+        // connection closed on the NEW stream; otherwise the endpoint keeps a ghost interface.
+        let dropped = connections.keys.sorted { $0.rawValue < $1.rawValue }
         for conn in connections.values { conn.cancel() }
         connections.removeAll()
+        for id in dropped { continuation.yield(.closed(id, reason: nil)) }
         self.continuation = continuation
 
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
@@ -223,6 +259,7 @@ private actor NWListenerActor {
         connections.removeAll()
         listener?.cancel()
         listener = nil
+        currentSession = nil
         continuation?.finish()
         continuation = nil
     }
