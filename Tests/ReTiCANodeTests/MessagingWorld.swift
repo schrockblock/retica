@@ -1399,7 +1399,14 @@ final class Messenger {
             var fullAnnounceOf: Data?
             var requested: Data?
             var tag: Data?
+            /// A path request the router asked for as a rediscovery (`.rediscoverPath`: reference's
+            /// direct `RNS.Transport.request_path`, LXMRouter.py:3133), not through its debounced
+            /// `request_path`.
+            var rediscovery = false
         }
+        /// Whether the router's most recent path delegate was a rediscovery: the Transport request
+        /// it leads to is reduced right after it (`LXMFNode`, `.rediscoverPath` / `.requestPath`).
+        let lastPathAskWasRediscovery = LockIsolated(false)
 
         func sampleAttempts(_ pending: [LXMFRouter.DeliveryKey: LXMFRouter.PendingDelivery]) {
             var seen: [Data: Int] = [:]
@@ -1446,6 +1453,10 @@ final class Messenger {
             case let .endpoint(.transport(.interfaceDisconnected(id))):
                 interfaceChanges.withValue { $0.append((id, false)) }
                 downs.withValue { $0[id, default: 0] += 1 }
+            case .router(.delegate(.rediscoverPath)):
+                lastPathAskWasRediscovery.setValue(true)
+            case .router(.delegate(.requestPath)):
+                lastPathAskWasRediscovery.setValue(false)
             case let .endpoint(.delegate(.ratchetsChanged(_, ring))):
                 ratchetRing.setValue(ring)
             case let .endpoint(.transport(.delegate(.transmit(id, raw)))):
@@ -1457,8 +1468,10 @@ final class Messenger {
                     let payload = packet.payload
                     let tag = payload.count == Transport.pathRequestLegacyLength
                         ? Data(payload.dropFirst(16).prefix(16)) : Data(payload.dropFirst(32).prefix(16))
+                    let rediscovery = lastPathAskWasRediscovery.value
                     controlOut.withValue {
-                        $0.append(ControlPacket(interface: id, requested: Data(payload.prefix(16)), tag: tag))
+                        $0.append(ControlPacket(interface: id, requested: Data(payload.prefix(16)), tag: tag,
+                                                rediscovery: rediscovery))
                     }
                 }
             default:
@@ -1549,6 +1562,18 @@ final class Messenger {
     /// `mark`: one request on three interfaces counts once (reference debounces requests, not copies).
     func pathRequestsSent(for destination: Data, since mark: Int) -> Int {
         Set(journal.controlOut.value.dropFirst(mark).filter { $0.requested == destination }.compactMap(\.tag)).count
+    }
+
+    /// The distinct path requests (by tag) for `destination` after `mark`, in the order first sent,
+    /// each with whether the router asked for it as a rediscovery (`ControlPacket.rediscovery`).
+    func pathRequestKinds(for destination: Data, since mark: Int) -> [Bool] {
+        var seen: Set<Data> = []
+        var kinds: [Bool] = []
+        for entry in journal.controlOut.value.dropFirst(mark) where entry.requested == destination {
+            guard let tag = entry.tag, seen.insert(tag).inserted else { continue }
+            kinds.append(entry.rediscovery)
+        }
+        return kinds
     }
 
     /// The announces and path requests after `mark`, one line each (for diagnosing a run).

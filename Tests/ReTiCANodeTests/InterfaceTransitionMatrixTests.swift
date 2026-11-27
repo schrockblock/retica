@@ -99,7 +99,9 @@ import Foundation
 // the medium, a bound (`burstBound`), and two request guards WITHOUT the no-fault count: requests ≤
 // ⌈took/window⌉ + 1, and consecutive requests at least one window apart (`spacing`: the count
 // admits three requests in one second whenever took is over two windows; reference's rule is per
-// window, LXMRouter.py:1986-1999 and :3129). The window is `referenceDebounce`; where it is 60 s (a
+// window, LXMRouter.py:1986-1999 and :3129; a pair whose later request is a rediscovery is held to
+// `path_request_wait()`, `referencePathWait`, since reference's rediscovery bypasses the debounce,
+// :3133, gated by :2001-2005; fix round 3). The window is `referenceDebounce`; where it is 60 s (a
 // radio under 2000 bit/s online) or 8.6 s (RNode) and the library's flat 7 s exceeds it, the clause
 // is IS-24. With no debounce (mutation M5) 148 of the 219 passing burst cells fail.
 //
@@ -1206,7 +1208,10 @@ enum TransitionKnownIssues {
         uses 60 s while an interface under 2000 bit/s is online (LXMRouter.py:41-42, :1981-1988) and else \
         max(7, medium_path_timeout) (:1978-1979; RNS Transport.py:3550-3553). Counted against that per-cell \
         window, cells with a Meshtastic or MeshCore interface (or an RNode's 8.6 s window) exceed it. Burst \
-        cells (several copies at once) show it as requests 12-32 s apart where reference's window is 60 s.
+        cells (several copies at once) show it in their spacing: a debounced request (a link's park, a pathless \
+        try) less than 60 s after the last one, where reference's `request_path` would not ask. A rediscovery is \
+        held to the shorter `path_request_wait()` (about 46 s on LongFast, 23 s on MeshCore; LXMRouter.py:3133, \
+        gated by :2001-2005), as reference's direct `RNS.Transport.request_path` is.
         """
 }
 
@@ -1414,6 +1419,19 @@ enum TransitionScenario {
         if [.take, .senderComesBack, .senderFlapping].contains(cell.transition) { media.remove(cell.first) }
         let lowest = media.map(bitrate).min() ?? InterfaceProfile.tcp.bitrate
         if lowest < 2000 { return 60 }
+        return referencePathWait(cell)
+    }
+
+    /// Reference's `path_request_wait()` for this cell (LXMRouter.py:1978-1979): max(7,
+    /// `medium_path_timeout`) = max(7, 2·MTU·8/lowest + 6) (RNS Transport.py:3550-3553), over the same
+    /// interfaces as `referenceDebounce`. It is the window of `path_request_pending` (:2001-2005), the
+    /// only gate on a rediscovery, which calls `RNS.Transport.request_path` directly (:3129-3134), not
+    /// the debounced `request_path`: about 46 s on LongFast, 23 s on MeshCore.
+    static func referencePathWait(_ cell: TransitionCell) -> Double {
+        var media: Set<Medium> = [cell.first, cell.second]
+        if let node = nodeMedium(cell) { media.insert(node) }
+        if [.take, .senderComesBack, .senderFlapping].contains(cell.transition) { media.remove(cell.first) }
+        let lowest = media.map(bitrate).min() ?? InterfaceProfile.tcp.bitrate
         return max(7, 2 * Double(Packet.mtu * 8) / Double(lowest) + 6)
     }
 
@@ -1846,7 +1864,7 @@ enum TransitionScenario {
         // each time is read to within the step).
         var requestTimes: [Duration] = []
         let decided = await wait(world, upTo: waitCap, step: step, fineFor: Int(bound) + step + 2, until: {
-            let sent = alice.pathRequestsSent(for: bob.address, since: control)
+            let sent = alice.pathRequestKinds(for: bob.address, since: control).count
             while requestTimes.count < sent { requestTimes.append(world.elapsed) }
             let all = hashes.allSatisfy { hash in
                 let outcomes = alice.outcomes(of: hash)
@@ -1906,14 +1924,19 @@ enum TransitionScenario {
                   "path requests for bob \(requests) ≤ ⌈\(String(format: "%.1f", took))/\(String(format: "%.1f", debounce))⌉ + 1 = \(allowed) (reference's debounce: one per window, however many copies ask; no no-fault allowance)")
         }
         // The count above admits a bunch: three requests in the same second pass it whenever took
-        // is over 2 windows (a 20 s recovery on TCP allows 4). Reference's rule is per window
-        // (`request_path` asks only when the last request is a window old, LXMRouter.py:1986-1999;
-        // the rediscovery records its time too, :3129), so consecutive requests are at least one
-        // window apart. Times are read to within the step.
+        // is over 2 windows (a 20 s recovery on TCP allows 4). Reference's rule is per window, and
+        // the window depends on the later request of a pair: a debounced `request_path` asks only
+        // when the last request is `referenceDebounce` old (LXMRouter.py:1986-1999); a rediscovery
+        // calls `RNS.Transport.request_path` directly (:3133), gated only by `path_request_pending`,
+        // whose window is `path_request_wait()` (:2001-2005, :1978-1979; `referencePathWait`). Both
+        // record their time (:1995, :3129). Times are read to within the step.
+        let kinds = alice.pathRequestKinds(for: bob.address, since: control)
+        let pathWait = referencePathWait(burst.cell(.tiny))
         let gaps = zip(requestTimes.dropFirst(), requestTimes).map { seconds($0 - $1) }
-        let tightest = gaps.min()
-        check((tightest ?? .infinity) + resolution >= debounce, .spacing, name,
-              "request spacing: consecutive path requests for bob at least \(String(format: "%.1f", debounce)) s apart (reference's window): gaps \(gaps.map { String(format: "%.0f", $0) }) s, at \(requestTimes.map { String(format: "%.0f", seconds($0 - start)) }) s")
+        let required = gaps.indices.map { i in kinds.indices.contains(i + 1) && kinds[i + 1] ? pathWait : debounce }
+        let spaced = zip(gaps, required).allSatisfy { $0 + resolution >= $1 }
+        check(spaced, .spacing, name,
+              "request spacing: consecutive path requests for bob at least a reference window apart (\(String(format: "%.1f", debounce)) s, or \(String(format: "%.1f", pathWait)) s before a rediscovery): gaps \(gaps.map { String(format: "%.0f", $0) }) s against \(required.map { String(format: "%.0f", $0) }) s, at \(requestTimes.map { String(format: "%.0f", seconds($0 - start)) }) s, rediscovery \(kinds)")
         await world.shutDown()
     }
 
