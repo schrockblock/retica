@@ -322,13 +322,11 @@ public struct LXMFNode {
             }
         }
 
-        /// Write `deliveryTransferLimitKB` into the link plane for our delivery destination and for
-        /// the links we open (the backchannel, see `LinkPlane.State.initiatorResourceLimit`).
+        /// Write `deliveryTransferLimitKB` into the link plane for our delivery destination. The
+        /// links we open get it only when LXMF opens a direct delivery link (`requestLink`).
         mutating func applyDeliveryLimit() {
             let delivery = LXMessage.deliveryHash(identityHash: identity.hash)
-            let bytes = LXMFNode.bytes(kilobytes: deliveryTransferLimitKB)
-            endpoint.linkPlane.incomingResourceLimits[delivery] = bytes
-            endpoint.linkPlane.initiatorResourceLimit = bytes
+            endpoint.linkPlane.incomingResourceLimits[delivery] = LXMFNode.bytes(kilobytes: deliveryTransferLimitKB)
         }
 
         /// Hashes of messages whose delivery-stamp search is currently in flight, oldest first.
@@ -2379,6 +2377,15 @@ public struct LXMFNode {
             // --- Direct-over-link: router delegates → endpoint actions ---
             case let .router(.delegate(.requestLink(dest))):
                 state.linkRequestedAt[dest] = date.now
+                // A direct link to an `lxmf.delivery` destination is a delivery link in reference once
+                // it has delivered (backchannel, LXMRouter.py:3069-3081 → `delivery_link_established`):
+                // a plain Resource back over it is held to our delivery limit. Any other link we open
+                // (the propagation node's, an app's own) stays unlimited.
+                if let identity = state.endpoint.recall(destinationHash: dest),
+                   LXMessage.deliveryHash(identityHash: identity.hash) == dest {
+                    state.endpoint.linkPlane.initiatorResourceLimits[dest] =
+                        LXMFNode.bytes(kilobytes: state.deliveryTransferLimitKB)
+                }
                 return .send(.endpoint(.openLink(destinationHash: dest)))
 
             case let .router(.delegate(.rediscoverPath(dest))):
