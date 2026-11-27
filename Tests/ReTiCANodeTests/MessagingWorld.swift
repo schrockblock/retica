@@ -84,6 +84,15 @@ import ComposableArchitecture
 // MeshCore (their pacing is the interface's, which covers it). The RNode airtime is bitrate-only
 // (no preamble or header symbols).
 //
+// Push: what the relay wrote for a client it could not reach is what the push hub would push
+// (`pushedPackets`). `extensionProves` stands for the phone's notification service extension, which
+// proves a pushed DATA packet before the app runs; the proof reaches the relay on its slot for the
+// client and is forwarded by the relay's own Transport. Not modelled: the extension's time budget
+// and key access, a proof lost on the way to the hub, a packet the extension cannot decrypt. A test
+// that hands pushed packets to the app without calling it models a phone with no extension (and
+// `foreground(injecting:)` hands them in while the hub slot is still connecting, so a proof the
+// app makes then is dropped).
+//
 // Restarts: `relaunch(_:restoring:)` ends a client's process and starts a new one with the same
 // identity, handing back whatever the test chooses of what the host had saved. A relaunched node
 // keeps its radio ids, BLE token and listener (they are derived from its name).
@@ -1143,8 +1152,11 @@ final class MessagingWorld {
             }
             // The host's reaction to an interface coming up (AppFeature `.interfaceConnected`). The
             // first connect, before delivery is registered, registers instead (`comeOnline`).
+            // `T8_SILENT_HOST` set (harness mutation) makes every host silent, as
+            // `announcesOnReconnect: false` does for one.
             let connected = node.takeConnectedInterfaces()
-            guard node.announcesOnReconnect, node.port.online,
+            guard node.announcesOnReconnect, ProcessInfo.processInfo.environment["T8_SILENT_HOST"] == nil,
+                  node.port.online,
                   node.store.state.deliveryDestinationHash != nil else { continue }
             for id in connected {
                 await node.store.send(.announceDeliveryOnInterface(id))
@@ -1381,6 +1393,27 @@ final class Messenger {
         /// Every interface that came up, and went down, with how many times.
         let ups = LockIsolated<[InterfaceID: Int]>([:])
         let downs = LockIsolated<[InterfaceID: Int]>([:])
+        /// Every announce and path request this client's Transport handed an interface, in order,
+        /// one entry per interface (`Messenger.controlMark`).
+        let controlOut = LockIsolated<[ControlPacket]>([])
+        /// Every PROOF packet that reached this client's Transport (context, destination, interface).
+        let proofsIn = LockIsolated<[String]>([])
+
+        /// An announce (`fullAnnounceOf`: its destination, when not a path response) or a path request
+        /// (`requested` and `tag`) handed to `interface`.
+        struct ControlPacket: Sendable {
+            var interface: InterfaceID
+            var fullAnnounceOf: Data?
+            var requested: Data?
+            var tag: Data?
+            /// A path request the router asked for as a rediscovery (`.rediscoverPath`: reference's
+            /// direct `RNS.Transport.request_path`, LXMRouter.py:3133), not through its debounced
+            /// `request_path`.
+            var rediscovery = false
+        }
+        /// Whether the router's most recent path delegate was a rediscovery: the Transport request
+        /// it leads to is reduced right after it (`LXMFNode`, `.rediscoverPath` / `.requestPath`).
+        let lastPathAskWasRediscovery = LockIsolated(false)
 
         func sampleAttempts(_ pending: [LXMFRouter.DeliveryKey: LXMFRouter.PendingDelivery]) {
             var seen: [Data: Int] = [:]
@@ -1407,6 +1440,10 @@ final class Messenger {
         func record(_ action: LXMFNode.Action) {
             switch action {
             case let .endpoint(.transport(.received(id, raw))):
+                if let packet = Packet(raw: raw), packet.packetType == .proof {
+                    let line = "\(packet.context) \(packet.destinationHash.prefix(4).hexString) on \(id.rawValue)"
+                    proofsIn.withValue { $0.append(line) }
+                }
                 if let packet = Packet(raw: raw), packet.packetType == .data || packet.packetType == .linkRequest {
                     let destination = packet.destinationHash
                     arrivals.withValue { $0.append((destination, id)) }
@@ -1435,8 +1472,27 @@ final class Messenger {
             case let .endpoint(.transport(.interfaceDisconnected(id))):
                 interfaceChanges.withValue { $0.append((id, false)) }
                 downs.withValue { $0[id, default: 0] += 1 }
+            case .router(.delegate(.rediscoverPath)):
+                lastPathAskWasRediscovery.setValue(true)
+            case .router(.delegate(.requestPath)):
+                lastPathAskWasRediscovery.setValue(false)
             case let .endpoint(.delegate(.ratchetsChanged(_, ring))):
                 ratchetRing.setValue(ring)
+            case let .endpoint(.transport(.delegate(.transmit(id, raw)))):
+                guard let packet = Packet(raw: raw) else { break }
+                if packet.packetType == .announce {
+                    let full = packet.context != .pathResponse ? packet.destinationHash : nil
+                    controlOut.withValue { $0.append(ControlPacket(interface: id, fullAnnounceOf: full)) }
+                } else if packet.destinationHash == Transport.pathRequestDestinationHash {
+                    let payload = packet.payload
+                    let tag = payload.count == Transport.pathRequestLegacyLength
+                        ? Data(payload.dropFirst(16).prefix(16)) : Data(payload.dropFirst(32).prefix(16))
+                    let rediscovery = lastPathAskWasRediscovery.value
+                    controlOut.withValue {
+                        $0.append(ControlPacket(interface: id, requested: Data(payload.prefix(16)), tag: tag,
+                                                rediscovery: rediscovery))
+                    }
+                }
             default:
                 break
             }
@@ -1510,6 +1566,49 @@ final class Messenger {
         if let listener = port.dialsListener, raw == "tcp:\(listener)" { return .tcpServer }
         return nil
     }
+
+    /// How many announces and path requests this client's Transport has handed an interface so far:
+    /// a mark for `fullAnnouncesSent(since:)` and `pathRequestsSent(for:since:)`.
+    var controlMark: Int { journal.controlOut.value.count }
+
+    /// Full announces (context NONE) of this client's delivery destination its Transport handed an
+    /// interface after `mark`, one per interface it went on (whatever the medium).
+    func fullAnnouncesSent(since mark: Int) -> Int {
+        journal.controlOut.value.dropFirst(mark).filter { $0.fullAnnounceOf == address }.count
+    }
+
+    /// Distinct path requests (by their tag) for `destination` this client's Transport sent after
+    /// `mark`: one request on three interfaces counts once (reference debounces requests, not copies).
+    func pathRequestsSent(for destination: Data, since mark: Int) -> Int {
+        Set(journal.controlOut.value.dropFirst(mark).filter { $0.requested == destination }.compactMap(\.tag)).count
+    }
+
+    /// The distinct path requests (by tag) for `destination` after `mark`, in the order first sent,
+    /// each with whether the router asked for it as a rediscovery (`ControlPacket.rediscovery`).
+    func pathRequestKinds(for destination: Data, since mark: Int) -> [Bool] {
+        var seen: Set<Data> = []
+        var kinds: [Bool] = []
+        for entry in journal.controlOut.value.dropFirst(mark) where entry.requested == destination {
+            guard let tag = entry.tag, seen.insert(tag).inserted else { continue }
+            kinds.append(entry.rediscovery)
+        }
+        return kinds
+    }
+
+    /// The announces and path requests after `mark`, one line each (for diagnosing a run).
+    func controlLog(since mark: Int) -> [String] {
+        journal.controlOut.value.dropFirst(mark).map { entry in
+            if let dest = entry.fullAnnounceOf { return "full announce \(dest.prefix(4).hexString) on \(entry.interface.rawValue)" }
+            if let requested = entry.requested { return "path request \(requested.prefix(4).hexString) on \(entry.interface.rawValue)" }
+            return "quiet announce on \(entry.interface.rawValue)"
+        }
+    }
+
+    /// Every PROOF packet that reached this client's Transport, one line each (for diagnosing a run).
+    var proofsReceived: [String] { journal.proofsIn.value }
+
+    /// How many times any interface of this client came up, so far.
+    var interfaceUps: Int { journal.ups.value.values.reduce(0, +) }
 
     /// How many times the interface `id` came up, and went down, at this client so far.
     func timesConnected(_ id: InterfaceID) -> Int { journal.ups.value[id] ?? 0 }
@@ -2225,6 +2324,38 @@ extension MessagingWorld {
             guard let packet = Packet(raw: $0), packet.destinationHash == client.address else { return false }
             return packet.packetType == .data || (includingLinkRequests && packet.packetType == .linkRequest)
         }
+    }
+
+    /// The push notification service extension of `client`'s phone proves what was pushed to it, before
+    /// the app runs, and the push hub routes each proof back through the client's dormant interface
+    /// (ReTiCAMsgrCore AppFeature.swift:1698-1708; rns_push/interface.py:283-297, read): for every DATA
+    /// packet in `packets` addressed to the client, a packet proof (the packet hash signed with the
+    /// client's identity, as `Transport.proveSingle` builds it) arrives at its relay on the relay's
+    /// slot for it, and the relay forwards it as Transport does (its reverse table). Returns how
+    /// many proofs were handed in. `T8_NO_EXTENSION_PROOF` set (harness mutation) proves nothing.
+    ///
+    /// What this does not model: the extension's own constraints (time budget, the keys it can read),
+    /// a proof that the extension makes but that never reaches the hub, and a ratchet the extension
+    /// cannot decrypt with: every DATA packet for the client is proved, decryptable or not.
+    @discardableResult
+    func extensionProves(_ client: Messenger, _ packets: [Data]) async -> Int {
+        guard ProcessInfo.processInfo.environment["T8_NO_EXTENSION_PROOF"] == nil,
+              let relay = relays.first(where: { $0.name == client.port.uplinkTo }) else { return 0 }
+        var proved = 0
+        for raw in packets {
+            guard let packet = Packet(raw: raw), packet.packetType == .data,
+                  packet.destinationHash == client.address else { continue }
+            let hash = packet.packetHash
+            let proof = Packet(headerType: .header1, packetType: .proof, transportType: .broadcast,
+                               destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                               destinationHash: Data(hash.prefix(Packet.addressLength)),
+                               transportId: nil, payload: client.identity.sign(hash))
+            guard let proofRaw = try? proof.packed() else { continue }
+            await relay.store.send(.transport(.received(client.slotAtRelay, proofRaw)))
+            proved += 1
+        }
+        await settle()
+        return proved
     }
 
     /// End `old`'s process and start a new one that restores `saved` but whose socket is NOT
