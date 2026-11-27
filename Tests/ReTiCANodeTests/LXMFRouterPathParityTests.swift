@@ -284,4 +284,27 @@ private final class Harness {
         await h.store.send(.delivered(messageHash: h.second.hash, leg: .delivery))
         await h.finish()
     }
+
+    /// A copy that comes due while held and has no path asks for it at the release, even within the
+    /// path request wait of a request made before the hold: that request may have died with the
+    /// socket the hold stood for (the parks' release forces theirs for the same reason).
+    @Test func aHoldReleaseAsksForAPathARequestBeforeTheHoldMayHaveLost() async {
+        let h = Harness(pathKnown: true)
+        await h.send()                                               // 0 s: m1 attempt 1, on the path
+        await h.advance(1)
+        await h.store.send(.pathsRemoved(destinationHashes: [h.dest]))
+        await h.advance(4)
+        await h.sendSecond()                                         // 5 s: m2, no path: asks
+        #expect(h.out.value == [.send, .requestPath])
+        await h.advance(1)
+        await h.store.send(.setHold(true))                           // 6 s: the socket goes
+        await h.advance(LXMFDelivery.retryWaitSeconds - 5)           // 11 s: m1's retry came due at 10 s
+        #expect(h.out.value == [.send, .requestPath], "nothing while held")
+        let mark = h.out.value.count
+        await h.store.send(.setHold(false))                          // 11 s: 6 s after m2's request
+        await h.settle()
+        #expect(h.since(mark) == [.requestPath], "the release asks again, not debounced: \(h.out.value)")
+        await h.store.send(.delivered(messageHash: h.second.hash, leg: .delivery))
+        await h.finish()
+    }
 }

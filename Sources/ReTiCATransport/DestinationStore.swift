@@ -115,7 +115,11 @@ public struct DestinationStore: Sendable {
     ///  - the stored path equals the removed row: delete it;
     ///  - otherwise (none stored, or another row): delete the stored path only if it is older than
     ///    the removed row, and remember the removed row; the next save whose path equals it has
-    ///    that part dropped (once), as the late save it is.
+    ///    that part dropped (once), as the late save it is. A remembered row is forgotten when
+    ///    `expire` passes its learned cutoff (a save landing after that is expired by the next
+    ///    sweep), so the set is bounded by the rows removed within the learned expiry. It is not
+    ///    forgotten on a newer save: were that newer row removed in turn, the old late save would
+    ///    bring the old route back. Per destination it holds one row, the latest removed.
     /// A store that does not implement it keeps the row until its expiry.
     public var removePaths: @Sendable (_ removed: [Record]) async -> Void
 
@@ -192,6 +196,12 @@ public struct DestinationStore: Sendable {
                         if !record.isEmpty { kept[hash] = record }
                     }
                     table = kept
+                    // A removed row past the learned cutoff no longer waits for its save: one that
+                    // lands now is expired by the next sweep. This bounds the set for destinations
+                    // whose save never comes and that are never learned again.
+                    let pending = removedPaths.value
+                    let live = pending.filter { $0.value.learnedAt >= cutoffs.learnedBefore }
+                    if live.count != pending.count { removedPaths.setValue(live) }
                 }
             },
             flush: {},

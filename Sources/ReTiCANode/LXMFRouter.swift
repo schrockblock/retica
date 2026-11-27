@@ -2242,7 +2242,13 @@ public struct LXMFRouter {
                 for key in due {
                     guard let pending = retrying[key] else { continue }
                     var canTransmit = false
-                    if case .opportunistic = pending.resend { canTransmit = true }
+                    if case let .opportunistic(dest, _) = pending.resend {
+                        canTransmit = true
+                        // A request sent before the hold may have died with the socket, so this
+                        // attempt's request is not debounced against it (as the parks below force
+                        // theirs). It is recorded again when it is sent.
+                        state.pathRequestTimes[dest] = nil
+                    }
                     if case .active = state.directLinks[pending.resend.destinationHash] { canTransmit = true }
                     if canTransmit {
                         effects.append(.concatenate(cancelTimers(key),

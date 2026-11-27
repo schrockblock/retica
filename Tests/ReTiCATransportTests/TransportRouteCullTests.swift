@@ -264,6 +264,28 @@ private func makeTransport(_ removed: LockIsolated<[Set<Data>]>, now: LockIsolat
         #expect(await inner.load([dest]).first?.learned?.interfaceID == hub, "a later route is stored")
     }
 
+    /// The in-memory store's memory of a removed row (kept so a save that lands late is dropped) is
+    /// bounded: `expire` forgets it once the row is past the learned cutoff. Up to and at the cutoff
+    /// it is kept, so an identical late save (a frozen clock's: same row, same `learnedAt`) is still
+    /// caught; past it, a save is written as any other, and the next sweep expires it.
+    @Test func aRemovedRowsMemoryIsForgottenOncePastTheLearnedCutoff() async {
+        let store = DestinationStore.inMemory()
+        let dest = Data(repeating: 0x42, count: 16)
+        let row = LearnedDestination(identity: Identity(), appData: nil, interfaceID: lan, hops: 1,
+                                     nextHop: nil, announceEmitted: 100, learnedAt: t0)
+        let record = DestinationStore.Record(hash: dest, learned: row)
+
+        await store.removePaths([record])   // removed before its save landed
+        await store.expire(.init(learnedBefore: t0, knownBefore: t0, peersBefore: t0))
+        await store.save([record])
+        #expect(await store.load([dest]).first?.learned == nil, "at the cutoff the late save is still dropped")
+
+        await store.removePaths([record])
+        await store.expire(.init(learnedBefore: t0 + 1, knownBefore: t0, peersBefore: t0))
+        await store.save([record])
+        #expect(await store.load([dest]).first?.learned == row, "past the cutoff the memory is gone")
+    }
+
     /// An interface removed for good (a TCP-client slot dropped, a radio slot removed) takes its
     /// routes, whatever its kind: reference `_detach_interface` removes it from Transport
     /// (Reticulum.py:886-902) and the cull takes its paths. Before that, its drop kept them.
