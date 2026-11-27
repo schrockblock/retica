@@ -109,12 +109,23 @@ public struct TCPServerInterface {
             case .listen:
                 state.status = .listening
                 let port = state.port
-                return .run { send in
+                // Not `cancelInFlight`: a cancel id registered when the effect's Task STARTS lets
+                // an older listen that starts late cancel the newer one (see
+                // `TCPClientInterface.registeredAtStart`), and cancelling a listen now stops the
+                // live listener, so the node would silently stop listening. The cancel is eager
+                // and the id is registered at subscription, so this listen supersedes every
+                // earlier one in reduce order, whether or not its Task has started; an older
+                // effect that starts after being cancelled returns before touching the listener.
+                let listen = Effect<Action>.run { send in
+                    guard !Task.isCancelled else { return }
                     for await event in tcpListener.listen(port) {
                         await send(.listenerEvent(event))
                     }
                 }
-                .cancellable(id: CancelID.listener, cancelInFlight: true)
+                return .concatenate(
+                    .cancel(id: CancelID.listener),
+                    TCPClientInterface.registeredAtStart(listen, id: CancelID.listener)
+                )
 
             case .stop:
                 state.status = .stopped

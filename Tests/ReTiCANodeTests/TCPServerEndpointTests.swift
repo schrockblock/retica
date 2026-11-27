@@ -265,3 +265,62 @@ private func tcpServerDriverEndpoint(port: UInt16 = 4242,
 
     await server.send(.stop)
 }
+
+// MARK: - A restart without a stop culls the routes of the connections it dropped.
+
+/// The live listener, restarted without a stop, cancels the old session's connections and reports
+/// each `.closed` on the NEW stream BEFORE `.started` (`NWListenerActor.start`). The old stream has
+/// no consumer by then (the reducer cancelled it), so that `.closed` is the only thing that tells
+/// Transport the connection is gone. Without it the `tcpserver:` interface stays registered and
+/// every route learned over it stays in the path table, pointing at a dead socket.
+@Test @MainActor func restartWithoutStopCullsTheOldConnectionsRoutes() async {
+    let clock = TestClock()
+    let conn = TCPConnID(1)
+    let interfaceID = tcpServerInterfaceID(conn)
+    let first = AsyncStream<TCPListenerEvent>.makeStream()
+    // The second session's stream, as the live actor produces it on a restart.
+    let second = AsyncStream<TCPListenerEvent>.makeStream()
+    let calls = LockIsolated(0)
+    let server = TestStore(initialState: tcpServerDriverEndpoint()) {
+        TransportEndpoint()
+    } withDependencies: {
+        $0.tcpListener = TCPListener(
+            listen: { _ in
+                calls.withValue { $0 += 1 }
+                return calls.value == 1 ? first.stream : second.stream
+            },
+            send: { _, _ in }, close: { _ in }, stop: { }
+        )
+        $0.continuousClock = clock
+        $0.date = .constant(Date(timeIntervalSince1970: 0))
+        $0.uuid = .incrementing
+    }
+    server.exhaustivity = .off
+
+    func routesOnTheConnection() -> Int {
+        server.state.transport.learned.flatDictionary.values.filter { $0.interfaceID == interfaceID }.count
+    }
+
+    await server.send(.start)
+    first.continuation.yield(.started)
+    first.continuation.yield(.accepted(conn))
+    await server.receive(\.transport.interfaceConnected)
+    let (announce, _) = makeAnnouncePacket(identity: Identity(), appName: "app", aspects: ["svc"],
+                                           hops: 3, emitted: 1000)
+    first.continuation.yield(.data(conn, HDLC.frame(announce)))
+    await server.receive(\.delegate.pathLearned)
+    #expect(routesOnTheConnection() == 1)
+
+    // Restart with no stop in between; the live order is old `.closed`, then `.started`.
+    await server.send(.start)
+    second.continuation.yield(.closed(conn, reason: nil))
+    second.continuation.yield(.started)
+    await server.receive {
+        if case let .linkPlane(.interfaceDisconnected(id)) = $0 { return id == interfaceID }
+        return false
+    }
+    #expect(server.state.transport.interfaces[interfaceID] == nil)
+    #expect(routesOnTheConnection() == 0)
+
+    await server.send(.stop)
+}

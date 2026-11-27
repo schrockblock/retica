@@ -49,6 +49,11 @@ struct TCPListenerLiveTests {
     /// Await the next event on a listener stream, giving up after `timeout` so a finished-or-silent
     /// stream FAILS the test instead of hanging it. Returns nil on stream end or timeout — callers
     /// must treat nil as a failure, never as a satisfied assertion.
+    ///
+    /// CAUTION: on timeout the group is cancelled, which cancels the task iterating `stream`.
+    /// Cancelling an iterating task terminates the stream, and that now STOPS the live listener
+    /// (`onTermination`). So after a `next` that timed out, the listener is down: do not keep
+    /// using that stream or expect the port to still accept.
     private func next(
         _ stream: AsyncStream<TCPListenerEvent>,
         timeout: Duration = .seconds(3)

@@ -63,14 +63,18 @@ extension TCPListener: DependencyKey {
     public static var liveValue: TCPListener {
         #if canImport(Network)
         let actor = NWListenerActor()
+        let generations = ListenGenerations()
         return TCPListener(
             listen: { port in
-                AsyncStream { continuation in
+                // The generation is taken HERE, synchronously, in call order. The `start` Tasks
+                // below may run in any order; `start` rejects a session older than the newest
+                // it has seen, so a late older `listen` cannot replace a newer one.
+                let session = ListenSession(generation: generations.next())
+                return AsyncStream { continuation in
                     // Cancelling the consumer (TCA `.cancel` of the listen effect) must release
                     // the port. The token stops a SUPERSEDED stream's termination from tearing
                     // down the session that replaced it; the flag covers a termination that
                     // lands before `start` has run.
-                    let session = ListenSession()
                     continuation.onTermination = { _ in
                         session.terminate()
                         Task { await actor.terminate(session) }
@@ -112,7 +116,15 @@ extension DependencyValues {
 /// remove the entry, so a stale callback finds no connection and does nothing beyond a final
 /// `.closed`. We additionally guard the listener continuation with a generation so a superseded
 /// `NWListener` (from a second `start`) cannot yield into the current stream.
+private final class ListenGenerations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+    func next() -> UInt64 { lock.lock(); defer { lock.unlock() }; value &+= 1; return value }
+}
+
 private final class ListenSession: @unchecked Sendable {
+    let generation: UInt64
+    init(generation: UInt64) { self.generation = generation }
     private let lock = NSLock()
     private var terminated = false
     var isTerminated: Bool { lock.lock(); defer { lock.unlock() }; return terminated }
@@ -121,6 +133,7 @@ private final class ListenSession: @unchecked Sendable {
 
 private actor NWListenerActor {
     private var currentSession: ListenSession?
+    private var newestSessionGeneration: UInt64 = 0
     private var listener: NWListener?
     private var continuation: AsyncStream<TCPListenerEvent>.Continuation?
     private var connections: [TCPConnID: NWConnection] = [:]
@@ -142,6 +155,13 @@ private actor NWListenerActor {
     ) {
         // Cancelled before we ever ran: never bind.
         if session.isTerminated { return }
+        // A newer `listen` already started (start Tasks can run out of call order): this one is
+        // stale. End its stream without touching the newer session.
+        guard session.generation > newestSessionGeneration else {
+            continuation.finish()
+            return
+        }
+        newestSessionGeneration = session.generation
         generation &+= 1
         let gen = generation
         // Tear down any prior listener/stream so a reused actor never leaks a continuation.
