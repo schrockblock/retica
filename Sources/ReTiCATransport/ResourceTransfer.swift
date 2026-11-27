@@ -37,8 +37,8 @@ public struct ResourceTransfer {
         public var retriesLeft: Int
         public var partTimeoutFactor: Int
         public var receivedFirstPart: Bool
-        /// The LINK's rtt (reference `link.rtt`). The sender's timers and the receiver's first
-        /// expected rate are made from it.
+        /// The LINK's rtt (reference `link.rtt`). The sender's advertisement timer, the floor of its
+        /// own rtt (`senderRTT`) and the receiver's first expected rate are made from it.
         public var rtt: Duration
         // rate measurement (receiver), reference Resource.py:358-367 and the expected in-flight
         // rate (`update_eifr`, :565-575) that drives the receiver watchdog (:611-646).
@@ -72,6 +72,14 @@ public struct ResourceTransfer {
         /// `eifr`, the expected in-flight rate in BITS per second, as of the last watchdog arming.
         public var eifr: Double? = nil
         // sender timers
+        /// Sender: when the advertisement last went out, in seconds since 1970 (reference `adv_sent`,
+        /// set at the advertisement and at each re-advertisement, Resource.py:552, :604).
+        public var advertisedAt: Double? = nil
+        /// Sender: reference's own `self.rtt`, nil from the advertisement (Resource.py:553) until the
+        /// first part request, then the time from the advertisement to it (`request`,
+        /// Resource.py:1011-1013). It, not the link's, drives TRANSFERRING (:649) and AWAITING_PROOF
+        /// (:661). Never below the link's `rtt` (lenient: reference takes the measurement alone).
+        public var senderRTT: Double? = nil
         public var sentIndices: Set<Int>
         public var advRetriesLeft: Int
         public var proofRetriesLeft: Int
@@ -282,7 +290,8 @@ public struct ResourceTransfer {
                 return try? p.packed()
             }
 
-            // Read only where the receiver measures or arms, so a sender never needs a date.
+            // Read where the receiver measures or arms, and where the sender advertises and takes its
+            // first request (its own rtt).
             var now: Double { date.now.timeIntervalSince1970 }
 
             // The deadline is `lastActivity` + the reference wait, re-armed at every activity, as
@@ -299,15 +308,18 @@ public struct ResourceTransfer {
 
             func armSenderWatchdog(_ s: State) -> Effect<Action> {
                 let timeout: Duration
+                // The resource's own rtt once a request has measured it (`senderRTT`), as reference's
+                // TRANSFERRING and AWAITING_PROOF branches read `self.rtt` (Resource.py:649, :661).
+                let rtt: Duration = s.senderRTT.map { .seconds($0) } ?? s.rtt
                 switch s.status {
                 case .advertised:
                     // Reference: `adv_sent + link.rtt · TRAFFIC_TIMEOUT_FACTOR + PROCESSING_GRACE`
                     // (Resource.py:387, :590).
                     timeout = s.rtt * Const.trafficTimeoutFactor + Const.processingGrace
                 case .transferring:
-                    timeout = s.rtt * Const.partTimeoutFactor * Const.maxRetries + Const.senderGrace
+                    timeout = rtt * Const.partTimeoutFactor * Const.maxRetries + Const.senderGrace
                 case .awaitingProof:
-                    timeout = s.rtt * Const.proofTimeoutFactor + Const.senderGrace
+                    timeout = rtt * Const.proofTimeoutFactor + Const.senderGrace
                 default:
                     return .none
                 }
@@ -390,7 +402,9 @@ public struct ResourceTransfer {
                                            Link.encrypt(adv.pack(), sessionKey: state.sessionKey))
                 else { return .none }
                 state.status = .advertised
-                let started = progress(&state)                        // 0 of the whole: the transfer starts
+                state.advertisedAt = now                              // adv_sent (Resource.py:552)
+                state.senderRTT = nil                                 // Resource.py:553
+                let started = progress(&state)                      // 0 of the whole: the transfer starts
                 return .merge(.send(.delegate(.transmit(state.interfaceID, raw))), armSenderWatchdog(state), started)
 
             case let .accept(data):
@@ -441,6 +455,12 @@ public struct ResourceTransfer {
                     // postpones the sender watchdog (the transfer's only self-terminator) without bound.
                     guard !state.servedRequestHashes.contains(packet.packetHash) else { return .none }
                     state.servedRequestHashes.insert(packet.packetHash)
+                    // Reference `request` (Resource.py:1011-1013): the first request measures the
+                    // resource's rtt from the last advertisement. On a paced radio that is the
+                    // advertisement's and the request's airtime, far above the link's handshake rtt.
+                    if state.senderRTT == nil {
+                        state.senderRTT = max(now - (state.advertisedAt ?? now), Self.seconds(state.rtt))
+                    }
                     state.status = .transferring
                     state.retriesLeft = Const.maxRetries
                     let reqHashes = Data(p.dropFirst(pad + 32))
@@ -689,6 +709,7 @@ public struct ResourceTransfer {
                         return .merge(.cancel(id: CancelID.watchdog), senderCancel(state), .send(.delegate(.failed(rejected: false))))
                     }
                     state.advRetriesLeft -= 1
+                    state.advertisedAt = now                          // adv_sent (Resource.py:604)
                     return .merge(.send(.delegate(.transmit(state.interfaceID, raw))), armSenderWatchdog(state))
                 case .transferring:
                     state.status = .failed

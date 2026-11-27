@@ -1302,3 +1302,92 @@ private func runPacedTransfer() async -> PacedRun {
     #expect(store.state.window.window == 3)
     for _ in 0...ResourceTransfer.Const.maxRetries { await store.send(.receiverDeadline) }
 }
+
+// MARK: - The sender's own rtt and timers (RNS 1.6.0 Resource.py:553, :1011-1013, :648-649, :661, :1106)
+
+/// A sender whose date follows its clock, as in the messaging harness, so it measures its own rtt.
+@MainActor
+private func timedSender(_ data: Data, linkRTT: Duration)
+    -> (store: TestStore<ResourceTransfer.State, ResourceTransfer.Action>, clock: TestClock<Duration>,
+        now: LockIsolated<Double>) {
+    let clock = TestClock<Duration>()
+    let now = LockIsolated<Double>(1_000)
+    let state = ResourceTransfer.State(sending: data, linkID: linkID, sessionKey: key, interfaceID: InterfaceID("s"),
+                                       prefix: prefix, randomHash: r, sdu: 24, rtt: linkRTT)
+    let store = TestStore(initialState: state) { ResourceTransfer() } withDependencies: {
+        $0.continuousClock = clock
+        $0.date = DateGenerator { Date(timeIntervalSince1970: now.value) }
+    }
+    store.exhaustivity = .off
+    return (store, clock, now)
+}
+
+/// A request for the first `count` parts of `s` (all of them when nil), freshly encrypted.
+private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -> Data {
+    let hashes = count.map { s.partMapHashes.prefix($0).reduce(Data(), +) } ?? s.advertisement!.hashmap
+    let p = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
+                   destinationType: .link, context: .resourceRequest, contextFlag: false, hops: 0,
+                   destinationHash: linkID, transportId: nil,
+                   payload: Link.encrypt(Data([0x00]) + s.resourceHash + hashes, sessionKey: key))
+    return try! p.packed()
+}
+
+/// Serialized: run in parallel on the main actor, two of these stepping clocks at once hung (each
+/// passes alone in 0.3 s).
+@Suite(.serialized) @MainActor struct SenderTimerTests {
+
+/// I1: reference's sender sets `self.rtt` at the first request to the time since the advertisement
+/// went out (Resource.py:553, :1011-1013) and waits `rtt · 3 + 10` for the proof (:661). On LongFast
+/// (link rtt 8 s) the request came 40 s after the advertisement: the proof is awaited 130 s, not
+/// the link rtt's 34 s (seen: proof retries 34.2 s apart, the upload failed and was sent again).
+@Test @MainActor func theSendersRttIsTheAdvertisementToTheFirstRequest() async {
+    let (store, clock, now) = timedSender(incompressibleData(count: 100), linkRTT: .seconds(8))
+    await store.send(.advertise)
+    await pass(40, clock, now, store)
+    #expect(store.state.status == .advertised)
+    await store.send(.received(partRequest(store.state)))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.status == .awaitingProof)
+    #expect(store.state.senderRTT == 40)
+    await pass(129.5, clock, now, store)
+    #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries)
+    await pass(0.5, clock, now, store)
+    #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries - 1)   // at 40 · 3 + 10
+    for _ in 0...ResourceTransfer.Const.proofRetries { await store.send(.senderDeadline) }
+}
+
+/// I1: the measurement starts at the LAST advertisement (`adv_sent` is reset by a re-advertisement,
+/// Resource.py:604): re-advertised at 49 s (8 · 6 + 1), requested 20 s later, rtt 20 s, proof 70 s.
+@Test @MainActor func theSendersRttIsMeasuredFromTheLastReAdvertisement() async {
+    let (store, clock, now) = timedSender(incompressibleData(count: 100), linkRTT: .seconds(8))
+    await store.send(.advertise)
+    await pass(49, clock, now, store)
+    #expect(store.state.advRetriesLeft == ResourceTransfer.Const.maxAdvRetries - 1)
+    await pass(20, clock, now, store)
+    await store.send(.received(partRequest(store.state)))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.senderRTT == 20)
+    await pass(69.5, clock, now, store)
+    #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries)
+    await pass(0.5, clock, now, store)
+    #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries - 1)
+    for _ in 0...ResourceTransfer.Const.proofRetries { await store.send(.senderDeadline) }
+}
+
+/// I1, the lenient half: a request sooner than the link's rtt leaves the link's rtt (8 s, proof
+/// 34 s), never less. Reference would take the 1 s it measured.
+@Test @MainActor func theSendersRttIsNeverBelowTheLinks() async {
+    let (store, clock, now) = timedSender(incompressibleData(count: 100), linkRTT: .seconds(8))
+    await store.send(.advertise)
+    await pass(1, clock, now, store)
+    await store.send(.received(partRequest(store.state)))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.senderRTT == 8)
+    await pass(33.5, clock, now, store)
+    #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries)
+    await pass(0.5, clock, now, store)
+    #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries - 1)
+    for _ in 0...ResourceTransfer.Const.proofRetries { await store.send(.senderDeadline) }
+}
+
+}
