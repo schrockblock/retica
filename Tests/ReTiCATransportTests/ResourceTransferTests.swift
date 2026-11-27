@@ -61,7 +61,7 @@ private func resourceRequestPacket(_ s: ResourceTransfer.State) -> Data {
 @MainActor
 private func senderStore(_ data: Data, _ clock: TestClock<Duration>) -> TestStore<ResourceTransfer.State, ResourceTransfer.Action> {
     let store = TestStore(initialState: senderState(data)) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = clock }
+        withDependencies: { $0.continuousClock = clock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     store.exhaustivity = .off
     return store
 }
@@ -234,7 +234,7 @@ private func partPacket(_ chunk: Data) -> Data {
 
 @MainActor
 private func receiverStore(_ clock: TestClock<Duration>) -> TestStore<ResourceTransfer.State, ResourceTransfer.Action> {
-    let store = TestStore(initialState: receiverState()) { ResourceTransfer() } withDependencies: { $0.continuousClock = clock }
+    let store = TestStore(initialState: receiverState()) { ResourceTransfer() } withDependencies: { $0.continuousClock = clock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     store.exhaustivity = .off
     return store
 }
@@ -333,10 +333,10 @@ private func receiverStore(_ clock: TestClock<Duration>) -> TestStore<ResourceTr
     let senderClock = TestClock<Duration>()
     let receiverClock = TestClock<Duration>()
     let sender = TestStore(initialState: senderState(data)) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = senderClock }
+        withDependencies: { $0.continuousClock = senderClock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     sender.exhaustivity = .off
     let receiver = TestStore(initialState: receiverState()) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = receiverClock }
+        withDependencies: { $0.continuousClock = receiverClock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     receiver.exhaustivity = .off
 
     // --- Advertise → accept → first window request (parts 0..3, window=4) ---
@@ -512,8 +512,8 @@ private func cancelPacket(_ context: PacketContext, _ hash: Data) -> Data {
     // .advertise → transitions to .advertised + arms sender watchdog.
     await store.send(.advertise) { $0.status = .advertised }
 
-    // Sender watchdog timeout in .advertised = rtt * partTimeoutFactor + processingGrace
-    // With defaults: 1s * 4 + 1s = 5s. Advance well past it.
+    // Sender watchdog timeout in .advertised = rtt * TRAFFIC_TIMEOUT_FACTOR + processingGrace
+    // With defaults: 1s * 6 + 1s = 7s. Advance well past it.
     await clock.advance(by: .seconds(15))
 
     // The watchdog must fire on its own — NOT a manual send.
@@ -558,7 +558,7 @@ private func exhaustedRequestPacket(_ s: ResourceTransfer.State, lastMapHash: Da
     let s = senderState(data, sdu: 8)
     let clock = TestClock<Duration>()
     let store = TestStore(initialState: s) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = clock }
+        withDependencies: { $0.continuousClock = clock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     store.exhaustivity = .off
     // Exhausted request: last known map-hash is partMapHashes[73] (74-boundary).
     let last = s.partMapHashes[73]
@@ -583,7 +583,7 @@ private func exhaustedRequestPacket(_ s: ResourceTransfer.State, lastMapHash: Da
     let s = senderState(data, sdu: 8)
     let clock = TestClock<Duration>()
     let store = TestStore(initialState: s) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = clock }
+        withDependencies: { $0.continuousClock = clock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     store.exhaustivity = .off
     // last known map-hash at a NON-boundary index (e.g. partMapHashes[72] → partIndex 73, 73 % 74 != 0).
     let last = s.partMapHashes[72]
@@ -769,10 +769,10 @@ private func expectedSenderTransmits(_ reqFrame: Data) -> Int {
     let senderClock = TestClock<Duration>()
     let receiverClock = TestClock<Duration>()
     let sender = TestStore(initialState: senderState(data, sdu: 8)) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = senderClock }
+        withDependencies: { $0.continuousClock = senderClock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     sender.exhaustivity = .off
     let receiver = TestStore(initialState: receiverState()) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = receiverClock }
+        withDependencies: { $0.continuousClock = receiverClock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     receiver.exhaustivity = .off
 
     await sender.send(.advertise)
@@ -824,10 +824,10 @@ private func driveTransferToReceived(sender senderState: ResourceTransfer.State,
     let senderClock = TestClock<Duration>()
     let receiverClock = TestClock<Duration>()
     let senderStore = TestStore(initialState: senderState) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = senderClock }
+        withDependencies: { $0.continuousClock = senderClock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     senderStore.exhaustivity = .off
     let receiverStore = TestStore(initialState: receiverState()) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = receiverClock }
+        withDependencies: { $0.continuousClock = receiverClock; $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     receiverStore.exhaustivity = .off
 
     // Advertise → accept → first window request.
@@ -892,10 +892,10 @@ private func driveTransferToReceived(sender senderState: ResourceTransfer.State,
 private func driveTransferToTerminalStatus(sender senderState: ResourceTransfer.State) async
     -> ResourceTransfer.Status {
     let sStore = TestStore(initialState: senderState) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = TestClock<Duration>() }
+        withDependencies: { $0.continuousClock = TestClock<Duration>(); $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     sStore.exhaustivity = .off
     let rStore = TestStore(initialState: receiverState()) { ResourceTransfer() }
-        withDependencies: { $0.continuousClock = TestClock<Duration>() }
+        withDependencies: { $0.continuousClock = TestClock<Duration>(); $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     rStore.exhaustivity = .off
 
     await sStore.send(.advertise)
@@ -1136,4 +1136,169 @@ private func driveTransferToTerminalStatus(sender senderState: ResourceTransfer.
     let round = ResourceAdvertisement.unpack(adv.pack())
     #expect(round != nil)
     if let round { #expect(round.transferSize == adv.transferSize) }
+}
+
+// MARK: - The receiver watchdog follows the expected in-flight rate, and the window has the rate
+// tiers (IS-22; RNS 1.6.0 Resource.py:565-575 `update_eifr`, :611-646 the watchdog, :847-940
+// `receive_part`, :59-100 the tiers)
+
+/// A receiver whose date follows its clock, as in the messaging harness, so it measures rates.
+@MainActor
+private func pacedReceiver(rtt: Duration, previousEIFR: Double? = nil, frozen: Bool = false)
+    -> (store: TestStore<ResourceTransfer.State, ResourceTransfer.Action>, clock: TestClock<Duration>,
+        now: LockIsolated<Double>) {
+    let clock = TestClock<Duration>()
+    let now = LockIsolated<Double>(1_000)
+    let state = ResourceTransfer.State(receivingOn: linkID, sessionKey: key, interfaceID: InterfaceID("r"), rtt: rtt,
+                                       establishmentCost: ResourceTransfer.Const.nominalEstablishmentCost,
+                                       previousEIFR: previousEIFR)
+    let store = TestStore(initialState: state) { ResourceTransfer() } withDependencies: {
+        $0.continuousClock = clock
+        $0.date = DateGenerator { Date(timeIntervalSince1970: frozen ? 1_000 : now.value) }
+    }
+    store.exhaustivity = .off
+    return (store, clock, now)
+}
+
+/// Let `seconds` pass in steps of `step`, date and clock together.
+@MainActor
+private func pass(_ seconds: Double, step: Double = 1, _ clock: TestClock<Duration>, _ now: LockIsolated<Double>,
+                  _ store: TestStore<ResourceTransfer.State, ResourceTransfer.Action>) async {
+    var left = seconds
+    while left > 1e-9 {
+        let s = min(step, left)
+        now.withValue { $0 += s }
+        await clock.advance(by: .nanoseconds(Int64((s * 1e9).rounded())))
+        await store.skipReceivedActions(strict: false)
+        left -= s
+    }
+}
+
+/// What a paced transfer did: when each part request went out, and the window after each round.
+private struct PacedRun {
+    var requestTimes: [Double] = []
+    var windowMaxAfterRound: [Int] = []
+    var completed = false
+}
+
+/// A LongFast-shaped transfer: 12 parts of 464 B, the link's rtt 8 s (so the handshake's 204 B give
+/// an expected rate of 204 bit/s), and the sender's radio paces each part as three 8 s fragments, so
+/// the first part of a window arrives 16 s after the request and each further one 24 s after the last.
+@MainActor
+private func runPacedTransfer() async -> PacedRun {
+    let data = incompressibleData(count: 5_200)
+    let sender = senderState(data, sdu: ResourceTransfer.Const.defaultSDU)
+    let (store, clock, now) = pacedReceiver(rtt: .seconds(8))
+    var run = PacedRun()
+    await store.send(.accept(advertisementPacket(sender)))
+    await store.skipReceivedActions(strict: false)
+    if let sent = store.state.requestSentAt { run.requestTimes.append(sent) }
+    var firstOfRound = true
+    var guardSteps = 0
+    while store.state.status != .complete, guardSteps < 40 {
+        guardSteps += 1
+        guard let next = store.state.outstanding.min() else { break }
+        let gap: Double = firstOfRound ? 16 : 24
+        let roundStart = store.state.requestSentAt
+        await pass(gap, clock, now, store)
+        await store.send(.received(partPacket(sender.parts[next])))
+        await store.skipReceivedActions(strict: false)
+        if store.state.requestSentAt != roundStart, let sent = store.state.requestSentAt {
+            run.requestTimes.append(sent)
+            firstOfRound = true
+            if store.state.status != .complete { run.windowMaxAfterRound.append(store.state.window.windowMax) }
+        } else {
+            firstOfRound = false
+        }
+    }
+    run.completed = store.state.status == .complete
+    if !run.completed {
+        for _ in 0...ResourceTransfer.Const.maxRetries { await store.send(.receiverDeadline) }
+    }
+    return run
+}
+
+@Test @MainActor func aPacedTransferIsNeverReRequestedWhileItsPartsAreQueued() async {
+    let run = await runPacedTransfer()
+    #expect(run.completed)
+    // Three rounds (4, 5 and the last 3 parts), each requested once, when the round before it
+    // completed: at 0, 88 s and 200 s. The rtt-only watchdog (2·rtt + 0.25 s after a part) asked
+    // again 16.25 s after the first part, while the next was still on the air.
+    #expect(run.requestTimes.map { $0 - 1_000 } == [0, 88, 200])
+}
+
+@Test @MainActor func twoVerySlowRoundsCapTheWindowCeilingAtFour() async {
+    let run = await runPacedTransfer()
+    // About 21 B/s a round, under RATE_VERY_SLOW (250 B/s): the first round counts one, the second
+    // closes the ceiling to WINDOW_MAX_VERY_SLOW (Resource.py:936-940).
+    #expect(run.windowMaxAfterRound == [10, 4])
+}
+
+@Test @MainActor func fastRoundsOpenTheWindowPastTheSlowCap() async {
+    // 70 parts, each window answered in full 5 ms after its request: four fast measurements (each
+    // round's first part and its completion count one each) open the ceiling to 75.
+    let data = incompressibleData(count: 32_200)
+    let sender = senderState(data, sdu: ResourceTransfer.Const.defaultSDU)
+    #expect(sender.parts.count == 70)
+    let (store, clock, now) = pacedReceiver(rtt: .milliseconds(10))
+    await store.send(.accept(advertisementPacket(sender)))
+    await store.skipReceivedActions(strict: false)
+    var largest = store.state.outstanding.count
+    var rounds = 0
+    while store.state.status != .complete, rounds < 30 {
+        rounds += 1
+        let window = store.state.outstanding.sorted()
+        largest = max(largest, window.count)
+        await pass(0.005, step: 0.005, clock, now, store)
+        for i in window { await store.send(.received(partPacket(sender.parts[i]))) }
+        await store.skipReceivedActions(strict: false)
+    }
+    #expect(store.state.status == .complete)
+    #expect(store.state.window.windowMax == ResourceWindow.maxWindowFast)
+    #expect(largest > ResourceWindow.maxWindowSlow)        // windows of 11 and 12 parts were asked for
+}
+
+@Test @MainActor func withAFrozenClockAndNoRttTheWatchdogKeepsItsGraceOnly() async {
+    // The fast-media case in the harness: rtt 0 and no time passing between packets. The expected
+    // rate is then unbounded and the wait is RETRY_GRACE_TIME alone, as the rtt-only watchdog's was.
+    let data = incompressibleData(count: 160)
+    let (store, clock, now) = pacedReceiver(rtt: .zero, frozen: true)
+    await store.send(.accept(advertisementPacket(senderState(data))))
+    await store.skipReceivedActions(strict: false)
+    await pass(0.24, step: 0.24, clock, now, store)
+    #expect(store.state.window.window == 4)
+    await pass(0.01, step: 0.01, clock, now, store)
+    #expect(store.state.window.window == 3)                // re-requested at 0.25 s
+    for _ in 0...ResourceTransfer.Const.maxRetries { await store.send(.receiverDeadline) }
+}
+
+/// The advertisement waits reference's `link.rtt · TRAFFIC_TIMEOUT_FACTOR + PROCESSING_GRACE`
+/// (Resource.py:387, :590): 1 s · 6 + 1 s = 7 s, not `rtt · 4 + 1` (5 s). On LongFast (rtt 8 s) an
+/// advertisement is two 8 s fragments and its request one more, and 4·rtt + 1 left little of it.
+@Test @MainActor func theAdvertisementWaitsReferencesTrafficTimeout() async {
+    let clock = TestClock<Duration>()
+    let store = senderStore(Data("advertised".utf8), clock)
+    await store.send(.advertise)
+    await clock.advance(by: .milliseconds(6_900))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.advRetriesLeft == ResourceTransfer.Const.maxAdvRetries)
+    await clock.advance(by: .milliseconds(100))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.advRetriesLeft == ResourceTransfer.Const.maxAdvRetries - 1)   // re-advertised at 7 s
+    for _ in 0...ResourceTransfer.Const.maxAdvRetries { await store.send(.senderDeadline) }
+}
+
+@Test @MainActor func theLinksPreviousExpectedRateSetsTheFirstWait() async {
+    // `previous_eifr` (Resource.py:220-224, :571): 100 bit/s, so before any part the receiver waits
+    // 4 · (3·464) / 100 + 0.25 = 55.93 s, not the rtt's 4 · 1 + 0.25.
+    let data = incompressibleData(count: 160)
+    let (store, clock, now) = pacedReceiver(rtt: .seconds(1), previousEIFR: 100)
+    await store.send(.accept(advertisementPacket(senderState(data))))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.eifr == 100)
+    await pass(55, clock, now, store)
+    #expect(store.state.window.window == 4)
+    await pass(1, clock, now, store)
+    #expect(store.state.window.window == 3)
+    for _ in 0...ResourceTransfer.Const.maxRetries { await store.send(.receiverDeadline) }
 }

@@ -156,6 +156,47 @@ private func partPacket(_ chunk: Data) -> Data {
     #expect(store.state.transfers.filter { $0.role == .receiver }.isEmpty)  // receiver GC'd on .received
 }
 
+/// Reference `Link.resource_concluded` keeps an incoming resource's last window and expected rate
+/// (Link.py:1344-1348), and the next incoming resource starts from them and from the link's
+/// handshake cost (`Resource.accept`, Resource.py:219-224; `update_eifr`, :572).
+@Test @MainActor func theNextIncomingResourceStartsFromTheLastOnesWindowAndRate() async throws {
+    let clock = TestClock<Duration>()
+    // A link whose handshake cost 300 B.
+    var seeded = activeLinkStore(clock).state
+    seeded.establishmentCost = 300
+    let linkStore = TestStore(initialState: seeded) { LinkSession() } withDependencies: {
+        $0.date = .constant(Date(timeIntervalSince1970: 0)); $0.continuousClock = clock; $0.uuid = .incrementing
+    }
+    linkStore.exhaustivity = .off
+    let first = senderFor(Data((0..<200).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) }))
+    await linkStore.send(.received(advPacket(first)))
+    await linkStore.skipReceivedActions(strict: false)
+    #expect(linkStore.state.transfers.first?.establishmentCost == 300)
+    // rtt 1 s, 300 B: the first expected rate is 2400 bit/s.
+    #expect(linkStore.state.transfers.first?.eifr == 2400)
+    for chunk in first.parts { await linkStore.send(.received(partPacket(chunk))) }
+    await linkStore.skipReceivedActions(strict: false)
+    #expect(linkStore.state.transfers.isEmpty)
+    let window = try #require(linkStore.state.lastResourceWindow)
+    #expect(window > ResourceWindow.initialWindow)                       // it grew over the rounds
+    // At least 2400 bit/s: each later round's first part came 0 s after its request (frozen date),
+    // so the receiver's rtt fell 5% a round (Resource.py:862-863) and the rate rose with it.
+    let eifr = try #require(linkStore.state.lastResourceEIFR)
+    #expect(eifr >= 2400)
+    // The next one starts there.
+    let second = ResourceTransfer.State(sending: Data("a second resource on the same link".utf8), linkID: resLinkID,
+                                    sessionKey: resKey, interfaceID: InterfaceID("i"),
+                                    prefix: Data([9, 9, 9, 9]), randomHash: Data([8, 8, 8, 8]), sdu: 24)
+    await linkStore.send(.received(advPacket(second)))
+    await linkStore.skipReceivedActions(strict: false)
+    let next = try #require(linkStore.state.transfers.first)
+    #expect(next.previousWindow == window)
+    #expect(next.previousEIFR == eifr)
+    #expect(next.eifr == eifr)                                           // used before any rate is measured
+    #expect(next.window.window == window)
+    await linkStore.send(.transfer(.element(id: next.id, action: .cancel)))
+}
+
 @Test @MainActor func sendResourceSpawnsSenderAndEmitsEncryptedAdvertisement() async {
     let clock = TestClock<Duration>()
     let store = activeLinkStore(clock)

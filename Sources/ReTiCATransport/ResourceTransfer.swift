@@ -37,7 +37,40 @@ public struct ResourceTransfer {
         public var retriesLeft: Int
         public var partTimeoutFactor: Int
         public var receivedFirstPart: Bool
+        /// The LINK's rtt (reference `link.rtt`). The sender's timers and the receiver's first
+        /// expected rate are made from it.
         public var rtt: Duration
+        // rate measurement (receiver), reference Resource.py:358-367 and the expected in-flight
+        // rate (`update_eifr`, :565-575) that drives the receiver watchdog (:611-646).
+        /// Bytes of one part, reference `self.sdu` (Resource.py:346-347: link MTU 500 − 35 − 1).
+        public var sdu: Int = Const.defaultSDU
+        /// Bytes of the link's handshake, reference `link.establishment_cost` (Link.py:215, :401,
+        /// :459, :496): the receiver's expected rate before it has measured one is
+        /// `establishmentCost·8 / rtt`.
+        public var establishmentCost: Int = Const.nominalEstablishmentCost
+        /// The window and expected rate the link's last completed incoming resource ended with
+        /// (`link.get_last_resource_window/eifr`, Resource.py:219-224; Link.py:1344-1348).
+        public var previousWindow: Int? = nil
+        public var previousEIFR: Double? = nil
+        /// `last_activity`: the last request sent or part received, in seconds since 1970.
+        public var lastActivity: Double = 0
+        /// `req_sent` and `req_sent_bytes`: when the last part request went out and its raw size.
+        public var requestSentAt: Double? = nil
+        public var requestSentBytes: Int = 0
+        /// `req_resp == None`: no part has arrived yet since the last request.
+        public var awaitingRoundResponse: Bool = false
+        /// The receiver's own rtt (`self.rtt`): the link's at the first part, then moved at most 5%
+        /// a round toward each round's request-to-first-part time (Resource.py:859-865).
+        public var transferRTT: Double? = nil
+        /// `rtt_rxd_bytes` and `rtt_rxd_bytes_at_part_req`: part bytes received in all, and when
+        /// the last request went out.
+        public var receivedBytes: Int = 0
+        public var receivedBytesAtRequest: Int = 0
+        /// `req_resp_rtt_rate` and `req_data_rtt_rate`, bytes per second (Resource.py:869, :926).
+        public var requestResponseRate: Double = 0
+        public var requestDataRate: Double = 0
+        /// `eifr`, the expected in-flight rate in BITS per second, as of the last watchdog arming.
+        public var eifr: Double? = nil
         // sender timers
         public var sentIndices: Set<Int>
         public var advRetriesLeft: Int
@@ -105,9 +138,14 @@ public struct ResourceTransfer {
             self.waitingForHMU = false
         }
 
-        /// Receiver: accept an inbound resource on the given link.
+        /// Receiver: accept an inbound resource on the given link. `establishmentCost`,
+        /// `previousWindow` and `previousEIFR` are the link's (see their properties).
         public init(receivingOn linkID: Data, sessionKey: Data, interfaceID: InterfaceID,
-                    rtt: Duration = .seconds(1), id: UUID = UUID()) {
+                    rtt: Duration = .seconds(1), establishmentCost: Int = Const.nominalEstablishmentCost,
+                    previousWindow: Int? = nil, previousEIFR: Double? = nil, id: UUID = UUID()) {
+            self.establishmentCost = establishmentCost
+            self.previousWindow = previousWindow
+            self.previousEIFR = previousEIFR
             self.id = id
             self.role = .receiver
             self.status = .idle
@@ -168,18 +206,69 @@ public struct ResourceTransfer {
     public init() {}
 
     @Dependency(\.continuousClock) var clock
+    @Dependency(\.date) var date
 
-    enum Const {
+    public enum Const {
         static let maxRetries = 16
         static let maxAdvRetries = 4
         static let proofRetries = 3
         static let partTimeoutFactor = 4
         static let partTimeoutFactorAfterRTT = 2
         static let proofTimeoutFactor = 3
+        /// `Link.TRAFFIC_TIMEOUT_FACTOR`: the advertisement waits `link.rtt · 6` (Resource.py:387).
+        static let trafficTimeoutFactor = 6
+        /// HMU_WAIT_FACTOR (Resource.py:130).
+        static let hmuWaitFactor = 3.5
         static let retryGrace: Duration = .milliseconds(250)
         static let perRetryDelay: Duration = .milliseconds(500)
         static let senderGrace: Duration = .seconds(10)
         static let processingGrace: Duration = .seconds(1)
+        /// A link's part size: MTU 500 − HEADER_MAXSIZE 35 − IFAC_MIN_SIZE 1 (Resource.py:346).
+        public static let defaultSDU = 464
+        /// A handshake's bytes when the link's own are not given: a LINKREQUEST (19-byte header,
+        /// 64-byte keys, 3 signalling bytes) and its LRPROOF (19 + 64 signature + 32 key + 3).
+        public static let nominalEstablishmentCost = 86 + 118
+    }
+
+    static func seconds(_ d: Duration) -> Double {
+        Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+    }
+
+    /// Reference `update_eifr` (Resource.py:565-575), in bits per second: the measured per-round
+    /// data rate once there is one, else the link's previous resource's, else the handshake's
+    /// bytes over the rtt. An rtt of 0 (a frozen test clock) gives an unbounded rate, so the
+    /// watchdog falls back to its fixed grace terms, as the rtt-only watchdog did at rtt 0.
+    static func updateEIFR(_ s: inout State) {
+        let rtt = s.transferRTT ?? seconds(s.rtt)
+        let eifr: Double
+        if s.requestDataRate != 0 {
+            eifr = s.requestDataRate * 8
+        } else if let previous = s.previousEIFR, previous > 0 {
+            eifr = previous
+        } else {
+            eifr = rtt > 0 ? Double(max(s.establishmentCost, 1) * 8) / rtt : .infinity
+        }
+        s.eifr = eifr
+    }
+
+    /// Reference receiver watchdog, TRANSFERRING branch (Resource.py:611-646): how long after
+    /// `lastActivity` the receiver re-requests. Before any part of the transfer has arrived it allows
+    /// `partTimeoutFactor · 3·sdu / eifr` (reference's own units, bytes over bits per second); after,
+    /// `partTimeoutFactor` times the outstanding parts' time at the expected rate, plus the hashmap
+    /// update's when one is awaited; plus RETRY_GRACE_TIME and PER_RETRY_DELAY per retry used.
+    static func receiverWatchdogWait(_ s: inout State) -> Double {
+        updateEIFR(&s)
+        let eifr = s.eifr ?? .infinity
+        let sdu = Double(s.sdu)
+        let extraWait = Double(Const.maxRetries - s.retriesLeft) * seconds(Const.perRetryDelay)
+        let grace = seconds(Const.retryGrace)
+        let factor = Double(s.partTimeoutFactor)
+        if s.requestResponseRate != 0 {
+            let hmuWait = (s.waitingForHMU || s.outstanding.isEmpty) ? sdu * 8 * Const.hmuWaitFactor / eifr : 0
+            let timeOfFlight = Double(s.outstanding.count) * sdu * 8 / eifr
+            return factor * timeOfFlight + hmuWait + grace + extraWait
+        }
+        return factor * (3 * sdu) / eifr + grace + extraWait
     }
 
     enum CancelID: Hashable { case watchdog }
@@ -193,10 +282,14 @@ public struct ResourceTransfer {
                 return try? p.packed()
             }
 
-            func armReceiverWatchdog(_ s: State) -> Effect<Action> {
-                let timeout = s.rtt * s.partTimeoutFactor
-                    + Const.retryGrace
-                    + Const.perRetryDelay * (Const.maxRetries - s.retriesLeft)
+            // Read only where the receiver measures or arms, so a sender never needs a date.
+            var now: Double { date.now.timeIntervalSince1970 }
+
+            // The deadline is `lastActivity` + the reference wait, re-armed at every activity, as
+            // reference's polling watchdog re-reads `last_activity` (Resource.py:621-623).
+            func armReceiverWatchdog(_ s: inout State) -> Effect<Action> {
+                let wait = Self.receiverWatchdogWait(&s)
+                let timeout = Duration.seconds(max(0, s.lastActivity + wait - now))
                 let c = clock
                 return .run { send in
                     try await c.sleep(for: timeout)
@@ -208,7 +301,9 @@ public struct ResourceTransfer {
                 let timeout: Duration
                 switch s.status {
                 case .advertised:
-                    timeout = s.rtt * Const.partTimeoutFactor + Const.processingGrace
+                    // Reference: `adv_sent + link.rtt · TRAFFIC_TIMEOUT_FACTOR + PROCESSING_GRACE`
+                    // (Resource.py:387, :590).
+                    timeout = s.rtt * Const.trafficTimeoutFactor + Const.processingGrace
                 case .transferring:
                     timeout = s.rtt * Const.partTimeoutFactor * Const.maxRetries + Const.senderGrace
                 case .awaitingProof:
@@ -256,7 +351,7 @@ public struct ResourceTransfer {
             }
 
             func requestNextWindow(_ s: inout State) -> Effect<Action> {
-                if s.waitingForHMU { return armReceiverWatchdog(s) }   // await the HMU; don't spam REQs
+                if s.waitingForHMU { return armReceiverWatchdog(&s) }  // await the HMU; don't spam REQs
                 let received = Set(s.receivedParts.keys)
                 let req = Resource.nextWindowRequest(
                     receivedIndices: received, hashmap: s.knownHashmap,
@@ -274,13 +369,18 @@ public struct ResourceTransfer {
                 let linkID = s.linkID
                 let interfaceID = s.interfaceID
                 let sessionKey = s.sessionKey
-                let watchdog = armReceiverWatchdog(s)
                 let p = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
                                destinationType: .link, context: .resourceRequest, contextFlag: false, hops: 0,
                                destinationHash: linkID, transportId: nil,
                                payload: Link.encrypt(payload, sessionKey: sessionKey))
                 guard let raw = try? p.packed() else { return .none }
-                return .merge(.send(.delegate(.transmit(interfaceID, raw))), watchdog)
+                // Reference `request_next` after `request_packet.send()` (Resource.py:997-1001).
+                s.lastActivity = now
+                s.requestSentAt = now
+                s.requestSentBytes = raw.count
+                s.receivedBytesAtRequest = s.receivedBytes
+                s.awaitingRoundResponse = true
+                return .merge(.send(.delegate(.transmit(interfaceID, raw))), armReceiverWatchdog(&s))
             }
 
             switch action {
@@ -311,8 +411,12 @@ public struct ResourceTransfer {
                 state.hashmapHeight = adv.hashmap.count / Resource.mapHashLength
                 state.waitingForHMU = false
                 state.window = ResourceWindow()
+                // A link's next incoming resource starts at the window its last one ended with; the
+                // ceiling stays the slow one (Resource.py:194-195, :219-222).
+                if let previous = state.previousWindow, previous > 0 { state.window.window = previous }
                 state.consecutiveCompletedHeight = -1
                 state.retriesLeft = Const.maxRetries
+                state.lastActivity = now
                 state.status = .requesting
                 let request = requestNextWindow(&state)
                 return .merge(request, progress(&state))              // 0 of the whole: the transfer starts
@@ -412,22 +516,52 @@ public struct ResourceTransfer {
                         if Data(m[j..<(j + 4)]) == mh { index = gi; break }
                         gi += 1; j += 4
                     }
-                    guard let idx = index, state.receivedParts[idx] == nil else { return .none }
-                    state.receivedParts[idx] = chunk
-                    state.outstanding.remove(idx)
-                    state.status = .transferring
-                    if !state.receivedFirstPart {
+                    guard let idx = index else { return .none }       // another transfer's part
+                    // Reference `receive_part` (Resource.py:850-875): any part of this resource is
+                    // activity and restores the retries; the first one after a request measures
+                    // the round trip, and its rate counts toward the fast window tier.
+                    state.lastActivity = now
+                    state.retriesLeft = Const.maxRetries
+                    if state.awaitingRoundResponse {
+                        state.awaitingRoundResponse = false
+                        let rtt = now - (state.requestSentAt ?? now)
                         state.receivedFirstPart = true
                         state.partTimeoutFactor = Const.partTimeoutFactorAfterRTT
+                        if let current = state.transferRTT {
+                            if rtt < current { state.transferRTT = max(current - current * 0.05, rtt) }
+                            else if rtt > current { state.transferRTT = min(current + current * 0.05, rtt) }
+                        } else {
+                            state.transferRTT = Self.seconds(state.rtt)
+                        }
+                        if rtt > 0 {
+                            state.requestResponseRate = Double(data.count + state.requestSentBytes) / rtt
+                            state.window = state.window.notingRequestResponseRate(state.requestResponseRate)
+                        }
                     }
+                    // Already have it (a part re-sent after a re-request): only the activity counts.
+                    guard state.receivedParts[idx] == nil else { return armReceiverWatchdog(&state) }
+                    state.receivedParts[idx] = chunk
+                    state.receivedBytes += chunk.count
+                    state.outstanding.remove(idx)
+                    state.status = .transferring
                     while state.receivedParts[state.consecutiveCompletedHeight + 1] != nil {
                         state.consecutiveCompletedHeight += 1
                     }
                     let reported = progress(&state)
-                    guard state.outstanding.isEmpty else { return .merge(reported, armReceiverWatchdog(state)) }
+                    guard state.outstanding.isEmpty else { return .merge(reported, armReceiverWatchdog(&state)) }
                     // round complete
                     if state.receivedParts.count < Int(state.expectedParts) {
                         state.window = state.window.grown()
+                        // The round's data rate: what it brought since its request (Resource.py:921-940).
+                        if let sentAt = state.requestSentAt {
+                            let rtt = now - sentAt
+                            if rtt != 0 {
+                                state.requestDataRate = Double(state.receivedBytes - state.receivedBytesAtRequest) / rtt
+                                Self.updateEIFR(&state)
+                                state.receivedBytesAtRequest = state.receivedBytes
+                                state.window = state.window.notingRoundDataRate(state.requestDataRate)
+                            }
+                        }
                         state.retriesLeft = Const.maxRetries
                         return .merge(reported, requestNextWindow(&state))
                     }
@@ -518,6 +652,9 @@ public struct ResourceTransfer {
                     state.knownHashmap.append(chunkBytes)
                     state.hashmapHeight = state.knownHashmap.count / Resource.mapHashLength
                     state.waitingForHMU = false
+                    // Activity, and the retries restored (`hashmap_update_packet`, Resource.py:494-495).
+                    state.lastActivity = now
+                    state.retriesLeft = Const.maxRetries
                     return requestNextWindow(&state)
 
                 default:

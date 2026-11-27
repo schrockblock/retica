@@ -148,6 +148,14 @@ public struct LinkSession {
         /// sender then sees the transfer REJECTED (Link.py:1208-1215, Resource.py:1148-1151).
         /// `LinkPlane` sets it on a responder link from `LinkPlane.State.incomingResourceLimits`.
         public var incomingResourceLimit: Int? = nil
+        /// Bytes of this link's handshake, reference `establishment_cost`: the LINKREQUEST and the
+        /// LRPROOF (Link.py:215, :401, :459, :496).
+        public var establishmentCost: Int = 0
+        /// The window and expected rate this link's last completed incoming Resource ended with
+        /// (reference `last_resource_window` / `last_resource_eifr`, Link.py:1344-1348); the next
+        /// one starts from them (Resource.py:219-224).
+        public var lastResourceWindow: Int? = nil
+        public var lastResourceEIFR: Double? = nil
         /// Initiator: link to a known destination identity.
         public init(id: UUID = UUID(), initiatorTo destinationIdentity: Identity, destinationHash: Data,
                     interfaceID: InterfaceID, ephemeral: Identity = Identity(),
@@ -522,6 +530,7 @@ public struct LinkSession {
                 // only throw on a misconfigured caller. The fix is defensive.
                 guard let raw = try? packet.packed()
                 else { return .send(.delegate(.establishmentFailed(.handshakeRejected))) }
+                state.establishmentCost = raw.count                      // Link.py:401
                 let id = state.interfaceID
                 // Register our linkID with Transport (so it never relays or shadows this link) in
                 // the same reducer turn as the transmit. This defeats the reflected-LINKREQUEST
@@ -597,6 +606,7 @@ public struct LinkSession {
                 // `LinkPlane`'s role gate, so no spurious `linkFailed` escapes.
                 guard let raw = try? packetOut.packed()
                 else { return .send(.delegate(.establishmentFailed(.handshakeRejected))) }
+                state.establishmentCost = data.count + raw.count         // Link.py:215, :459
                 let id = state.interfaceID
                 // Register our responder linkID before the proof transmit — same F13 timing
                 // guarantee as the initiator path in `.establish`: a reflection is a post-transmit
@@ -675,6 +685,7 @@ public struct LinkSession {
                     state.status = .active
                     state.activatedAt = now
                     state.lastInbound = now
+                    state.establishmentCost += data.count                // Link.py:496
                     let rtt = now - (state.requestedAt ?? now)
                     state.rtt = rtt
                     let cipher = Link.encrypt(MsgPack.encode(rtt), sessionKey: key)
@@ -802,7 +813,11 @@ public struct LinkSession {
                     let transferRTT: Duration = .seconds(state.rtt ?? 1)
                     state.transfers.append(ResourceTransfer.State(
                         receivingOn: state.linkID, sessionKey: state.sessionKey,
-                        interfaceID: state.interfaceID, rtt: transferRTT, id: newID))
+                        interfaceID: state.interfaceID, rtt: transferRTT,
+                        establishmentCost: state.establishmentCost > 0
+                            ? state.establishmentCost : ResourceTransfer.Const.nominalEstablishmentCost,
+                        previousWindow: state.lastResourceWindow, previousEIFR: state.lastResourceEIFR,
+                        id: newID))
                     state.transfers[id: newID]?.resourceHash = adv.hash
                     let accept = Effect<Action>.send(.transfer(.element(id: newID, action: .accept(data))))
                     if adv.isResponse, let rid = adv.requestID {
@@ -1057,6 +1072,7 @@ public struct LinkSession {
                 let packed = MsgPack.encode(.array([.double(date.now.timeIntervalSince1970),
                                                     .bin(pathHash), MsgPack.decodeValue(data) ?? .null]))
                 let ifID = state.interfaceID
+                // Reference `rtt · TRAFFIC_TIMEOUT_FACTOR + RESPONSE_MAX_GRACE_TIME · 1.125` (Link.py:577).
                 let timeout = (state.rtt ?? 0.5) * 6 + 11.25
                 if packed.count <= Self.requestMDU {
                     let packet = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
@@ -1183,6 +1199,7 @@ public struct LinkSession {
                 let packetHash = packet.packetHash
                 guard let raw = try? packet.packed() else { return .none }
                 state.pendingDataReceipts[packetHash] = token
+                // Reference `max(rtt · 6, 5 ms)` (Packet.py:430), with ReTiCA's 11.25 s grace on top.
                 let timeout = (state.rtt ?? 0.5) * 6 + 11.25
                 return .merge(
                     .send(.delegate(.transmit(state.interfaceID, raw))),
@@ -1261,6 +1278,11 @@ public struct LinkSession {
                 return .send(.delegate(.transmit(ifID, raw)))
             case let .transfer(.element(elementID, .delegate(.received(payload)))):
                 let adv = state.transfers[id: elementID]?.advertisement
+                // Reference `Link.resource_concluded` for an incoming resource (Link.py:1344-1348).
+                if let done = state.transfers[id: elementID], done.role == .receiver {
+                    state.lastResourceWindow = done.window.window
+                    state.lastResourceEIFR = done.eifr
+                }
                 state.transfers.remove(id: elementID)          // GC the completed receiver
                 if adv?.isRequest == true {
                     guard case let .array(items)? = MsgPack.decodeValue(payload), items.count == 3,
