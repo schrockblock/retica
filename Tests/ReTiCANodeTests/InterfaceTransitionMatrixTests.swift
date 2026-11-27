@@ -119,8 +119,21 @@ import Foundation
 // silenced, not suspended by iOS (BLE background modes are not modelled); BLE throughput is
 // unmodelled (fragments arrive at once), so BLE airtime is 0 in the bounds.
 //
-// Known issues found by this matrix are wrapped per clause (`TransitionKnownIssues`: IS-24, IS-26);
+// Known issues found by this matrix are wrapped per clause (`TransitionKnownIssues`: IS-24);
 // which (clause, cell) each wraps is generated from the runs into InterfaceTransitionKnownIssues.swift.
+// IS-26 is ACCEPTED (reference does the same): its cells' bound holds reference's advertisement
+// schedule into a half-open link (`halfOpenAdvertisement`, `is26Schedule`), asserted as `.accepted`.
+//
+// COST GUARD, LINKS, FRAMES AND UPLOADS (Task 11b fix round 1): beside path requests and announces,
+// an online cell holds alice's link requests to bob to one per link the router asked for (+ 1), and
+// the router's asks to one per establishment timeout or retry wait, the shorter (no-fault + 1); a
+// node cell holds her link requests to one per ask (+ 2) and, for a Resource, the propagated copy to
+// ONE upload. Mutation evidence (working tree only): the six LongFast node cells of Task 11b with
+// the sender's rtt undone re-upload and fail `uploads`; two link requests per router ask fail
+// `links` in online and node cells. Alice's frames on the cell's radio media are counted and printed
+// on every CELL line (`frames`, compared run to run by Scripts/transition-matrix/compare-runs.py) but
+// not bounded: no frame allowance tried failed under a mutation without the re-sent parts and
+// retries reference also spends explaining it, or failing the outcome first.
 // IS-21, IS-22 and IS-25 (one root: an rtt measured on an unqueued fragment fed to timers with no
 // airtime or rate term) were fixed in Task 11b and their wrappers removed; with the fix undone their
 // cells fail again (task-11b-report.md). IS-20 is ACCEPTED (reference does the same): its cells assert
@@ -1024,6 +1037,13 @@ struct TransitionTimers {
         }
     }
 
+    /// A link's keepalive on an interface of `bitrate`, from its floored rtt
+    /// (`LinkSession.State.effectiveKeepalive`): 360 s on LongFast and MeshCore.
+    static func keepalive(bitrate: Int) -> Double {
+        let rtt = LinkTiming.handshakeAirtime(bytes: ResourceTransfer.Const.nominalEstablishmentCost, bitrate: bitrate)
+        return min(max(rtt * LinkSession.keepaliveMaxRTTRatio, LinkSession.keepaliveMin), LinkSession.keepaliveMax)
+    }
+
     // Packet sizes on the air (bytes), taken high so the airtime is not under-counted: a path request
     // (19 B header + 48 B), the announce answering it (keys 64 + name hash + random + signature 64 +
     // app data), a single-packet "hi" with its encryption, a packet proof (hash + signature), a link
@@ -1125,8 +1145,13 @@ enum TransitionClause: String, Sendable {
     case outcome, inbox, medium, bound, requests, announces, pushed, stored, collected, neverFailed, pushProof
     /// Burst cells: no two of alice's path requests for bob within one reference debounce window.
     case spacing
-    /// IS-20 cells: the reference-equal behaviour (accepted), asserted plainly.
+    /// IS-20 cells: the reference-equal behaviour (accepted), asserted plainly. IS-26 cells: their
+    /// bound, with reference's advertisement schedule into a half-open link in it.
     case accepted
+    /// Cost guard: alice's link requests (link churn).
+    case links
+    /// Cost guard, node cells of a Resource: the propagated copy was uploaded once.
+    case uploads
 }
 
 enum TransitionKnownIssues {
@@ -1139,11 +1164,26 @@ enum TransitionKnownIssues {
     /// The same, by a cell's `testDescription` (transition cells and burst cells share the table).
     static func issue(_ description: String, _ clause: TransitionClause) -> (text: String, intermittent: Bool)? {
         guard let entry = TransitionKnownIssueCells.table["\(clause.rawValue)|\(description)"] else { return nil }
-        let text = switch entry.id {
-        case "IS-26": is26
-        default: is24
-        }
-        return (text, entry.intermittent)
+        return (is24, entry.intermittent)
+    }
+
+    /// IS-26, ACCEPTED: a Resource to a recipient flapping on LongFast, whose link can be left
+    /// half-open (see `is26`). Its bound holds `is26Schedule`.
+    static func halfOpenAdvertisement(_ cell: TransitionCell) -> Bool {
+        cell.first == .meshtastic(preset: .longFast) && cell.transition == .flapping
+            && cell.recipient == .online && cell.size == .resource
+    }
+
+    /// Reference's schedule of an advertisement into a half-open LongFast link: five sends (the
+    /// first and MAX_ADV_RETRIES 4, Resource.py:132), each waiting `rtt · 6 + PROCESSING_GRACE`
+    /// (Resource.py:387, :590) at the link's rtt there (the handshake's airtime, ≈ 8.08 s), unless the
+    /// link's stale time (720 s, Link.py:883-884) ends it first: about 247 s.
+    static var is26Schedule: Double {
+        let longFast = MeshtasticModemPreset.pacedBitrate(MeshtasticPreset.longFast.rawValue)
+        let rtt = LinkTiming.handshakeAirtime(bytes: ResourceTransfer.Const.nominalEstablishmentCost, bitrate: longFast)
+        let sends = Double(1 + ResourceTransfer.Const.maxAdvRetries)
+        let stale = 2 * TransitionTimers.keepalive(bitrate: longFast)
+        return min(sends * (rtt * Double(ResourceTransfer.Const.trafficTimeoutFactor) + 1), stale)
     }
 
     /// IS-20, ACCEPTED: the cells whose reference-equal behaviour is asserted instead of the promise.
@@ -1170,17 +1210,19 @@ enum TransitionKnownIssues {
     // in-flight rate with reference's window tiers (`ResourceTransfer.receiverWatchdogWait`,
     // `ResourceWindow`), and a lost link-packet proof tears the delivery link down (`LXMFNode`).
     // Their 130 wrapped clauses on 89 cells were removed; task-11b-report.md has the ledger.
+    /// Not a wrapper: why the IS-26 cells' bound holds `is26Schedule`, asserted as `.accepted`.
     static let is26 = """
-        IS-26 (a 2000 B message to a recipient flapping on LongFast takes ~20 s over its bound; reference-equal, \
-        read): alice's LRRTT goes out while bob is off, so bob's link never activates (ReTiCA drops it at its \
+        IS-26, ACCEPTED (reference does the same, read not run): a 2000 B message to a recipient flapping on \
+        LongFast took ~20 s over the flapping bound. Alice's LRRTT goes out while bob is off, so bob's link never activates (ReTiCA drops it at its \
         45.6 s responder establishment timeout, LinkTiming.responderEstablishmentTimeout), while alice's is \
         active. Her advertisement is resent every 6·rtt + 1 = 49.5 s (Resource.py:387, :590) into the half-open \
         link and the Resource fails after five (~250 s); LXMF then tears the link down and the next link \
         delivers (confirmed at 488 s, bound 467.6 s). Reference does the same, read not run: a responder link \
         without its LRRTT keeps ACCEPT_NONE (RNS Link.py:250, :1152) and ignores the advertisement, and its \
         stale time on LongFast is 720 s. Before Task 11b the 60 s stale time of a ≈0 s rtt ended the half-open \
-        link sooner (its keepalive every 5 s also put one 8 s fragment on the air every 5 s). The bound omits \
-        the advertisement retry schedule.
+        link sooner (its keepalive every 5 s also put one 8 s fragment on the air every 5 s). These cells' \
+        bound holds the schedule (`is26Schedule`: five sends of 6·rtt + 1, or the 720 s stale time if sooner), \
+        so a change that departs from reference's schedule is seen.
         """
     static let is24 = """
         IS-24 (ReTiCA asks for paths up to ~8.5× as often as reference on a slow interface): the router debounces \
@@ -1201,12 +1243,19 @@ enum TransitionKnownIssues {
 enum TransitionScenario {
     /// What one run measured.
     struct Measured {
-        /// No-fault runs: alice's path requests for bob and both sides' full announces, counted from
-        /// the fault point, after each virtual second (index = seconds since that point).
-        var series: [(requests: Int, full: Int)] = []
+        /// What a run had spent by one moment, counted from the fault point (a no-fault run's from
+        /// the same point): alice's path requests for bob, full announces, link requests to bob,
+        /// announces of any kind, and frames on the cell's radio media.
+        struct Cost {
+            var requests = 0, full = 0, links = 0, announces = 0, frames = 0
+            /// Links to bob the router asked for (each should be one link request).
+            var asks = 0
+        }
+        /// No-fault runs: the cost after each virtual second (index = seconds since that point).
+        var series: [Cost] = []
 
-        func at(_ seconds: Double) -> (requests: Int, full: Int) {
-            guard !series.isEmpty else { return (0, 0) }
+        func at(_ seconds: Double) -> Cost {
+            guard !series.isEmpty else { return Cost() }
             return series[min(series.count - 1, max(0, Int(seconds.rounded(.up))))]
         }
     }
@@ -1431,8 +1480,10 @@ enum TransitionScenario {
         case .flapping:
             // Reference reaches the second by rediscovery whatever the first does; the message may
             // also go on the first in an on window, so it is given the slower medium's delivery.
+            // IS-26 cells add reference's advertisement schedule into a half-open link.
             return timers.stale(cell.size) - TransitionTimers.deliver(cell.second, cell.size)
                 + max(TransitionTimers.deliver(cell.first, cell.size), TransitionTimers.deliver(cell.second, cell.size))
+                + (TransitionKnownIssues.halfOpenAdvertisement(cell) ? TransitionKnownIssues.is26Schedule : 0)
         case .silentLongAgo:
             // Past the timeout a spawned interface at alice is gone (LAN eviction, BLE supervision,
             // the accepted connection's keepalive) and its route culled. On `.hub` and `.uplink`
@@ -1479,8 +1530,26 @@ enum TransitionScenario {
         }
         /// The window after the outcome, in which a duplicate or a late failure would show.
         func onceWindow() async { await calm(90, coarse: 15) }
-        let marks = (alice: alice.controlMark, bob: bob.controlMark)
+        let marks = (alice: alice.controlMark, bob: bob.controlMark, links: alice.linkRequestMark,
+                     asks: alice.routerLinkAskMark)
         let ups0 = (alice: alice.interfaceUps, bob: bob.interfaceUps)
+        // The cost guard's radio media (frames are counted on these) and what alice spent so far.
+        let radios = Set([first, second] + [nodeMedium(cell)].compactMap { $0 }).filter(\.isRadio)
+        func spent() -> Measured.Cost {
+            Measured.Cost(requests: alice.pathRequestsSent(for: bob.address, since: marks.alice),
+                          full: alice.fullAnnouncesSent(since: marks.alice),
+                          links: alice.linkRequestsSent(to: bob.address, since: marks.links),
+                          announces: alice.announcesSent(since: marks.alice),
+                          frames: radios.reduce(0) { $0 + world.framesWritten(by: alice, on: $1, since: faultAt) },
+                          asks: alice.routerLinkAsks(to: bob.address, since: marks.asks))
+        }
+        /// A Resource's propagated copy goes to the node once: a second upload means the first
+        /// transfer was given up while reference's would still be running.
+        func checkOneUpload() {
+            guard cell.size == .resource else { return }
+            let uploads = alice.propagatedUploads(resources: true)
+            check(uploads == 1, .uploads, cell, "the propagated copy was uploaded once: \(uploads)")
+        }
 
         // The transition, up to the send.
         if fault {
@@ -1536,6 +1605,7 @@ enum TransitionScenario {
         // What reaching it cost, counted at that moment: alice's path requests for bob, both sides'
         // full announces, both sides' interface ups.
         var costAtConfirmation = (requests: 0, full: 0, ups: 0)
+        var spentAtConfirmation = Measured.Cost()
         // When the node took it, and when the hub was first handed a packet for bob to push (sampled
         // the same way, so a time inside the flap loop is read where it happened).
         var storedAt: Duration?
@@ -1548,6 +1618,7 @@ enum TransitionScenario {
             costAtConfirmation = (alice.pathRequestsSent(for: bob.address, since: marks.alice),
                                   alice.fullAnnouncesSent(since: marks.alice),
                                   alice.interfaceUps - ups0.alice)
+            spentAtConfirmation = spent()
         }
         // Registered and asleep: the phone's extension proves a pushed copy the moment it is pushed
         // (`MessagingWorld.extensionProves`), whenever that is, a flap loop included.
@@ -1601,11 +1672,8 @@ enum TransitionScenario {
         case .online:
             if !fault {
                 // The baseline: counts after every second from the fault point, up to the cap.
-                var series: [(requests: Int, full: Int)] = []
-                func sample() {
-                    series.append((alice.pathRequestsSent(for: bob.address, since: marks.alice),
-                                   alice.fullAnnouncesSent(since: marks.alice)))
-                }
+                var series: [Measured.Cost] = []
+                func sample() { series.append(spent()) }
                 // Sampled every 5 s; a window reads the next sample at or after it (`at`), which
                 // counts up to 5 s more of the baseline than the fault case had: lenient, never strict.
                 sample()
@@ -1643,7 +1711,7 @@ enum TransitionScenario {
             }
             let media = bob.arrivalMedia(since: mark)
             await onceWindow()
-            print("CELL \(cell.testDescription) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) full \(full) ups \(ups) window \(Int(window))")
+            print("CELL \(cell.testDescription) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) full \(full) ups \(ups) window \(Int(window)) links \(spentAtConfirmation.links) frames \(spentAtConfirmation.frames) attempts \(alice.attemptsCounted(for: hash))")
             if TransitionKnownIssues.acceptedAsReference(cell) {
                 // IS-20, ACCEPTED: reference does the same (see `TransitionKnownIssues.is20`). The cell
                 // asserts that behaviour, so a change that departs from it is seen.
@@ -1672,8 +1740,11 @@ enum TransitionScenario {
                 mediaOK = media == [second]
             }
             check(mediaOK, .medium, cell, "it arrived by \(expectedMedia): \(media.map(\.testDescription).sorted())")
-            check((took ?? .infinity) - resolution <= bound, .bound, cell,
-                  "confirmed within \(String(format: "%.1f", bound)) s of the send: \(took.map { String(format: "%.1f", $0) } ?? "never")")
+            // IS-26, ACCEPTED (reference does the same): the bound holds reference's advertisement
+            // schedule into a half-open link (`TransitionKnownIssues.is26`).
+            let halfOpen = TransitionKnownIssues.halfOpenAdvertisement(cell)
+            check((took ?? .infinity) - resolution <= bound, halfOpen ? .accepted : .bound, cell,
+                  "\(halfOpen ? "accepted (IS-26, reference does the same, its advertisement schedule in the bound): " : "")confirmed within \(String(format: "%.1f", bound)) s of the send: \(took.map { String(format: "%.1f", $0) } ?? "never")")
             // Cost guard: against the same cell with no fault.
             let key = "\(first.testDescription)|\(second.testDescription)|\(cell.size.rawValue)"
             var baseline = baselines[key]
@@ -1691,6 +1762,20 @@ enum TransitionScenario {
                 let allowedAnnounces = base.full + ups
                 check(full <= allowedAnnounces, .announces, cell,
                       "full announces \(full) ≤ no-fault \(base.full) over the same \(Int(window)) s + \(ups) of alice's interface ups (one host announce each)")
+                // Link churn, two ways. Each link the router asks for is one link request (a second
+                // means links multiplied below the router); and the router holds one link to bob at a
+                // time and asks for the next only after the last failed, at most once per
+                // establishment timeout or retry wait, the shorter.
+                let spent = spentAtConfirmation
+                check(spent.links <= spent.asks + 1, .links, cell,
+                      "link requests to bob \(spent.links) ≤ the router's \(spent.asks) asks + 1 (one link request per ask)")
+                let spacing = [timers.establishFirst, timers.establishSecond, timers.retryFirst, timers.retrySecond].min()!
+                let allowedAsks = base.asks + Int(took / spacing) + 1
+                check(spent.asks <= allowedAsks, .links, cell,
+                      "link requests: the router asked for \(spent.asks) links to bob ≤ no-fault \(base.asks) + ⌊\(Int(took))/\(String(format: "%.1f", spacing))⌋ + 1 (one link at a time)")
+                // Frames are printed on the CELL line, not bounded here: an allowance relative to the
+                // no-fault run moves with it, and no production mutation tried (a 2 s keepalive, two
+                // links per request) failed one before it failed the outcome (fix round 1 report).
             }
             await world.shutDown()
             return nil
@@ -1744,10 +1829,20 @@ enum TransitionScenario {
             note()
             let took = decided ? storedAt.map(since) : nil
             let storedBound = timers.stored(cell.size, nodeMedium: nodeMedium(cell)!)
-            print("CELL \(cell.testDescription) stored \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", storedBound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) storedCount \(node.storedCount)")
+            // Link requests to bob and to the node, up to the outcome.
+            let linksToStore = alice.linkRequestsSent(since: marks.links)
+            print("CELL \(cell.testDescription) stored \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", storedBound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) storedCount \(node.storedCount) links \(linksToStore) frames \(spent().frames)")
             check(took != nil, .stored, cell, "the node took it: \(alice.outcomes(of: hash).map(Self.name))")
             check((took ?? .infinity) - resolution <= storedBound, .bound, cell,
                   "stored within \(String(format: "%.1f", storedBound)) s: \(took.map { String(format: "%.1f", $0) } ?? "never")")
+            if let took {
+                // Each link the router asked for (to bob or the node) is one link request; two more
+                // allowed for links opened outside the router (none expected).
+                let asks = alice.routerLinkAsks(since: marks.asks)
+                check(linksToStore <= asks + 2, .links, cell,
+                      "link requests \(linksToStore) ≤ the router's \(asks) asks + 2 (one link request per ask)")
+                // Frames are printed on the CELL line, not bounded (see the header).
+            }
             if cell.recipient == .off {
                 // Past the delivery copy's last attempt (six opportunistic attempts, LXMRouter.py:3108;
                 // five link establishments) on the slowest medium.
@@ -1758,6 +1853,7 @@ enum TransitionScenario {
                       .neverFailed, cell, "never failed: \(alice.outcomes(of: hash).map(Self.name))")
                 check(node.storedCount == 1, .outcome, cell, "stored on the node once: \(node.storedCount)")
                 check(bob.inbox.isEmpty, .inbox, cell, "nothing reached bob's phone, which is off: \(bob.inbox.count)")
+                checkOneUpload()
             } else {
                 await wake(world, bob, pushed: cell.recipient == .asleepRegistered
                            ? world.pushedPackets(for: bob, includingLinkRequests: true) : [])
@@ -1773,6 +1869,7 @@ enum TransitionScenario {
                 check(!alice.outcomes(of: hash).contains(.failed(hash)), .neverFailed, cell,
                       "never failed: \(alice.outcomes(of: hash).map(Self.name))")
                 check(node.storedCount == 1, .outcome, cell, "stored on the node once: \(node.storedCount)")
+                checkOneUpload()
             }
             await world.shutDown()
             return nil

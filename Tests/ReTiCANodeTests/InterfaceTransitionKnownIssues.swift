@@ -1,6 +1,7 @@
 // GENERATED from the matrix runs' failure lists (fix round 1: t8-gen-known.py; fix round 2 adds
 // to it: t8r2-gen-known.py; Task 11b dropped the IS-21, IS-22 and IS-25 entries that no longer fail
-// and added IS-26 from its full run, t11b-known.py): every (clause, cell) that failed, with its
+// and added IS-26 from its full run, t11b-known.py; its fix round 1 removed IS-26, now asserted as
+// accepted with reference's schedule in its bound): every (clause, cell) that failed, with its
 // known issue. Do not edit by hand; regenerate from a run.
 
 enum TransitionKnownIssueCells {
@@ -18,9 +19,5 @@ enum TransitionKnownIssueCells {
         "spacing|meshCore→uplink silentRecently online 431+tiny": ("IS-24", false),
         "spacing|meshtastic(longFast)→uplink silentRecently online 431+tiny": ("IS-24", false),
         "spacing|uplink→meshCore silentRecently online 431+tiny": ("IS-24", false),
-        "bound|meshtastic(longFast)→ble flapping online 2000": ("IS-26", false),
-        "bound|meshtastic(longFast)→meshCore flapping online 2000": ("IS-26", false),
-        "bound|meshtastic(longFast)→rnode flapping online 2000": ("IS-26", false),
-        "bound|meshtastic(longFast)→uplink flapping online 2000": ("IS-26", false),
     ]
 }

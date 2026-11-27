@@ -1398,6 +1398,14 @@ final class Messenger {
         let controlOut = LockIsolated<[ControlPacket]>([])
         /// Every PROOF packet that reached this client's Transport (context, destination, interface).
         let proofsIn = LockIsolated<[String]>([])
+        /// Every LINKREQUEST this client's Transport handed an interface: its destination and packet
+        /// hash (one request on three interfaces is one hash), in order (`Messenger.linkRequestMark`).
+        let linkRequestsOut = LockIsolated<[(destination: Data, hash: Data)]>([])
+        /// Propagated copies the router started uploading to a node (as a Resource or a packet), in order.
+        /// (true: as a Resource.)
+        let propagatedUploads = LockIsolated<[Bool]>([])
+        /// Every link the router asked for (`.requestLink`), by destination, in order.
+        let routerLinkAsks = LockIsolated<[Data]>([])
 
         /// An announce (`fullAnnounceOf`: its destination, when not a path response) or a path request
         /// (`requested` and `tag`) handed to `interface`.
@@ -1478,8 +1486,23 @@ final class Messenger {
                 lastPathAskWasRediscovery.setValue(false)
             case let .endpoint(.delegate(.ratchetsChanged(_, ring))):
                 ratchetRing.setValue(ring)
+            case let .endpoint(.linkPlane(.delegate(.transmit(_, raw)))):
+                // Link packets leave through the link plane, not Transport's transmit.
+                guard let packet = Packet(raw: raw), packet.packetType == .linkRequest else { break }
+                let entry = (destination: packet.destinationHash, hash: packet.packetHash)
+                linkRequestsOut.withValue { $0.append(entry) }
+            case let .router(.delegate(.requestLink(dest))):
+                routerLinkAsks.withValue { $0.append(dest) }
+            case .router(.delegate(.sendPropagated)):
+                propagatedUploads.withValue { $0.append(true) }
+            case .router(.delegate(.sendPropagatedPacket)):
+                propagatedUploads.withValue { $0.append(false) }
             case let .endpoint(.transport(.delegate(.transmit(id, raw)))):
                 guard let packet = Packet(raw: raw) else { break }
+                if packet.packetType == .linkRequest {
+                    let entry = (destination: packet.destinationHash, hash: packet.packetHash)
+                    linkRequestsOut.withValue { $0.append(entry) }
+                }
                 if packet.packetType == .announce {
                     let full = packet.context != .pathResponse ? packet.destinationHash : nil
                     controlOut.withValue { $0.append(ControlPacket(interface: id, fullAnnounceOf: full)) }
@@ -1606,6 +1629,35 @@ final class Messenger {
 
     /// Every PROOF packet that reached this client's Transport, one line each (for diagnosing a run).
     var proofsReceived: [String] { journal.proofsIn.value }
+
+    /// How many LINKREQUESTs this client's Transport has sent so far: a mark for `linkRequestsSent`.
+    var linkRequestMark: Int { journal.linkRequestsOut.value.count }
+
+    /// How many links the router has asked for so far: a mark for `routerLinkAsks`.
+    var routerLinkAskMark: Int { journal.routerLinkAsks.value.count }
+
+    /// Links the router asked for after `mark`, to `destination` or to any.
+    func routerLinkAsks(to destination: Data? = nil, since mark: Int) -> Int {
+        journal.routerLinkAsks.value.dropFirst(mark).filter { destination == nil || $0 == destination }.count
+    }
+
+    /// Distinct link requests (by packet hash) sent after `mark`, to `destination` or to any.
+    func linkRequestsSent(to destination: Data? = nil, since mark: Int) -> Int {
+        Set(journal.linkRequestsOut.value.dropFirst(mark)
+            .filter { destination == nil || $0.destination == destination }.map(\.hash)).count
+    }
+
+    /// Announces of any kind (full, quiet, path responses) this client's Transport handed an
+    /// interface after a `controlMark`, one per interface.
+    func announcesSent(since mark: Int) -> Int {
+        journal.controlOut.value.dropFirst(mark).filter { $0.requested == nil }.count
+    }
+
+    /// Propagated copies the router started uploading to a node so far (`.resource` ones only when
+    /// `resources`): a duplicate upload shows as a second.
+    func propagatedUploads(resources: Bool) -> Int {
+        journal.propagatedUploads.value.filter { !resources || $0 }.count
+    }
 
     /// How many times any interface of this client came up, so far.
     var interfaceUps: Int { journal.ups.value.values.reduce(0, +) }
