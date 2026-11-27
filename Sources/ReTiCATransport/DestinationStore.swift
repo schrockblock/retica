@@ -119,7 +119,10 @@ public struct DestinationStore: Sendable {
     ///    `expire` passes its learned cutoff (a save landing after that is expired by the next
     ///    sweep), so the set is bounded by the rows removed within the learned expiry. It is not
     ///    forgotten on a newer save: were that newer row removed in turn, the old late save would
-    ///    bring the old route back. Per destination it holds one row, the latest removed.
+    ///    bring the old route back. Per destination it holds at most one row: the last removed
+    ///    row that did not match the stored path. A removal that matches the stored path deletes
+    ///    it and leaves any remembered row as it was (newer row B removed while A is remembered:
+    ///    A stays).
     /// A store that does not implement it keeps the row until its expiry.
     public var removePaths: @Sendable (_ removed: [Record]) async -> Void
 
