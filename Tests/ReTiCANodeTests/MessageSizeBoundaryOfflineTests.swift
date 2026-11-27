@@ -44,17 +44,15 @@ import ComposableArchitecture
         let up = world.wire(from: alice.port, to: node.address, since: start, keys: keys)
         let outcomes = alice.outcomes(of: sent)
 
-        edge.expect(edge.uploadIssue) {
-            #expect(ended, "no outcome in 600 s")
-            #expect(outcomes == [.acceptedByPropagationNode(sent)])
-            #expect(node.storedCount == 1)
-            #expect(up.linkRequests == 1, "one link to the node: \(up)")
-            #expect(up.method == edge.nodeCopy, "to the node: \(up)")
-            if case .resource = edge.nodeCopy {
-                #expect(up.advertisements.first?.dataSize == UInt64(edge.container), "the container")
-            } else {
-                #expect(up.linkPackets == 1, "one link packet: \(up)")
-            }
+        #expect(ended, "no outcome in 600 s")
+        #expect(outcomes == [.acceptedByPropagationNode(sent)])
+        #expect(node.storedCount == 1)
+        #expect(up.linkRequests == 1, "one link to the node: \(up)")
+        #expect(up.method == edge.nodeCopy, "to the node: \(up)")
+        if case .resource = edge.nodeCopy {
+            #expect(up.advertisements.first?.dataSize == UInt64(edge.container), "the container")
+        } else {
+            #expect(up.linkPackets == 1, "one link packet: \(up)")
         }
         #expect(bob.inbox.isEmpty)
 
@@ -86,12 +84,10 @@ import ComposableArchitecture
         #expect(synced, "the sync ended")
         let expected = Received(content: String(decoding: content, as: UTF8.self), from: alice.address,
                                 validated: true, method: .propagated)
-        edge.expect(edge.uploadIssue) {
-            if edge.collected {
-                #expect(bob.inbox == [expected])
-            } else {
-                #expect(bob.inbox.isEmpty, "past the pull cap the node keeps it")
-            }
+        if edge.collected {
+            #expect(bob.inbox == [expected])
+        } else {
+            #expect(bob.inbox.isEmpty, "past the pull cap the node keeps it")
         }
 
         await world.advance(seconds: 90, step: 5)
@@ -124,14 +120,12 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
     let container: Int
     /// Whether the node serves it to the phone's pull (reference rules).
     let collected: Bool
-    let uploadIssue: String?
     /// bob's delivery limit (`LXMFNode.State.deliveryTransferLimitKB`, the cap his `/get` sends);
     /// nil: the default, 1000 KB.
     let recipientLimitKB: UInt64?
 
     init(_ threshold: String, _ packed: Int, _ payload: Payload, _ send: Send, _ nodeCopy: WireMethod,
-         container: Int, collected: Bool = true, stamped: Bool = false, recipientLimitKB: UInt64? = nil,
-         uploadIssue: String? = nil) {
+         container: Int, collected: Bool = true, stamped: Bool = false, recipientLimitKB: UInt64? = nil) {
         self.recipientLimitKB = recipientLimitKB
         self.threshold = threshold
         self.packed = packed
@@ -141,7 +135,6 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
         self.container = container
         self.collected = collected
         self.stamped = stamped
-        self.uploadIssue = uploadIssue
     }
 
     var total: Int { packed + (stamped ? 34 : 0) }
@@ -154,23 +147,8 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
     var row: String {
         let limit = recipientLimitKB.map { ", bob's limit \($0) KB" } ?? ""
         return "| \(threshold) | \(packed)\(stamped ? " + stamp" : "") | \(payload) | off, \(send.rawValue)\(limit) | "
-            + "\(container) → \(nodeCopy); \(collected ? "collected" : "kept by the node")"
-            + (uploadIssue.map { " (\($0.split(separator: ":").first ?? ""))" } ?? "") + " |"
+            + "\(container) → \(nodeCopy); \(collected ? "collected" : "kept by the node") |"
     }
-
-    /// Run `body` as a known issue when `issue` is given.
-    func expect(_ issue: String?, _ body: () -> Void) {
-        if let issue { withKnownIssue(Comment(rawValue: issue)) { body() } } else { body() }
-    }
-
-    static let is11 = """
-        IS-11: ReTiCA refuses the node's copy of a message whose packed size is over the node's \
-        announced per-transfer limit × 1000 (LXMFNode.swift:1600-1604, `.tooLargeForNode`), so the \
-        message to a phone that is off fails. Reference has no such check on the sender, and a \
-        reference node refuses an incoming propagation Resource only over its per-SYNC limit \
-        (LXMRouter.py:2555-2559, 10,240 KB); the 256 KB limit is applied only between peered nodes \
-        (LXMPeer.py:364-381). The spec cited the download cap (LXMRouter.py:1528 in 1.1.0).
-        """
 
     /// IS-13 (a departure, NOT wrapped; the owner decides): reference sends a propagated copy as
     /// one link packet only while its container is ≤ `LINK_PACKET_MAX_CONTENT` = Link.MDU −
@@ -206,20 +184,21 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
               .resource(parts: 74, segments: 1, hashmapUpdates: 0, compressed: false), container: 34_270),
         .init("hashmap", 34_144, .incompressible, .fallback,
               .resource(parts: 75, segments: 1, hashmapUpdates: 1, compressed: false), container: 34_286),
-        // ReTiCA's sender-side check: packed ≤ 256 KB × 1000 (the node's announced per-transfer limit).
+        // The node's announced per-transfer limit, 256 KB: not an edge for a client's upload (no
+        // sender-side check, LXMessage.py:433-451; it applies only between peered nodes,
+        // LXMPeer.py:375), so both sides are stored and collected. ReTiCA refused 256,001 at the
+        // sender until IS-11 was fixed; the rows stay to hold that.
         .init("PN transfer limit", 256_000, .incompressible, .fallback,
               .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false), container: 256_144),
         .init("PN transfer limit", 256_001, .incompressible, .fallback,
-              .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false), container: 256_144,
-              uploadIssue: is11),
-        // Stamped: ReTiCA checks the message BEFORE its delivery stamp (LXMFNode.swift:1600 reads
-        // `message.packed`), so the edge stays at 256,000 unstamped; reference stores both.
+              .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false), container: 256_144),
+        // Stamped (the old check read `message.packed`, before the delivery stamp).
         .init("PN transfer limit", 256_000, .incompressible, .fallback,
               .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false), container: 256_176,
               stamped: true),
         .init("PN transfer limit", 256_001, .incompressible, .fallback,
               .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false), container: 256_176,
-              stamped: true, uploadIssue: is11),
+              stamped: true),
         // The pull cap: the node serves while 24 + (stored + 16) ≤ bob's limit × 1000
         // (LXMRouter.py:1757-1768), stored = 144 + 16·⌊(packed − 16)/16⌋ WITH the stamp. Run at a
         // configured limit of 70 KB (the 1000 KB default is pinned in

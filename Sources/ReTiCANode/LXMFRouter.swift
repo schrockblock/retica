@@ -400,7 +400,9 @@ public struct LXMFRouter {
     enum FailureReason: Equatable { case exhausted, rejected }
     /// Why a propagated copy was not attempted at all.
     public enum RefusalReason: Equatable, Sendable {
-        /// Larger than the propagation node's announced per-transfer limit.
+        /// Larger than the propagation node's announced per-transfer limit. Not produced by
+        /// `LXMFNode` any more (reference has no sender-side check, LXMessage.py:433-451); kept so
+        /// hosts that switch over the reason still compile.
         case tooLargeForNode
     }
     /// Why an inbound message was dropped before delivery (`.messageRejected`).

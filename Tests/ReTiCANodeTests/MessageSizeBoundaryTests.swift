@@ -103,9 +103,9 @@ import ComposableArchitecture
 // | hashmap | 34143 | incompressible | off, fallback | 34270 → Resource 74 parts; collected |
 // | hashmap | 34144 | incompressible | off, fallback | 34286 → Resource 75 parts, 1 HMU; collected |
 // | PN transfer limit | 256000 | incompressible | off, fallback | 256144 → Resource 553 parts, 7 HMU; collected |
-// | PN transfer limit | 256001 | incompressible | off, fallback | 256144 → Resource 553 parts, 7 HMU; collected (IS-11) |
+// | PN transfer limit | 256001 | incompressible | off, fallback | 256144 → Resource 553 parts, 7 HMU; collected |
 // | PN transfer limit | 256000 + stamp | incompressible | off, fallback | 256176 → Resource 553 parts, 7 HMU; collected |
-// | PN transfer limit | 256001 + stamp | incompressible | off, fallback | 256176 → Resource 553 parts, 7 HMU; collected (IS-11) |
+// | PN transfer limit | 256001 + stamp | incompressible | off, fallback | 256176 → Resource 553 parts, 7 HMU; collected |
 // | pull cap | 69839 | compressible | off, explicit, bob's limit 70 KB | 69968 → Resource 151 parts, 2 HMU; collected |
 // | pull cap | 69840 | compressible | off, explicit, bob's limit 70 KB | 69984 → Resource 151 parts, 2 HMU; kept by the node |
 // | pull cap | 69871 | compressible | off, explicit, bob's limit 70 KB | 70000 → Resource 151 parts, 2 HMU; kept by the node |

@@ -185,16 +185,18 @@ private func stallTheDeliveryCopy(_ store: TestStore<LXMFNode.State, LXMFNode.Ac
     await store.receive(.router(.delegate(.propagationFallbackDue(messageHash: m.hash))))
 }
 
-@Test @MainActor func pnCopyNodeRefusesAnOversizeMessageUpFront() async {
+/// The node's announced per-transfer limit does not stop the node copy (reference has no sender-side
+/// check, LXMessage.py:433-451): the copy over that limit is eligible for the hand-off like any other,
+/// and nothing is refused.
+@Test @MainActor func pnCopyOverTheAnnouncedTransferLimitIsStillEligible() async {
     let (store, _) = pnNode(limitKB: 1, stampCost: 4)
     let m = LXMessage.create(source: Identity(), destinationHash: dest, timestamp: 1700000000.5,
                              title: Data(), content: Data(repeating: 0x41, count: 2000))
     #expect(m.packed.count > 1000)
     await store.send(.sendMessage(message: m, fallbackToPropagation: true))
-    await store.receive(.router(.propagatedCopyRefused(messageHash: m.hash, reason: .tooLargeForNode)))
-    await store.receive(.delegate(.propagationRefused(messageHash: m.hash, reason: .tooLargeForNode)))
-    #expect(store.state.router.pendingPropagatedCopies.isEmpty)      // no search was started for it
-    #expect(store.state.router.outboundQueue[dest]?.count == 1)      // the delivery copy proceeds
+    await store.receive(.router(.markFallbackEligible(messageHash: m.hash)))
+    #expect(store.state.router.fallbackEligible.contains(m.hash))
+    #expect(store.state.pendingFallbacks[m.hash] == m)
 }
 
 // MARK: - The propagated copy carries the recipient's delivery stamp

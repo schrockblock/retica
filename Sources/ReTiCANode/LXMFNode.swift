@@ -509,8 +509,9 @@ public struct LXMFNode {
         case setPropagationNode(destinationHash: Data)
         case sendViaPropagation(destinationHash: Data, title: Data, content: Data)
         /// Send `message` directly. With `fallbackToPropagation`, a copy goes to the propagation node
-        /// only if the direct copy stalls (its third attempt) or fails; a copy the node would refuse
-        /// for size is reported `propagationRefused` at once instead.
+        /// only if the direct copy stalls (its third attempt) or fails. Its size is not checked
+        /// against the node's announced limits, as in reference; a node that refuses the upload is
+        /// heard on the wire, and the copy is retried and then fails as reference's does.
         ///
         /// `message` is already hashed and signed, so the node cannot add a stamp ticket to it. To
         /// issue one, build the message with `State.ticketFieldToIssue(destinationHash:now:)` in its
@@ -613,8 +614,10 @@ public struct LXMFNode {
             /// `sourceHash` is the far end of the link when WE opened it; nil when a peer linked to our
             /// own destination, because LXMF senders do not identify on delivery links.
             case inboundTransferProgress(sourceHash: Data?, linkID: Data, fraction: Double)
-            /// The propagated copy was not attempted — `.tooLargeForNode`: larger than the configured
-            /// node's announced per-transfer limit. The delivery copy is unaffected.
+            /// The propagated copy was not attempted. `LXMFNode` no longer reports this for its own
+            /// sends: the size check behind `.tooLargeForNode` was removed because reference has no
+            /// sender-side check (LXMessage.py:433-451). Kept for hosts that switch over the reason;
+            /// only a host sending `.router(.propagatedCopyRefused)` itself produces it now.
             case propagationRefused(messageHash: Data, reason: LXMFRouter.RefusalReason)
             /// A send is being prepared before the router has it, in the phase named. Reported once per
             /// transition, and only for sends that need preparing: one that goes straight to the router
@@ -1598,18 +1601,18 @@ public struct LXMFNode {
                 // message is eligible BEFORE the delivery copy reaches it — a destination whose link
                 // budget is already spent gives up inside `.send`, and that is a hand-off too — so
                 // the two effects are concatenated, not merged.
+                //
+                // No size check: reference has none on a propagated copy (LXMF 1.3.0
+                // LXMessage.py:433-451, LXMRouter.py:3242-3284). The node's announced per-transfer
+                // limit applies only when a node offers to a peer node (LXMPeer.py:375); a node
+                // refuses an upload only over its per-SYNC limit (LXMRouter.py:2555-2559), and the
+                // sender hears that refusal on the wire (`resourceFailedOnLink`).
                 var fallback: Effect<Action> = .none
                 if fallbackToPropagation,
                    state.endpoint.recall(destinationHash: message.destinationHash) != nil,
                    propagationStampCost(state) != nil {
-                    if let limit = propagationTransferLimitBytes(state), message.packed.count > limit {
-                        // Spec §6: the node would refuse it, so the copy is not attempted at all.
-                        fallback = .send(.router(.propagatedCopyRefused(messageHash: message.hash,
-                                                                        reason: .tooLargeForNode)))
-                    } else {
-                        state.pendingFallbacks[message.hash] = message
-                        fallback = .send(.router(.markFallbackEligible(messageHash: message.hash)))
-                    }
+                    state.pendingFallbacks[message.hash] = message
+                    fallback = .send(.router(.markFallbackEligible(messageHash: message.hash)))
                 }
                 return .merge(issued, .concatenate(fallback, deliverySend(&state, message: message, method: .opportunistic)))
 
@@ -3021,23 +3024,6 @@ public struct LXMFNode {
         let cost = raw.isNaN ? 0 : min(max(raw, 0), Double(NetworkStamp.stampCostCap))
         guard cost <= LXMFPropagation.maxPropagationStampCost else { return nil }
         return cost
-    }
-
-    /// The configured propagation node's per-transfer limit in bytes, or nil when unknown.
-    ///
-    /// Reference expresses these limits in KB and compares byte sizes against `limit * 1000`
-    /// (LXMRouter.py:1528, `client_transfer_limit = float(data[2])*1000`). A limit of 0 or less is
-    /// treated as UNKNOWN rather than "nothing fits": no working node announces it (it would refuse
-    /// every message), while test fixtures and minimal announces do, and the spec's rule for an
-    /// unknown limit is to attempt the copy as before. The product is overflow-checked because the
-    /// field is unauthenticated wire input.
-    private func propagationTransferLimitBytes(_ state: State) -> Int? {
-        guard let pn = state.router.outboundPropagationNode,
-              let appData = state.endpoint.learned[pn]?.appData,
-              let ann = PNAnnounce.parse(appData), ann.perTransferLimit > 0
-        else { return nil }
-        let (bytes, overflow) = ann.perTransferLimit.multipliedReportingOverflow(by: 1000)
-        return overflow ? nil : bytes
     }
 
     /// The copies whose propagation stamp searches `.cancelPropagationStamps` or

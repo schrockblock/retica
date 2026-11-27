@@ -153,8 +153,12 @@ private func makeNode(identity: Identity, seedLearned: Identity?, seedKnownOnly:
     #expect(store.state.router.propagationQueue[pnHash]?.count == 1)
 }
 
-/// Spec §6: a copy the node would refuse is refused at send time, and never becomes a fallback.
-@MainActor @Test func sendMessageFallbackTooLargeRefusesUpFront() async {
+/// A message over the node's ANNOUNCED per-transfer limit still gets its node copy. Reference has no
+/// sender-side size check on a propagated copy (LXMF 1.3.0 LXMessage.py:433-451, LXMRouter.py:
+/// 3242-3284): the per-transfer limit is applied only when a node offers to a peer node
+/// (LXMPeer.py:375), and a node refuses an upload only over its per-SYNC limit (LXMRouter.py:
+/// 2555-2559), where the sender hears the refusal on the wire.
+@MainActor @Test func sendMessageFallbackOverTheAnnouncedTransferLimitIsStillEligible() async {
     let me = Identity(); let recipient = Identity()
     let dest = Data(repeating: 0xA5, count: 16)
     let store = makeNode(identity: me, seedLearned: recipient, dest: dest, pn: pnHash, limitKB: 1)
@@ -162,10 +166,9 @@ private func makeNode(identity: Identity, seedLearned: Identity?, seedKnownOnly:
                                title: Data(), content: Data(repeating: 0x41, count: 2000))
     #expect(msg.packed.count > 1000)
     await store.send(.sendMessage(message: msg, fallbackToPropagation: true))
-    await store.receive(.router(.propagatedCopyRefused(messageHash: msg.hash, reason: .tooLargeForNode)))
-    await store.receive(.delegate(.propagationRefused(messageHash: msg.hash, reason: .tooLargeForNode)))
-    #expect(store.state.pendingFallbacks.isEmpty)
-    #expect(store.state.router.fallbackEligible.isEmpty)
+    #expect(store.state.pendingFallbacks[msg.hash] == msg)
+    await store.receive(.router(.markFallbackEligible(messageHash: msg.hash)))
+    #expect(store.state.router.fallbackEligible.contains(msg.hash))
 }
 
 @MainActor @Test func sendMessageFallbackDroppedOnConfirm() async {
