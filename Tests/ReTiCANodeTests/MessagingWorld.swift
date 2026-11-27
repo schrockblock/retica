@@ -1706,6 +1706,86 @@ extension Messenger {
     }
 }
 
+/// What a payload is made of, where compression can move a size edge: one byte repeated (bz2 takes
+/// it to almost nothing) or seeded random bytes (bz2 cannot shrink it, so a Resource carries every
+/// byte).
+enum Payload: String, Sendable, CaseIterable, CustomTestStringConvertible {
+    case compressible, incompressible
+    var testDescription: String { rawValue }
+}
+
+extension Messenger {
+    /// Content whose message from this client to `recipient`, sent now with no stamp, packs to
+    /// exactly `packed` bytes (`LXMessage.packed.count`). `.compressible` is `fill` repeated;
+    /// `.incompressible` is random bytes from `seed` (SplitMix64), so the same seed gives the same
+    /// bytes in every run. A distinct `fill` or `seed` gives a distinct message at the same size.
+    /// Sized like `text(_:to:)`: pack a probe and adjust by the difference (the content's length
+    /// prefix can change width on the way).
+    func content(packing packed: Int, _ payload: Payload, to recipient: Messenger,
+                 fill: UInt8 = UInt8(ascii: "x"), seed: UInt64 = 1) -> Data {
+        func make(_ length: Int) -> Data {
+            switch payload {
+            case .compressible: return Data(repeating: fill, count: length)
+            case .incompressible: return SeededBytes.make(length, seed: seed)
+            }
+        }
+        func packedCount(_ length: Int) -> Int {
+            LXMessage.create(source: identity, destinationHash: recipient.address,
+                             timestamp: world.now.timeIntervalSince1970, title: Data(),
+                             content: make(length)).packed.count
+        }
+        var length = max(0, packed - 120)
+        for _ in 0..<6 {
+            let count = packedCount(length)
+            if count == packed { break }
+            length = max(0, length + packed - count)
+        }
+        precondition(packedCount(length) == packed, "no content packs to \(packed) bytes")
+        return make(length)
+    }
+
+    /// Send `content` as the app does (`sendMessage`). Returns the message hash the outcomes name.
+    @discardableResult
+    func send(content: Data, to recipient: Messenger, fallbackToPropagation: Bool = false) async -> Data {
+        let message = LXMessage.create(source: identity, destinationHash: recipient.address,
+                                       timestamp: world.now.timeIntervalSince1970,
+                                       title: Data(), content: content)
+        await store.send(.sendMessage(message: message, fallbackToPropagation: fallbackToPropagation))
+        await world.settle()
+        return message.hash
+    }
+
+    /// Send `content` to `recipient` by its propagation node only (`.sendViaPropagation`, the
+    /// explicit propagated send). Returns the hash of the message the node builds: it creates it at
+    /// the same virtual time from the same parts, and the hash covers no signature or randomness.
+    @discardableResult
+    func sendViaPropagation(content: Data, to recipient: Messenger) async -> Data {
+        let hash = LXMessage.create(source: identity, destinationHash: recipient.address,
+                                    timestamp: world.now.timeIntervalSince1970,
+                                    title: Data(), content: content).hash
+        await store.send(.sendViaPropagation(destinationHash: recipient.address, title: Data(), content: content))
+        await world.settle()
+        return hash
+    }
+}
+
+/// Seeded random bytes (SplitMix64): the same seed gives the same bytes in every run.
+enum SeededBytes {
+    static func make(_ count: Int, seed: UInt64) -> Data {
+        var state = seed &+ 0x9E37_79B9_7F4A_7C15
+        var out = Data(capacity: count + 8)
+        while out.count < count {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            z ^= z >> 31
+            withUnsafeBytes(of: z.littleEndian) { out.append(contentsOf: $0) }
+        }
+        return out.prefix(count)
+    }
+}
+
 extension Messenger {
     /// Announce `count` times, `Transport.ratchetInterval` + 60 s apart, so the ring gains `count`
     /// new ratchets. Nobody unplugged hears them.
