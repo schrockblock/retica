@@ -1,0 +1,1369 @@
+import Testing
+import Foundation
+@testable import ReTiCANode
+@testable import ReTiCA
+@testable import ReTiCAInterfaces
+@testable import ReTiCATransport
+
+// The interface transition matrix (library tier).
+//
+// The promise: a message alice sends to bob moves from a first interface that stopped working to a
+// second one that still reaches him, arrives once, and alice is told. InterfaceSwitchingTests
+// covers one pair (LAN ↔ hub) and is the reproduction; this file is the family (testing philosophy
+// rule 4): every ordered pair of interface kinds, crossed with how the first one stops working, who
+// the recipient is, and the message size.
+//
+// DIMENSIONS (the parameter lists below; the table is generated from them and checked by
+// `theHeaderTableIsTheMatrix`):
+//  - first × second: every ordered pair of distinct media in `TransitionMatrix.media`, which is
+//    `Medium.everyKind` with Meshtastic on LongFast, the default preset. Plus `changeNetwork` as its
+//    own rows (the route is on the Wi-Fi LAN or a LAN TCP listener; alice moves to cellular).
+//  - transition along the first medium: `take` (it goes down cleanly at the sender), `silentRecently`
+//    (bob went silent on it seconds ago), `silentLongAgo` (past the medium's own timeout,
+//    `MessagingWorld.silentLifetime`), `moved` (bob moved from first to second), `comesBack` (bob is
+//    back on the first 3 s after the send), `flapping` (bob off and on the first every 10 s for 60 s).
+//  - recipient: `online` on the second; `asleepRegistered` (his app suspended, the push hub pushes
+//    for him); `asleepUnregistered` (suspended, nothing pushes; he wakes and syncs later); `off`
+//    (the phone is off; the message must be stored on the propagation node).
+//  - size: `tiny` ("hi", one opportunistic packet), `linkPacket` (431 B packed, one link packet),
+//    `resource` (2000 B packed of incompressible bytes, a Resource).
+//
+// PARAMETERS HELD FIXED, NOT CROSSED (each with its reason):
+//  - Meshtastic preset: LongFast only. The preset changes only the fragment delay, so the timers
+//    (retry wait, establishment timeout, airtime), which every bound here follows; covered by the
+//    size radio rows (MessageSizeBoundaryRadioTests).
+//  - `.tcpServer` roles: alice listens and bob dials her (`pair(onlyOn:)`'s roles). Alice's route is
+//    then on a spawned `tcpserver:<conn>` interface. Alice dialing is a TCP client slot (not
+//    spawned, `InterfaceProfile.spawned` false on `TCPEndpoint`), the same route-keeping class as
+//    `.hub` and `.uplink`, which are crossed.
+//  - Hosts: both announce on every interface that comes up (ReTiCAMsgr's `.interfaceConnected`,
+//    `announcesOnReconnect`), and both redial a dropped socket (`reconnectingUplinks`).
+//
+// HOW EACH CELL IS BUILT (`TransitionScenario.run`): alice and bob on {first, second}, both online
+// and introduced, a quiet minute, then bob announces on his FIRST-medium interfaces only
+// (`.announceDeliveryFullOnInterface`), a newer emission alice adopts (`Transport.shouldReplace`),
+// so the premise holds: alice's route to bob is on the first medium. (`.moved`: bob is taken off
+// the second before that announce, and comes onto it as the transition.) On MeshCore that
+// announce waits out the 600 s announce limiter (MeshCoreAnnounceLimiter.swift:86-90), as any
+// re-announce must. For a recipient who is not online, a propagation node sits on the second
+// medium (on `.tcpServer`, where a node cannot listen in this world, on `.uplink`, or `.hub` when
+// the first is `.uplink`; alice and bob get that medium too), and both use it; alice sends with
+// `fallbackToPropagation`. An online recipient has no node and alice sends without fallback, so a
+// message that does not move is reported failed rather than rescued by the node.
+//
+// Asleep and off: bob is unplugged, his hub socket (if any) is closed as the app does in the
+// background, and he is silenced on every other medium, so each of his connections dies by its own
+// timeout. Asleep, he later comes back (pushed packets handed in if registered) and syncs. Off,
+// he never does.
+//
+// EVERY CELL ASSERTS: the premise (route on the first medium before the fault); the outcome the
+// person sees; the inbox once; the medium it arrived by; a bound. The bound is composed from both
+// media's timers (`TransitionTimers`): the retry wait and the link establishment timeout of the
+// first medium's interface, which follow its bitrate (`LXMFDelivery.retryWait`,
+// `LinkTiming.initiatorEstablishmentTimeout`; survey §Q1), reference LXMF's 4 s pass cadence and
+// 7 s path wait (LXMRouter.py:38-40), and the second medium's airtime for what has to cross it
+// (Meshtastic one 200 B fragment per preset delay, MeshCore one 148 B fragment per 2.5 s, RNode
+// bytes at its bitrate). Each `bound…` function's comment derives its sum.
+//
+// COST GUARD (every "arrives" cell): what the SENDER spends (the fix under test runs at alice):
+// her path requests for bob and her full announces, from the fault to the confirmation, against the
+// SAME cell with no fault over a window of the same length (cached per first, second, size; the
+// no-fault run is sampled every 5 s and read at the next sample, so it is never the stricter side).
+// Taken literally ("no more than with no fault") it cannot hold for path requests: with no fault
+// the message goes on the held route with none, and every fault case needs at least one to find
+// the second route (reference too, LXMRouter.py:2105-2108, :3113-3135). So the allowance on top of
+// the no-fault count is reference's own rate: one request per destination per 7 s (`request_path`
+// debounce, LXMRouter.py:1986-1999), ⌊took/7⌋ + 1. Announces get one per interface that came up
+// at alice during the case: the host announces on every `.interfaceConnected`, full unless it
+// allowed quiet announces there (`LXMFNode.announcesQuietly`); bob's own announces are his host's
+// reaction to his own moves, not a cost of alice's fix.
+//
+// N/A CELLS (legend below the table): PUSH, RT, AW, CN. Each reason can be checked in the code.
+//
+// WHAT THE HARNESS DOES NOT MODEL HERE (beyond the MessagingWorld header): the relay's end of an
+// uplink is never told a client's socket died, so the relay keeps routing to a dead slot and keeps
+// answering path requests for him from its cache, where a real hub's spawned connection would be
+// culled (rows with `.uplink` first and a silent bob see this); a phone asleep is unplugged and
+// silenced, not suspended by iOS (BLE background modes are not modelled); BLE throughput is
+// unmodelled (fragments arrive at once), so BLE airtime is 0 in the bounds.
+//
+// Known issues found by this matrix are wrapped per clause (`TransitionKnownIssues`, IS-20 to IS-23);
+// which (clause, cell) each wraps is generated from the runs into InterfaceTransitionKnownIssues.swift.
+//
+// MUTATION EVIDENCE (2026-11-27, working tree only, never committed; task-8-report.md has the table):
+// undoing Task 1 (no cull of departed spawned interfaces) and Task 2 (no per-attempt path check)
+// together broke 210 of the 2273 cells that pass, all but one of them tiny (Task 1 alone 39, Task 2
+// alone 209). A link copy recovers without either, by its park's path request and Transport's
+// stranded-route re-home; a node copy by the fallback; a moved recipient by his host's announce. A
+// second batch (no path request ever sent, no node fallback, no delivery retry, a held route never
+// replaced) broke 2043 of the other 2063; the last 20 broke with every mutation together (7) or when
+// a known destination's culled route is never re-created from an announce or a seen copy (13).
+//
+// Diagnosis hook: with `T8_ONLY` set (cells separated by ";", `testDescription` exactly), only those
+// cells run and each prints what alice and bob sent and received (lines starting DEBUG).
+
+// MATRIX-BEGIN
+// first → second                    transition     | online: tiny 431 2000 | asleepRegistered: tiny 431 2000 | asleepUnregistered: tiny 431 2000 | off: tiny 431 2000
+// hub → uplink                      take           | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// hub → uplink                      silentRecently | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// hub → uplink                      silentLongAgo  | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// hub → uplink                      moved          | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// hub → uplink                      comesBack      | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → uplink                      flapping       | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → lan                         take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → lan                         silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → lan                         silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → lan                         moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → lan                         comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → lan                         flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → tcpServer                   take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → tcpServer                   silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → tcpServer                   silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → tcpServer                   moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → tcpServer                   comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → tcpServer                   flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → ble                         take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → ble                         silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → ble                         silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → ble                         moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → ble                         comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → ble                         flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → meshtastic(longFast)        take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → meshtastic(longFast)        silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → meshtastic(longFast)        silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → meshtastic(longFast)        moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → meshtastic(longFast)        comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → meshtastic(longFast)        flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → rnode                       take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → rnode                       silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → rnode                       silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → rnode                       moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → rnode                       comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → rnode                       flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → meshCore                    take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → meshCore                    silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → meshCore                    silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → meshCore                    moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// hub → meshCore                    comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// hub → meshCore                    flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → hub                      take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → hub                      silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → hub                      silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → hub                      moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → hub                      comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → hub                      flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → lan                      take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → lan                      silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → lan                      silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → lan                      moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → lan                      comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → lan                      flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → tcpServer                take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → tcpServer                silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → tcpServer                silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → tcpServer                moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → tcpServer                comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → tcpServer                flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → ble                      take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → ble                      silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → ble                      silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → ble                      moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → ble                      comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → ble                      flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → meshtastic(longFast)     take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → meshtastic(longFast)     silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → meshtastic(longFast)     silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → meshtastic(longFast)     moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → meshtastic(longFast)     comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → meshtastic(longFast)     flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → rnode                    take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → rnode                    silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → rnode                    silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → rnode                    moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → rnode                    comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → rnode                    flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → meshCore                 take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → meshCore                 silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → meshCore                 silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → meshCore                 moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// uplink → meshCore                 comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// uplink → meshCore                 flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → hub                         take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → hub                         silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → hub                         silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → hub                         moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → hub                         comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → hub                         flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → uplink                      take           | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// lan → uplink                      silentRecently | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// lan → uplink                      silentLongAgo  | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// lan → uplink                      moved          | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// lan → uplink                      comesBack      | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → uplink                      flapping       | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → tcpServer                   take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → tcpServer                   silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → tcpServer                   silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → tcpServer                   moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → tcpServer                   comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → tcpServer                   flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → ble                         take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → ble                         silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → ble                         silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → ble                         moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → ble                         comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → ble                         flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → meshtastic(longFast)        take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshtastic(longFast)        silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshtastic(longFast)        silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshtastic(longFast)        moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshtastic(longFast)        comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → meshtastic(longFast)        flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → rnode                       take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → rnode                       silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → rnode                       silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → rnode                       moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → rnode                       comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → rnode                       flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → meshCore                    take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshCore                    silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshCore                    silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshCore                    moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshCore                    comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → meshCore                    flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → hub                   take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → hub                   silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → hub                   silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → hub                   moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → hub                   comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → hub                   flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → uplink                take           | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// tcpServer → uplink                silentRecently | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// tcpServer → uplink                silentLongAgo  | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// tcpServer → uplink                moved          | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// tcpServer → uplink                comesBack      | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → uplink                flapping       | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → lan                   take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → lan                   silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → lan                   silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → lan                   moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → lan                   comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → lan                   flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → ble                   take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → ble                   silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → ble                   silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → ble                   moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → ble                   comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → ble                   flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → meshtastic(longFast)  take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshtastic(longFast)  silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshtastic(longFast)  silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshtastic(longFast)  moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshtastic(longFast)  comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → meshtastic(longFast)  flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → rnode                 take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → rnode                 silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → rnode                 silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → rnode                 moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → rnode                 comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → rnode                 flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → meshCore              take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshCore              silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshCore              silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshCore              moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshCore              comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// tcpServer → meshCore              flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → hub                         take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → hub                         silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → hub                         silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → hub                         moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → hub                         comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → hub                         flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → uplink                      take           | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// ble → uplink                      silentRecently | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// ble → uplink                      silentLongAgo  | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// ble → uplink                      moved          | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// ble → uplink                      comesBack      | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → uplink                      flapping       | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → lan                         take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → lan                         silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → lan                         silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → lan                         moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → lan                         comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → lan                         flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → tcpServer                   take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → tcpServer                   silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → tcpServer                   silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → tcpServer                   moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → tcpServer                   comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → tcpServer                   flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → meshtastic(longFast)        take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → meshtastic(longFast)        silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → meshtastic(longFast)        silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → meshtastic(longFast)        moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → meshtastic(longFast)        comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → meshtastic(longFast)        flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → rnode                       take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → rnode                       silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → rnode                       silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → rnode                       moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → rnode                       comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → rnode                       flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → meshCore                    take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → meshCore                    silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → meshCore                    silentLongAgo  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → meshCore                    moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// ble → meshCore                    comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// ble → meshCore                    flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → hub        take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → hub        silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → hub        silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshtastic(longFast) → hub        moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → hub        comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → hub        flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → uplink     take           | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// meshtastic(longFast) → uplink     silentRecently | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// meshtastic(longFast) → uplink     silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshtastic(longFast) → uplink     moved          | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// meshtastic(longFast) → uplink     comesBack      | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → uplink     flapping       | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → lan        take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → lan        silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → lan        silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshtastic(longFast) → lan        moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → lan        comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → lan        flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → tcpServer  take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → tcpServer  silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → tcpServer  silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshtastic(longFast) → tcpServer  moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → tcpServer  comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → tcpServer  flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → ble        take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → ble        silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → ble        silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshtastic(longFast) → ble        moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → ble        comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → ble        flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → rnode      take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → rnode      silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → rnode      silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshtastic(longFast) → rnode      moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → rnode      comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → rnode      flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → meshCore   take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → meshCore   silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → meshCore   silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshtastic(longFast) → meshCore   moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshtastic(longFast) → meshCore   comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshtastic(longFast) → meshCore   flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → hub                       take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → hub                       silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → hub                       silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// rnode → hub                       moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → hub                       comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → hub                       flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → uplink                    take           | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// rnode → uplink                    silentRecently | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// rnode → uplink                    silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// rnode → uplink                    moved          | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// rnode → uplink                    comesBack      | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → uplink                    flapping       | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → lan                       take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → lan                       silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → lan                       silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// rnode → lan                       moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → lan                       comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → lan                       flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → tcpServer                 take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → tcpServer                 silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → tcpServer                 silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// rnode → tcpServer                 moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → tcpServer                 comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → tcpServer                 flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → ble                       take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → ble                       silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → ble                       silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// rnode → ble                       moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → ble                       comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → ble                       flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → meshtastic(longFast)      take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → meshtastic(longFast)      silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → meshtastic(longFast)      silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// rnode → meshtastic(longFast)      moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → meshtastic(longFast)      comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → meshtastic(longFast)      flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → meshCore                  take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → meshCore                  silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → meshCore                  silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// rnode → meshCore                  moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// rnode → meshCore                  comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// rnode → meshCore                  flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → hub                    take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → hub                    silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → hub                    silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshCore → hub                    moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → hub                    comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → hub                    flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → uplink                 take           | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// meshCore → uplink                 silentRecently | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// meshCore → uplink                 silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshCore → uplink                 moved          | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// meshCore → uplink                 comesBack      | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → uplink                 flapping       | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → lan                    take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → lan                    silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → lan                    silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshCore → lan                    moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → lan                    comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → lan                    flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → tcpServer              take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → tcpServer              silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → tcpServer              silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshCore → tcpServer              moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → tcpServer              comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → tcpServer              flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → ble                    take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → ble                    silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → ble                    silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshCore → ble                    moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → ble                    comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → ble                    flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → meshtastic(longFast)   take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → meshtastic(longFast)   silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → meshtastic(longFast)   silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshCore → meshtastic(longFast)   moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → meshtastic(longFast)   comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → meshtastic(longFast)   flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → rnode                  take           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → rnode                  silentRecently | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → rnode                  silentLongAgo  | n/a:RT   n/a:RT   n/a:RT   | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:RT   n/a:RT   n/a:RT   | n/a:RT   n/a:RT   n/a:RT
+// meshCore → rnode                  moved          | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore → rnode                  comesBack      | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// meshCore → rnode                  flapping       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
+// lan → hub                         changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → uplink                      changeNetwork  | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// lan → tcpServer                   changeNetwork  | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN
+// lan → ble                         changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshtastic(longFast)        changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → rnode                       changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// lan → meshCore                    changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → hub                   changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → uplink                changeNetwork  | run      run      run      | run      run      run      | run      run      run      | run      run      run
+// tcpServer → lan                   changeNetwork  | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN
+// tcpServer → ble                   changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshtastic(longFast)  changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → rnode                 changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// tcpServer → meshCore              changeNetwork  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
+// meshCore (pairing row)            none           | bob sends to alice right after pairing on MeshCore alone: run
+//
+// cells: 4201, run: 2353, n/a: 1848
+// legend:
+//   n/a:PUSH: asleep and registered needs the push hub, which in this world is the relay (`.uplink`): `pushedPackets(for:)` is what the relay wrote for a client it could not reach. `.hub` is a shared segment with no relay, and no other medium has a push service.
+//   n/a:RT: a radio interface never times out a silent peer: `MessagingWorld.silentLifetime` is nil for radios and `RadioLink` reports offline only when taken, so 'past the timeout' is the same state as 'silent seconds ago', which is a cell.
+//   n/a:AW: the recipient's app is not running (asleep or off), so the first medium cannot come back to it mid-send; an asleep recipient's waking is that cell's own second half, an off one never wakes.
+//   n/a:CN: `MessagingWorld.changeNetwork` silences `.lan` and `.tcpServer` for good (and the first medium is one of them), so neither can be the medium that still reaches the recipient.
+// MATRIX-END
+
+// MARK: - The matrix
+
+enum Transition: String, CaseIterable, Sendable {
+    case take, silentRecently, silentLongAgo, moved, comesBack, flapping
+}
+
+enum TransitionRecipient: String, CaseIterable, Sendable {
+    case online, asleepRegistered, asleepUnregistered, off
+}
+
+enum TransitionSize: String, CaseIterable, Sendable {
+    case tiny, linkPacket, resource
+
+    var label: String {
+        switch self {
+        case .tiny: "tiny"
+        case .linkPacket: "431"
+        case .resource: "2000"
+        }
+    }
+}
+
+/// One cell. `transition == nil` is a `changeNetwork` row: alice's route is on `first` (a Wi-Fi
+/// medium) and alice changes network.
+struct TransitionCell: Hashable, Sendable, CustomTestStringConvertible {
+    let first: Medium
+    let second: Medium
+    let transition: Transition?
+    let recipient: TransitionRecipient
+    let size: TransitionSize
+
+    var testDescription: String {
+        "\(first.testDescription)→\(second.testDescription) \(transition?.rawValue ?? "changeNetwork") \(recipient.rawValue) \(size.label)"
+    }
+}
+
+/// Why a cell cannot apply.
+enum NotApplicable: String, CaseIterable, Sendable {
+    /// Push needs the push hub.
+    case push = "PUSH"
+    /// A radio never times out a silent peer.
+    case radioTimeout = "RT"
+    /// The recipient's app is not running, so nothing comes back to it mid-send.
+    case asleepCannotComeBack = "AW"
+    /// changeNetwork cuts this second medium too.
+    case changeNetworkCuts = "CN"
+
+    var reason: String {
+        switch self {
+        case .push:
+            "asleep and registered needs the push hub, which in this world is the relay (`.uplink`): " +
+            "`pushedPackets(for:)` is what the relay wrote for a client it could not reach. `.hub` is a " +
+            "shared segment with no relay, and no other medium has a push service."
+        case .radioTimeout:
+            "a radio interface never times out a silent peer: `MessagingWorld.silentLifetime` is nil for " +
+            "radios and `RadioLink` reports offline only when taken, so 'past the timeout' is the same " +
+            "state as 'silent seconds ago', which is a cell."
+        case .asleepCannotComeBack:
+            "the recipient's app is not running (asleep or off), so the first medium cannot come back " +
+            "to it mid-send; an asleep recipient's waking is that cell's own second half, an off one never wakes."
+        case .changeNetworkCuts:
+            "`MessagingWorld.changeNetwork` silences `.lan` and `.tcpServer` for good (and the first " +
+            "medium is one of them), so neither can be the medium that still reaches the recipient."
+        }
+    }
+}
+
+enum TransitionMatrix {
+    /// `Medium.everyKind`, with Meshtastic on LongFast (see the header).
+    static let media: [Medium] = [.hub, .uplink, .lan, .tcpServer, .ble, .meshtastic(preset: .longFast), .rnode, .meshCore]
+    /// The Wi-Fi media a `changeNetwork` row starts on.
+    static let changeNetworkFirsts: [Medium] = [.lan, .tcpServer]
+
+    static func notApplicable(_ cell: TransitionCell) -> NotApplicable? {
+        if cell.transition == nil, [.lan, .tcpServer].contains(cell.second) { return .changeNetworkCuts }
+        if cell.recipient == .asleepRegistered, cell.second != .uplink { return .push }
+        if cell.transition == .silentLongAgo, cell.first.isRadio { return .radioTimeout }
+        if [.comesBack, .flapping].contains(cell.transition), cell.recipient != .online { return .asleepCannotComeBack }
+        return nil
+    }
+
+    /// Every cell of the transition rows from `first`, n/a ones included.
+    static func allCells(first: Medium) -> [TransitionCell] {
+        media.filter { $0 != first }.flatMap { second in
+            Transition.allCases.flatMap { transition in
+                TransitionRecipient.allCases.flatMap { recipient in
+                    TransitionSize.allCases.map {
+                        TransitionCell(first: first, second: second, transition: transition, recipient: recipient, size: $0)
+                    }
+                }
+            }
+        }
+    }
+
+    static func allChangeNetworkCells() -> [TransitionCell] {
+        changeNetworkFirsts.flatMap { first in
+            media.filter { $0 != first }.flatMap { second in
+                TransitionRecipient.allCases.flatMap { recipient in
+                    TransitionSize.allCases.map {
+                        TransitionCell(first: first, second: second, transition: nil, recipient: recipient, size: $0)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cells that run.
+    static func cells(first: Medium) -> [TransitionCell] { allCells(first: first).filter { notApplicable($0) == nil } }
+    static func changeNetworkCells() -> [TransitionCell] { allChangeNetworkCells().filter { notApplicable($0) == nil } }
+
+    /// The header table: one row per (first, second, transition), one column per (recipient, size).
+    static func table() -> [String] {
+        func pad(_ s: String, _ n: Int) -> String { s.count >= n ? s : s + String(repeating: " ", count: n - s.count) }
+        var lines: [String] = []
+        let columns = TransitionRecipient.allCases.map { r in
+            "\(r.rawValue): " + TransitionSize.allCases.map(\.label).joined(separator: " ")
+        }
+        lines.append(pad("first → second", 34) + pad("transition", 15) + "| " + columns.joined(separator: " | "))
+        func row(_ label: String, _ transition: String, _ cells: [TransitionCell]) {
+            var groups: [String] = []
+            for recipient in TransitionRecipient.allCases {
+                let marks = TransitionSize.allCases.map { size -> String in
+                    let cell = cells.first { $0.recipient == recipient && $0.size == size }!
+                    return pad(notApplicable(cell).map { "n/a:\($0.rawValue)" } ?? "run", 8)
+                }
+                groups.append(marks.joined(separator: " "))
+            }
+            lines.append(pad(label, 34) + pad(transition, 15) + "| " + groups.joined(separator: " | "))
+        }
+        for first in media {
+            let all = allCells(first: first)
+            for second in media where second != first {
+                for transition in Transition.allCases {
+                    row("\(first.testDescription) → \(second.testDescription)", transition.rawValue,
+                        all.filter { $0.second == second && $0.transition == transition })
+                }
+            }
+        }
+        let cn = allChangeNetworkCells()
+        for first in changeNetworkFirsts {
+            for second in media where second != first {
+                row("\(first.testDescription) → \(second.testDescription)", "changeNetwork",
+                    cn.filter { $0.first == first && $0.second == second })
+            }
+        }
+        lines.append(pad("meshCore (pairing row)", 34) + pad("none", 15) + "| bob sends to alice right after pairing on MeshCore alone: run")
+        lines.append("")
+        let runs = media.reduce(0) { $0 + cells(first: $1).count } + changeNetworkCells().count + 1
+        let total = media.reduce(0) { $0 + allCells(first: $1).count } + allChangeNetworkCells().count + 1
+        lines.append("cells: \(total), run: \(runs), n/a: \(total - runs)")
+        lines.append("legend:")
+        for na in NotApplicable.allCases { lines.append("  n/a:\(na.rawValue): \(na.reason)") }
+        return lines.map { line in
+            var trimmed = line
+            while trimmed.last == " " { trimmed.removeLast() }
+            return trimmed
+        }
+    }
+}
+
+// MARK: - Timers and bounds
+
+/// The timers a cell's bound is made of, read from alice's interfaces before the fault.
+struct TransitionTimers {
+    let first: Medium
+    let second: Medium
+    /// Retry wait and link establishment timeout of alice's interface on each medium.
+    let retryFirst: Double, retrySecond: Double
+    let establishFirst: Double, establishSecond: Double
+
+    init(first: Medium, second: Medium, bitrates: [Medium: Int]) {
+        self.first = first
+        self.second = second
+        retryFirst = Double(LXMFDelivery.retryWait(nextHopBitrate: bitrates[first]))
+        retrySecond = Double(LXMFDelivery.retryWait(nextHopBitrate: bitrates[second]))
+        establishFirst = LinkTiming.initiatorEstablishmentTimeout(bitrate: bitrates[first], wireHops: first == .uplink ? 1 : 0)
+        establishSecond = LinkTiming.initiatorEstablishmentTimeout(bitrate: bitrates[second], wireHops: second == .uplink ? 1 : 0)
+    }
+
+    /// Reference LXMF's outbound pass cadence and path wait (LXMRouter.py:38, :40).
+    static let pass = Double(LXMFDelivery.processingIntervalSeconds)
+    static let pathWait = Double(LXMFDelivery.pathRequestWaitSeconds)
+
+    /// Seconds `packets` (bytes each) take to go on the air of `medium`, one after another: Meshtastic
+    /// one 200-byte fragment per preset delay (MeshtasticModemPreset.swift:9-18), MeshCore one 148-byte
+    /// fragment per `MeshCoreLinkPacing.fragmentDelaySeconds`, RNode its bitrate
+    /// (`WorldRadio.rnodeAirtime`). TCP, the LAN and BLE: 0 (BLE throughput is not modelled).
+    static func air(_ medium: Medium, _ packets: [Int]) -> Double {
+        switch medium {
+        case let .meshtastic(preset):
+            let delay = Double(MeshtasticModemPreset.fragmentDelayMilliseconds(preset.rawValue)) / 1000
+            return packets.reduce(0) { $0 + Double(($1 + 199) / 200) * delay }
+        case .meshCore:
+            let delay = MeshCoreLinkPacing.fragmentDelaySeconds(WorldRadio.meshCoreParams)
+            return packets.reduce(0) { $0 + Double(($1 + 147) / 148) * delay }
+        case .rnode:
+            return packets.reduce(0) {
+                let c = WorldRadio.rnodeAirtime($1).components
+                return $0 + Double(c.seconds) + Double(c.attoseconds) / 1e18
+            }
+        case .hub, .uplink, .lan, .tcpServer, .ble:
+            return 0
+        }
+    }
+
+    // Packet sizes on the air (bytes), taken high so the airtime is not under-counted: a path request
+    // (19 B header + 48 B), the announce answering it (keys 64 + name hash + random + signature 64 +
+    // app data), a single-packet "hi" with its encryption, a packet proof (hash + signature), a link
+    // request / proof / RTT, the 431 B link packet with its header and token, a Resource
+    // advertisement, one part (`Link.mdu` 431 + header), its request and proof.
+    static let pathRequest = 80, announce = 300, tinyMessage = 200, proof = 120
+    static let linkHandshake = [100, 120, 100]
+    static let linkPacket = 491
+    static let resourceAdvert = 250, resourcePart = 491, resourceParts = 6
+
+    /// From alice holding a route on `medium` to her app being told it was delivered: the path request
+    /// and its answer, the next pass (4 s), and what the message needs on the air.
+    static func deliver(_ medium: Medium, _ size: TransitionSize) -> Double {
+        let ask = air(medium, [pathRequest, announce])
+        switch size {
+        case .tiny:
+            return ask + pass + air(medium, [tinyMessage, proof])
+        case .linkPacket:
+            return ask + pass + air(medium, linkHandshake) + air(medium, [linkPacket, proof])
+        case .resource:
+            return ask + pass + air(medium, linkHandshake)
+                + air(medium, [resourceAdvert] + Array(repeating: resourcePart, count: resourceParts) + [proof, proof, proof])
+        }
+    }
+
+    /// The route on the first medium is stale or stranded (alice's interface is up but bob is not
+    /// there, or the interface went but the route was kept): reference's worst case.
+    /// Opportunistic: attempts at 0 and in (W, W+4] go on the held path; the third, in (2W, 2W+8],
+    /// drops and rediscovers it (LXMRouter.py:3120-3135); the answer comes over the second medium.
+    /// Link copies: the first link times out (E), the router asks and retries after W on the next
+    /// pass; the first answer may be a hub's cached copy that keeps a still-registered first route
+    /// (Transport.swift:1904-1911), so a second link may time out on it too (InterfaceSwitchingTests
+    /// measured 30 s on the LAN), and the third goes on the second medium.
+    func stale(_ size: TransitionSize) -> Double {
+        switch size {
+        case .tiny: 2 * retryFirst + 2 * Self.pass + Self.deliver(second, size)
+        case .linkPacket, .resource: 2 * (establishFirst + retryFirst + Self.pass) + Self.deliver(second, size)
+        }
+    }
+
+    /// The route on the first medium was culled before the send (a spawned interface that went: a LAN
+    /// peer, an accepted TCP connection, a BLE session): no path, so the send asks at once
+    /// (LXMRouter.py:2105-2108) and goes on the answer.
+    func culled(_ size: TransitionSize) -> Double { Self.deliver(second, size) }
+
+    /// Bob is back on the first medium 3 s after the send: the first attempt is lost, the next goes
+    /// after the retry wait (opportunistic, on the held path), or after one establishment timeout and
+    /// the retry wait (a link; its path request may move the route to whichever medium answers).
+    func comesBack(_ size: TransitionSize) -> Double {
+        switch size {
+        case .tiny: retryFirst + Self.pass + Self.deliver(first, size)
+        case .linkPacket, .resource:
+            establishFirst + retryFirst + Self.pass + max(Self.deliver(first, size), Self.deliver(second, size))
+        }
+    }
+
+    /// Bob came onto the second medium 12 s before the send, then left the first. ReTiCAMsgr's host
+    /// announces on the new interface, which can only make it sooner; a reference host does not
+    /// announce on connect, so reference reaches him by the stale schedule (and MeshCore's limiter
+    /// drops a repeat announce within 600 s anyway). The bound is reference's: `stale`.
+    func moved(_ size: TransitionSize) -> Double { stale(size) }
+
+    /// The node copy: handed off at the third counted attempt (`LXMFDelivery
+    /// .propagationFallbackAfterAttempts`), each attempt at most a retry wait (or an establishment
+    /// timeout and a retry wait for links) and a pass apart, plus a 7 s path wait for a send that
+    /// found no path; then the upload, one link to the node on `nodeMedium` and the message on it.
+    func stored(_ size: TransitionSize, nodeMedium: Medium) -> Double {
+        let retry = max(retryFirst, retrySecond)
+        let establish = max(establishFirst, establishSecond)
+        let handoff: Double = switch size {
+        case .tiny: 3 * (retry + Self.pass) + Self.pathWait
+        case .linkPacket, .resource: 3 * (establish + retry + Self.pass) + Self.pathWait
+        }
+        let upload = Self.deliver(nodeMedium, size == .resource ? .resource : .linkPacket)
+        return handoff + upload
+    }
+
+    /// changeNetwork: the first (Wi-Fi) medium is cut at alice. The hub and uplink sockets die by
+    /// their user timeout (24 s, alice wrote since) and redial 5 s later over cellular; a request
+    /// made before that is lost, and the next one, at most a 7 s path wait later, is answered.
+    /// A second medium that is not Wi-Fi is untouched: the stale bound applies.
+    func changeNetwork(_ size: TransitionSize) -> Double {
+        let redial = Double(WorldTCP.userTimeout + 5) + Self.pathWait + Self.pass
+        let staleRecovery: Double = switch size {
+        case .tiny: 2 * retryFirst + 2 * Self.pass
+        case .linkPacket, .resource: 2 * (establishFirst + retryFirst + Self.pass)
+        }
+        let recovery = [.hub, .uplink].contains(second) ? max(redial, staleRecovery) : staleRecovery
+        return recovery + Self.deliver(second, size)
+    }
+}
+
+// MARK: - Known issues
+
+/// The clauses a cell checks, for wrapping one that fails as a known issue.
+enum TransitionClause: String, Sendable {
+    case outcome, inbox, medium, bound, requests, announces, pushed, stored, collected, neverFailed
+}
+
+enum TransitionKnownIssues {
+    /// The known issue for this cell's clause, if it failed in the matrix runs
+    /// (`TransitionKnownIssueCells`, generated from the runs' failure lists; progress.md has the ledger).
+    static func issue(_ cell: TransitionCell, _ clause: TransitionClause) -> (text: String, intermittent: Bool)? {
+        guard let entry = TransitionKnownIssueCells.table["\(clause.rawValue)|\(cell.testDescription)"] else { return nil }
+        let text = switch entry.id {
+        case "IS-20": is20
+        case "IS-21": is21
+        case "IS-22": is22
+        default: is23
+        }
+        return (text, entry.intermittent)
+    }
+
+    static let is20 = """
+        IS-20 (alice is told it failed; bob, online on the uplink, never gets it): a message that needs a link \
+        (431 B, Resource) to a recipient who went silent on a first route that never times out at the sender \
+        (the shared hub segment, a radio) is never moved to the uplink. Each link times out and the router asks \
+        for a path; the hub answers from its cache with an announce alice already took, and a path response with \
+        a seen blob for a route on a live interface is kept (Transport.swift:1906-1911, `.pathConfirmed`); \
+        nobody else answers (bob never hears a request the hub answered). Direct copies never drop the path \
+        (LXMFRouter has the rediscovery only for opportunistic copies, LXMFRouter.swift:1251-1268), so all five \
+        links go into the dead route. Reference does the same, read not run: its direct branch only re-requests \
+        (LXMRouter.py:3180-3193) and RNS adopts a worse-hop older answer only when the path expired or was marked \
+        unresponsive (Transport.py:2533-2577).
+        """
+    static let is21 = """
+        IS-21 (alice is told it failed although bob got it): on Meshtastic LongFast a link packet's receipt times \
+        out before the packet has finished going on the air. The receipt timeout is 6·rtt + 11.25 s \
+        (LinkSession.swift:1168) and the link's rtt was measured from a one-fragment link request that went out \
+        in an empty queue (≈0 s here), while the 431 B packet takes 3 fragments × 8 s; bob's proof arrives at \
+        32 s, finds no pending receipt (LinkSession.swift:883) and is dropped; every retry ends the same way. \
+        A 2000 B Resource on such a link fails the same way on its rtt-based sender timeouts \
+        (ResourceTransfer.swift:207-215; read, its frames not traced). Seen after bob moved to LongFast and \
+        while he flapped on it (the link's rtt is measured whenever the link request goes out unqueued). \
+        Reference has the same shape, read not run (Packet.py:430, max(rtt·6, 5 ms)).
+        """
+    static let is22 = """
+        IS-22 (a 2000 B message over a paced radio takes ~1.3-1.7× its airtime): the Resource receiver's watchdog \
+        is rtt × partTimeoutFactor + grace (ResourceTransfer.swift:196-199), with the rtt of a link measured from \
+        an unqueued fragment, so parts still queued at the sender are re-requested and aired again (MeshCore: \
+        14 parts aired for 5). Reference adapts the timeout to the measured data rate (`req_data_rtt_rate` → \
+        `eifr`, Resource.py:565-575, 616-623, 926-927), read not run.
+        """
+    static let is23 = """
+        IS-23 (alice sees only "stored on the node" for a message bob read from a push): after alice changes \
+        network, her short message reaches the hub on her 6th and last attempt (34 s), is pushed and handed in \
+        when bob wakes; bob proves it on his hub slot (up at injection), but no proof for it reaches alice \
+        (her proofs log has none), and the copy ends at its attempt limit. Where the proof is lost is NOT \
+        traced to a line.
+        """
+}
+
+// MARK: - The scenario
+
+@MainActor
+enum TransitionScenario {
+    /// What one run measured.
+    struct Measured {
+        /// No-fault runs: alice's path requests for bob and both sides' full announces, counted from
+        /// the fault point, after each virtual second (index = seconds since that point).
+        var series: [(requests: Int, full: Int)] = []
+
+        func at(_ seconds: Double) -> (requests: Int, full: Int) {
+            guard !series.isEmpty else { return (0, 0) }
+            return series[min(series.count - 1, max(0, Int(seconds.rounded(.up))))]
+        }
+    }
+
+    /// No-fault runs, by first, second and size: the cost guard's baseline.
+    static var baselines: [String: Measured] = [:]
+
+    static func check(_ condition: Bool, _ clause: TransitionClause, _ cell: TransitionCell,
+                      _ comment: @autoclosure () -> String, sourceLocation: SourceLocation = #_sourceLocation) {
+        if let issue = TransitionKnownIssues.issue(cell, clause) {
+            withKnownIssue(Comment(rawValue: issue.text), isIntermittent: issue.intermittent) {
+                #expect(condition, Comment(rawValue: comment()), sourceLocation: sourceLocation)
+            }
+        } else {
+            #expect(condition, Comment(rawValue: comment()), sourceLocation: sourceLocation)
+        }
+    }
+
+    /// Let virtual time pass `step` seconds at a time until `done` holds, at most `seconds`.
+    @discardableResult
+    static func wait(_ world: MessagingWorld, upTo seconds: Int, step: Int = 1, until done: () -> Bool) async -> Bool {
+        await world.settle()
+        if done() { return true }
+        var passed = 0
+        while passed < seconds {
+            let now = min(step, seconds - passed)
+            await world.advance(seconds: now, step: now)
+            passed += now
+            if done() { return true }
+        }
+        return false
+    }
+
+    /// `MessagingWorld.bringOnline`, stepping without its per-second real-time wait.
+    static func bringOnline(_ world: MessagingWorld, _ nodes: [Messenger]) async {
+        for node in nodes { await node.comeOnline() }
+        if nodes.contains(where: { $0.port.media.contains(.lan) }) { await world.advance(seconds: 5) }
+        await world.introduce()
+        let cap = nodes.map { MessagingWorld.introductionCap($0.port.media) }.max() ?? 0
+        guard cap > 0 else { return }
+        let pairs = nodes.flatMap { a in
+            nodes.filter { b in a !== b && !a.port.media.intersection(b.port.media).filter(\.isPaced).isEmpty }.map { (a, $0) }
+        }
+        await wait(world, upTo: cap, until: { pairs.allSatisfy { $0.0.hasPath(to: $0.1) } })
+    }
+
+    static func nodeMedium(_ cell: TransitionCell) -> Medium? {
+        guard cell.recipient != .online else { return nil }
+        if cell.second != .tcpServer { return cell.second }
+        return cell.first == .uplink ? .hub : .uplink
+    }
+
+    struct Network {
+        let world: MessagingWorld
+        let alice: Messenger
+        let bob: Messenger
+        let node: PropagationHost?
+        let timers: TransitionTimers
+    }
+
+    /// Alice and bob on {first, second} (plus the node's medium), online and introduced, a quiet
+    /// minute, and bob's announce on the first medium only. Returns nil (after recording why) when
+    /// the premise does not hold.
+    static func build(_ cell: TransitionCell) async -> Network? {
+        let world = MessagingWorld()
+        var media: Set<Medium> = [cell.first, cell.second]
+        let nodeMedium = nodeMedium(cell)
+        if let nodeMedium { media.insert(nodeMedium) }
+        let alice = world.messenger("alice", on: media, reconnectingUplinks: true)
+        let bob = world.messenger("bob", on: media, dialing: media.contains(.tcpServer) ? "alice" : nil,
+                                  reconnectingUplinks: true)
+        let node = nodeMedium.map { world.propagationHost("node", on: [$0], reconnectingUplinks: true) }
+        if media.contains(.uplink) {
+            let relay = world.relay()
+            await relay.comeOnline()
+        }
+        await bringOnline(world, [alice, bob])
+        if let node {
+            await node.comeOnline()
+            await wait(world, upTo: MessagingWorld.introductionCap([nodeMedium!]) + 10, until: {
+                alice.store.state.endpoint.learned[node.address] != nil && bob.store.state.endpoint.learned[node.address] != nil
+            })
+            await alice.usePropagationNode(node)
+            await bob.usePropagationNode(node)
+        }
+        await world.quiet()
+
+        if cell.transition == .moved {
+            // Bob is not on the second medium yet; he comes onto it as the transition.
+            await world.take(bob, offOf: cell.second)
+            await world.advance(seconds: 30, step: 5)
+        }
+        // MeshCore holds a repeat announce of a destination for 600 s (MeshCoreAnnounceLimiter.swift:86-90).
+        if cell.first == .meshCore { await world.advance(seconds: 600, step: 30) }
+        for id in world.interfaces(of: bob, on: cell.first).sorted(by: { $0.rawValue < $1.rawValue }) {
+            await bob.store.send(.announceDeliveryFullOnInterface(id))
+        }
+        await wait(world, upTo: MessagingWorld.introductionCap([cell.first]) + 15, until: {
+            world.routeMedium(from: alice, to: bob) == cell.first
+        })
+        let route = world.routeMedium(from: alice, to: bob)
+        guard route == cell.first else {
+            Issue.record("premise: alice's route to bob is on \(cell.first.testDescription) before the fault, not \(route?.testDescription ?? "none")")
+            await world.shutDown()
+            return nil
+        }
+        var bitrates: [Medium: Int] = [:]
+        for (id, profile) in alice.store.state.endpoint.transport.interfaces {
+            if let medium = alice.medium(of: id) { bitrates[medium] = profile.bitrate }
+        }
+        // `.moved`: alice's second-medium interface to bob is down now; it is the same kind as before.
+        if bitrates[cell.second] == nil { bitrates[cell.second] = bitrate(cell.second) }
+        return Network(world: world, alice: alice, bob: bob, node: node,
+                       timers: TransitionTimers(first: cell.first, second: cell.second, bitrates: bitrates))
+    }
+
+    /// The bitrate an interface of `medium` declares (InterfaceProfile and the radio profiles).
+    static func bitrate(_ medium: Medium) -> Int {
+        switch medium {
+        case .hub, .uplink, .tcpServer: InterfaceProfile.tcp.bitrate
+        case .lan: InterfaceProfile.auto.bitrate
+        case .ble: InterfaceProfile.ble.bitrate
+        case let .meshtastic(preset): MeshtasticModemPreset.pacedBitrate(preset.rawValue)
+        case .meshCore: 473
+        case .rnode: WorldRadio.rnodeParams.bitrate
+        }
+    }
+
+    /// How long a no-fault baseline counts: past the longest window a fault cell of this pair can have
+    /// (the slowest transition setup, 35 s, plus twice the largest bound).
+    static func baselineSeconds(_ timers: TransitionTimers) -> Int {
+        let largest = [timers.stale(.resource), timers.comesBack(.resource), timers.changeNetwork(.resource)].max() ?? 0
+        return min(3600, 35 + Int(largest * 2) + 120)
+    }
+
+    /// Bob's app stops running: unplugged, his hub socket closed (as the app does in the
+    /// background), silenced on every other medium so each connection dies by its own timeout.
+    static func putToSleep(_ world: MessagingWorld, _ bob: Messenger, closingHubSocket: Bool) async {
+        world.unplug(bob.port)
+        if closingHubSocket, bob.port.media.contains(.uplink) {
+            await bob.store.send(.endpoint(.tcpClients(.element(id: bob.relaySlotID, action: .disconnect))))
+        }
+        for medium in bob.port.media where !(closingHubSocket && medium == .uplink) && !bob.port.silenced.contains(medium) {
+            world.silence(bob, on: medium)
+        }
+        await world.settle()
+    }
+
+    /// Bob's app comes back: every medium restored, the hub socket redialed with `pushed` handed in.
+    static func wake(_ world: MessagingWorld, _ bob: Messenger, pushed: [Data]) async {
+        for medium in bob.port.media { world.restore(bob, on: medium) }
+        if bob.port.media.contains(.uplink) {
+            await bob.foreground(injecting: pushed)
+        } else {
+            world.plug(bob.port)
+            await world.settle()
+        }
+    }
+
+    static func send(_ size: TransitionSize, from alice: Messenger, to bob: Messenger, fallback: Bool) async -> Data {
+        switch size {
+        case .tiny: await alice.send("hi", to: bob, fallbackToPropagation: fallback)
+        case .linkPacket: await alice.send(alice.text(.fillsALinkPacket, to: bob), to: bob, fallbackToPropagation: fallback)
+        case .resource: await alice.send(content: alice.content(packing: 2000, .incompressible, to: bob), to: bob,
+                                         fallbackToPropagation: fallback)
+        }
+    }
+
+    static func seconds(_ d: Duration) -> Double {
+        Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+    }
+
+    /// The bound for this cell (see `TransitionTimers`).
+    static func bound(_ cell: TransitionCell, _ timers: TransitionTimers) -> Double {
+        let spawned: Set<Medium> = [.lan, .ble, .tcpServer]
+        guard let transition = cell.transition else { return timers.changeNetwork(cell.size) }
+        switch transition {
+        case .take: return spawned.contains(cell.first) ? timers.culled(cell.size) : timers.stale(cell.size)
+        case .silentRecently: return timers.stale(cell.size)
+        case .flapping:
+            // Reference reaches the second by rediscovery whatever the first does; the message may
+            // also go on the first in an on window, so it is given the slower medium's delivery.
+            return timers.stale(cell.size) - TransitionTimers.deliver(cell.second, cell.size)
+                + max(TransitionTimers.deliver(cell.first, cell.size), TransitionTimers.deliver(cell.second, cell.size))
+        case .silentLongAgo:
+            // Past the timeout a spawned interface at alice is gone (LAN eviction, BLE supervision,
+            // the accepted connection's keepalive) and its route culled. On `.hub` and `.uplink`
+            // alice's own socket is fine: the route is stale.
+            return spawned.contains(cell.first) ? timers.culled(cell.size) : timers.stale(cell.size)
+        case .moved: return timers.moved(cell.size)
+        case .comesBack: return timers.comesBack(cell.size)
+        }
+    }
+
+    /// Run one cell. `fault: false` runs the same cell with no transition and returns its
+    /// measurements (the cost guard's baseline; online cells only).
+    @discardableResult
+    static func run(_ cell: TransitionCell, fault: Bool = true) async -> Measured? {
+        // Diagnosis only: `T8_ONLY` (cells separated by ";") runs just those cells; unset, every cell runs.
+        if fault, let only = ProcessInfo.processInfo.environment["T8_ONLY"],
+           !only.split(separator: ";").contains(where: { cell.testDescription == $0 }) { return nil }
+        guard let net = await build(cell) else { return nil }
+        let (world, alice, bob, node, timers) = (net.world, net.alice, net.bob, net.node, net.timers)
+        let first = cell.first, second = cell.second
+        let faultAt = world.elapsed
+        let marks = (alice: alice.controlMark, bob: bob.controlMark)
+        let ups0 = (alice: alice.interfaceUps, bob: bob.interfaceUps)
+
+        // The transition, up to the send.
+        if fault {
+            switch cell.transition {
+            case nil:
+                world.changeNetwork(alice)
+            case .take?:
+                await world.take(alice, offOf: first)
+            case .silentRecently?, .comesBack?:
+                world.silence(bob, on: first)
+            case .silentLongAgo?:
+                world.silence(bob, on: first)
+                await world.advance(seconds: MessagingWorld.silentLifetime(first)!.goneBy + 5, step: 5)
+            case .moved?:
+                await world.putBack(bob, onto: second)
+                await world.advance(seconds: 10, step: 5)
+                await world.take(bob, offOf: first)
+                await world.advance(seconds: 2)
+            case .flapping?:
+                // The first off window starts with the send.
+                world.silence(bob, on: first)
+            }
+        }
+        switch cell.recipient {
+        case .online: break
+        case .asleepRegistered, .asleepUnregistered: await putToSleep(world, bob, closingHubSocket: true)
+        case .off: await putToSleep(world, bob, closingHubSocket: false)
+        }
+
+        // The send.
+        let mark = bob.arrivalMark
+        let fallback = cell.recipient != .online
+        let start = world.elapsed
+        let hash = await send(cell.size, from: alice, to: bob, fallback: fallback)
+        let bound = bound(cell, timers)
+        let waitCap = min(3600, Int(bound * 2) + 120)
+        // 2 s steps where Meshtastic LongFast is involved (8 s per fragment, its bounds are minutes),
+        // else 1 s. Not on RNode: its driver's airtime sleep ends only at a step boundary, so a
+        // coarser step stretches every packet to the step (measured: 4 s with 1 s steps, 8 s with 2 s).
+        // A time is read to within its step, so a bound is compared with `took - step`.
+        let usesMeshtastic = [first, second].contains { if case .meshtastic = $0 { true } else { false } }
+        let step = usesMeshtastic ? 2 : 1
+        let resolution = Double(step)
+        func since(_ d: Duration) -> Double { seconds(d - start) }
+        // When alice was first told it was delivered (sampled after every step from here on).
+        var confirmedAt: Duration?
+        // What reaching it cost, counted at that moment: alice's path requests for bob, both sides'
+        // full announces, both sides' interface ups.
+        var costAtConfirmation = (requests: 0, full: 0, ups: 0)
+        func note() {
+            guard confirmedAt == nil, alice.outcomes(of: hash).contains(.confirmed(hash)) else { return }
+            confirmedAt = world.elapsed
+            costAtConfirmation = (alice.pathRequestsSent(for: bob.address, since: marks.alice),
+                                  alice.fullAnnouncesSent(since: marks.alice),
+                                  alice.interfaceUps - ups0.alice)
+        }
+        if fault, cell.transition == .comesBack {
+            await world.advance(seconds: 3)
+            note()
+            world.restore(bob, on: first)
+        }
+        if fault, cell.transition == .flapping {
+            // Off for 10 s, on for 10 s, three times; the send was at the start of the first off window.
+            for second in 0..<60 {
+                if second > 0, second % 10 == 0 {
+                    if (second / 10) % 2 == 0 { world.silence(bob, on: first) } else { world.restore(bob, on: first) }
+                }
+                await world.advance(seconds: 1)
+                note()
+            }
+            world.restore(bob, on: first)
+        }
+
+        switch cell.recipient {
+        case .online:
+            if !fault {
+                // The baseline: counts after every second from the fault point, up to the cap.
+                var series: [(requests: Int, full: Int)] = []
+                func sample() {
+                    series.append((alice.pathRequestsSent(for: bob.address, since: marks.alice),
+                                   alice.fullAnnouncesSent(since: marks.alice)))
+                }
+                // Sampled every 5 s; a window reads the next sample at or after it (`at`), which
+                // counts up to 5 s more of the baseline than the fault case had: lenient, never strict.
+                sample()
+                for _ in 0..<(baselineSeconds(timers) / 5 + 1) {
+                    await world.advance(seconds: 5, step: 5)
+                    for _ in 0..<5 { sample() }
+                }
+                await world.shutDown()
+                return Measured(series: series)
+            }
+            let decided = await wait(world, upTo: waitCap, step: step, until: {
+                note()
+                let outcomes = alice.outcomes(of: hash)
+                return outcomes.contains(.confirmed(hash)) || outcomes.contains(.failed(hash))
+            })
+            note()
+            let took = decided ? confirmedAt.map(since) : nil
+            let window = confirmedAt.map { seconds($0 - faultAt) } ?? 0
+            // Counted up to the confirmation (the guard bounds what reaching it cost).
+            let (requests, full, ups) = costAtConfirmation
+            if ProcessInfo.processInfo.environment["T8_ONLY"] != nil {
+                print("DEBUG \(cell.testDescription) alice: \(alice.controlLog(since: marks.alice))")
+                print("DEBUG \(cell.testDescription) bob: \(bob.controlLog(since: marks.bob))")
+                print("DEBUG \(cell.testDescription) events: \(alice.events.map { "\($0)" }.suffix(5))")
+                print("DEBUG alice links: \(alice.store.state.endpoint.linkPlane.links.map { "\($0.linkID.prefix(4).hexString) \($0.destinationHash == bob.address ? "bob" : "other") \($0.status)" })")
+                print("DEBUG alice proofs in: \(alice.proofsReceived.suffix(8))")
+                print("DEBUG bob links: \(bob.store.state.endpoint.linkPlane.links.map { "\($0.linkID.prefix(4).hexString) \($0.status)" })")
+                print("DEBUG alice router: \(String(describing: alice.store.state.router.directLinks[bob.address])) route \(String(describing: alice.store.state.endpoint.learned[bob.address]?.interfaceID))")
+                for medium in [first, second] where medium.isRadio {
+                    for (who, node) in [("alice", alice), ("bob", bob)] {
+                        let frames = world.radioFrameTimes(of: node, on: medium).filter { $0.at >= start }
+                        print("DEBUG \(who) \(medium.testDescription) frames: \(frames.map { "\($0.bytes)@\(Int(seconds($0.at - start)))" })")
+                    }
+                }
+            }
+            let media = bob.arrivalMedia(since: mark)
+            await world.advance(seconds: 90, step: 5)
+            print("CELL \(cell.testDescription) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) full \(full) ups \(ups) window \(Int(window))")
+            check(alice.outcomes(of: hash) == [.confirmed(hash)], .outcome, cell,
+                  "alice is told it was delivered, and nothing else: \(alice.outcomes(of: hash).map(Self.name))")
+            check(bob.inbox.count == 1, .inbox, cell, "bob's inbox holds it once: \(bob.inbox.count)")
+            let expectedMedia: String
+            let mediaOK: Bool
+            switch cell.transition {
+            case .comesBack?, .flapping?:
+                // Both reach bob again: the retry goes on whichever route alice holds then (the held
+                // first, LXMRouter.py:3137-3141, or one a newer announce or answer moved to the
+                // second), and a link request may reach bob on one medium whose link then fails.
+                // What may not happen: a medium that is neither, or nothing at all.
+                expectedMedia = "the first or the second (\(first.testDescription), \(second.testDescription))"
+                mediaOK = !media.isEmpty && media.isSubset(of: [first, second])
+            default:
+                expectedMedia = "{\(second.testDescription)}"
+                mediaOK = media == [second]
+            }
+            check(mediaOK, .medium, cell, "it arrived by \(expectedMedia): \(media.map(\.testDescription).sorted())")
+            check((took ?? .infinity) - resolution <= bound, .bound, cell,
+                  "confirmed within \(String(format: "%.1f", bound)) s of the send: \(took.map { String(format: "%.1f", $0) } ?? "never")")
+            // Cost guard: against the same cell with no fault.
+            let key = "\(first.testDescription)|\(second.testDescription)|\(cell.size.rawValue)"
+            var baseline = baselines[key]
+            if baseline == nil {
+                baseline = await run(TransitionCell(first: first, second: second, transition: .silentRecently,
+                                                    recipient: .online, size: cell.size), fault: false)
+                if let baseline { baselines[key] = baseline }
+            }
+            if let baseline, let took {
+                let base = baseline.at(window)
+                let allowed = base.requests + Int(took / TransitionTimers.pathWait) + 1
+                check(requests <= allowed, .requests, cell,
+                      "path requests for bob \(requests) ≤ no-fault \(base.requests) over the same \(Int(window)) s + ⌊\(Int(took))/7⌋ + 1 (reference's debounce)")
+                let allowedAnnounces = base.full + ups
+                check(full <= allowedAnnounces, .announces, cell,
+                      "full announces \(full) ≤ no-fault \(base.full) over the same \(Int(window)) s + \(ups) of alice's interface ups (one host announce each)")
+            }
+            await world.shutDown()
+            return nil
+
+        case .asleepRegistered where cell.size == .tiny:
+            let pushed = await wait(world, upTo: waitCap, step: step, until: { !world.pushedPackets(for: bob).isEmpty })
+            let took = pushed ? since(world.elapsed) : nil
+            print("CELL \(cell.testDescription) pushed \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name))")
+            check(pushed, .pushed, cell, "the hub was handed a packet for bob to push")
+            check((took ?? .infinity) - resolution <= bound, .bound, cell,
+                  "pushed within \(String(format: "%.1f", bound)) s: \(took.map { String(format: "%.1f", $0) } ?? "never")")
+            await wake(world, bob, pushed: world.pushedPackets(for: bob, includingLinkRequests: true))
+            // No virtual time has passed since the pushed packets were handed in, so nothing else
+            // (a retry over a medium coming back) can have delivered it yet.
+            let byPush = bob.inbox.count
+            if ProcessInfo.processInfo.environment["T8_ONLY"] != nil {
+                print("DEBUG push: bob hub slot up at injection \(bob.store.state.endpoint.transport.interfaces[bob.relaySlotID] != nil) alice attempts \(alice.attemptsCounted(for: hash)) pending \(alice.store.state.router.pendingDeliveries.keys.filter { $0.messageHash == hash }.map { "\($0.leg)" })")
+            }
+            await wait(world, upTo: 60, until: { alice.outcomes(of: hash).contains(.confirmed(hash)) })
+            if ProcessInfo.processInfo.environment["T8_ONLY"] != nil {
+                print("DEBUG push after: alice proofs \(alice.proofsReceived.suffix(4)) pending \(alice.store.state.router.pendingDeliveries.keys.filter { $0.messageHash == hash }.map { "\($0.leg)" }) events \(alice.outcomes(of: hash).map(Self.name))")
+            }
+            await world.advance(seconds: 90, step: 5)
+            check(byPush == 1, .medium, cell, "the hub's push delivered it, before any medium came back: \(byPush)")
+            check(bob.inbox.count == 1, .inbox, cell, "once: \(bob.inbox.count)")
+            check(alice.outcomes(of: hash).contains(.confirmed(hash)) && !alice.outcomes(of: hash).contains(.failed(hash)),
+                  .outcome, cell, "alice is told it was delivered, never failed: \(alice.outcomes(of: hash).map(Self.name))")
+            await world.shutDown()
+            return nil
+
+        case .asleepRegistered, .asleepUnregistered, .off:
+            let node = node!
+            let decided = await wait(world, upTo: waitCap, step: step, until: { !alice.outcomes(of: hash).isEmpty })
+            let took = decided && alice.outcomes(of: hash).contains(.acceptedByPropagationNode(hash)) ? since(world.elapsed) : nil
+            let storedBound = timers.stored(cell.size, nodeMedium: nodeMedium(cell)!)
+            print("CELL \(cell.testDescription) stored \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", storedBound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) storedCount \(node.storedCount)")
+            check(took != nil, .stored, cell, "the node took it: \(alice.outcomes(of: hash).map(Self.name))")
+            check((took ?? .infinity) - resolution <= storedBound, .bound, cell,
+                  "stored within \(String(format: "%.1f", storedBound)) s: \(took.map { String(format: "%.1f", $0) } ?? "never")")
+            if cell.recipient == .off {
+                // Past the delivery copy's last attempt (six opportunistic attempts, LXMRouter.py:3108;
+                // five link establishments) on the slowest medium.
+                let watch = Int(6 * (max(timers.retryFirst, timers.retrySecond) + max(timers.establishFirst, timers.establishSecond)
+                                     + TransitionTimers.pass)) + 60
+                await world.advance(seconds: min(240, watch), step: 5)
+                if watch > 240 { await world.advance(seconds: watch - 240, step: 30) }
+                check(!alice.outcomes(of: hash).contains(.failed(hash)) && alice.outcomes(of: hash).contains(.acceptedByPropagationNode(hash)),
+                      .neverFailed, cell, "never failed: \(alice.outcomes(of: hash).map(Self.name))")
+                check(node.storedCount == 1, .outcome, cell, "stored on the node once: \(node.storedCount)")
+                check(bob.inbox.isEmpty, .inbox, cell, "nothing reached bob's phone, which is off: \(bob.inbox.count)")
+            } else {
+                await wake(world, bob, pushed: cell.recipient == .asleepRegistered
+                           ? world.pushedPackets(for: bob, includingLinkRequests: true) : [])
+                await bob.sync()
+                let collected = await wait(world, upTo: 900, until: { bob.inbox.count >= 1 })
+                await world.advance(seconds: 90, step: 5)
+                print("CELL \(cell.testDescription) collected \(collected) inbox \(bob.inbox.map(\.method)) outcomes \(alice.outcomes(of: hash).map(Self.name)) storedCount \(node.storedCount)")
+                check(collected, .collected, cell, "bob gets it after he wakes")
+                check(bob.inbox.count == 1, .inbox, cell, "once: \(bob.inbox.map(\.method))")
+                check(!alice.outcomes(of: hash).contains(.failed(hash)), .neverFailed, cell,
+                      "never failed: \(alice.outcomes(of: hash).map(Self.name))")
+                check(node.storedCount == 1, .outcome, cell, "stored on the node once: \(node.storedCount)")
+            }
+            await world.shutDown()
+            return nil
+        }
+    }
+
+    static func name(_ event: MessagingEvent) -> String {
+        switch event {
+        case .received: "received"
+        case .confirmed: "confirmed"
+        case .acceptedByPropagationNode: "stored"
+        case .failed: "failed"
+        case .rejected: "rejected"
+        case .cancelled: "cancelled"
+        }
+    }
+}
+
+// MARK: - Suites, one per first medium (so they can run as separate processes)
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHub {
+    @Test(arguments: TransitionMatrix.cells(first: .hub))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplink {
+    @Test(arguments: TransitionMatrix.cells(first: .uplink))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLAN {
+    @Test(arguments: TransitionMatrix.cells(first: .lan))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServer {
+    @Test(arguments: TransitionMatrix.cells(first: .tcpServer))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLE {
+    @Test(arguments: TransitionMatrix.cells(first: .ble))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtastic {
+    @Test(arguments: TransitionMatrix.cells(first: .meshtastic(preset: .longFast)))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNode {
+    @Test(arguments: TransitionMatrix.cells(first: .rnode))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCore {
+    @Test(arguments: TransitionMatrix.cells(first: .meshCore))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetwork {
+    @Test(arguments: TransitionMatrix.changeNetworkCells())
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(5))) @MainActor struct InterfaceTransitionMatrixTests {
+    /// The header table is the one these parameter lists generate.
+    @Test func theHeaderTableIsTheMatrix() throws {
+        let source = try String(contentsOfFile: #filePath, encoding: .utf8)
+        let lines = source.components(separatedBy: "\n")
+        let begin = try #require(lines.firstIndex(of: "// MATRIX-BEGIN"))
+        let end = try #require(lines.firstIndex(of: "// MATRIX-END"))
+        let inFile = lines[(begin + 1)..<end].map { $0.hasPrefix("// ") ? String($0.dropFirst(3)) : String($0.dropFirst(2)) }
+        let generated = TransitionMatrix.table()
+        if inFile != generated {
+            print("MATRIX-TABLE-BEGIN")
+            for line in generated { print(line.isEmpty ? "//" : "// " + line) }
+            print("MATRIX-TABLE-END")
+        }
+        #expect(inFile == generated, "the header table is stale: paste the MATRIX-TABLE block printed above")
+    }
+
+    /// The MeshCore pairing row: bob sends to alice right after the two are introduced on MeshCore
+    /// alone. Bob has no path to alice then (her introduction announce falls within 600 s of her
+    /// launch announce, which bob was not yet online to hear, and the limiter drops it,
+    /// MeshCoreAnnounceLimiter.swift:86-90). The send asks at once (LXMRouter.py:2105-2108); alice's
+    /// answer to a request she heard passes the limiter (`answering`, :87), and the message goes.
+    /// Bound: the request and the answer on the air, a pass, the message and its proof.
+    @Test func bobSendsRightAfterPairingOnMeshCore() async throws {
+        let world = MessagingWorld()
+        let alice = world.messenger("alice", on: [.meshCore], reconnectingUplinks: true)
+        let bob = world.messenger("bob", on: [.meshCore], reconnectingUplinks: true)
+        await TransitionScenario.bringOnline(world, [alice, bob])
+        try #require(alice.hasPath(to: bob), "premise: alice heard bob's launch announce")
+        let mark = alice.arrivalMark
+        let start = world.elapsed
+        let hash = await bob.send("hi", to: alice)
+        let bound = TransitionTimers.deliver(.meshCore, .tiny)
+        await TransitionScenario.wait(world, upTo: 600, until: { !bob.outcomes(of: hash).isEmpty })
+        let took = bob.outcomes(of: hash).contains(.confirmed(hash)) ? TransitionScenario.seconds(world.elapsed - start) : nil
+        print("CELL meshCore pairing took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(bound) outcomes \(bob.outcomes(of: hash).map(TransitionScenario.name))")
+        #expect(bob.outcomes(of: hash) == [.confirmed(hash)])
+        await world.advance(seconds: 90, step: 5)
+        #expect(alice.inbox.count == 1)
+        #expect(alice.arrivalMedia(since: mark) == [.meshCore])
+        #expect((took ?? .infinity) <= bound, "confirmed within \(bound) s: \(String(describing: took))")
+        await world.shutDown()
+    }
+}

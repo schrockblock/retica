@@ -1374,6 +1374,20 @@ final class Messenger {
         /// Every interface that came up, and went down, with how many times.
         let ups = LockIsolated<[InterfaceID: Int]>([:])
         let downs = LockIsolated<[InterfaceID: Int]>([:])
+        /// Every announce and path request this client's Transport handed an interface, in order,
+        /// one entry per interface (`Messenger.controlMark`).
+        let controlOut = LockIsolated<[ControlPacket]>([])
+        /// Every PROOF packet that reached this client's Transport (context, destination, interface).
+        let proofsIn = LockIsolated<[String]>([])
+
+        /// An announce (`fullAnnounceOf`: its destination, when not a path response) or a path request
+        /// (`requested` and `tag`) handed to `interface`.
+        struct ControlPacket: Sendable {
+            var interface: InterfaceID
+            var fullAnnounceOf: Data?
+            var requested: Data?
+            var tag: Data?
+        }
 
         func sampleAttempts(_ pending: [LXMFRouter.DeliveryKey: LXMFRouter.PendingDelivery]) {
             var seen: [Data: Int] = [:]
@@ -1388,6 +1402,10 @@ final class Messenger {
         func record(_ action: LXMFNode.Action) {
             switch action {
             case let .endpoint(.transport(.received(id, raw))):
+                if let packet = Packet(raw: raw), packet.packetType == .proof {
+                    let line = "\(packet.context) \(packet.destinationHash.prefix(4).hexString) on \(id.rawValue)"
+                    proofsIn.withValue { $0.append(line) }
+                }
                 if let packet = Packet(raw: raw), packet.packetType == .data || packet.packetType == .linkRequest {
                     let destination = packet.destinationHash
                     arrivals.withValue { $0.append((destination, id)) }
@@ -1418,6 +1436,19 @@ final class Messenger {
                 downs.withValue { $0[id, default: 0] += 1 }
             case let .endpoint(.delegate(.ratchetsChanged(_, ring))):
                 ratchetRing.setValue(ring)
+            case let .endpoint(.transport(.delegate(.transmit(id, raw)))):
+                guard let packet = Packet(raw: raw) else { break }
+                if packet.packetType == .announce {
+                    let full = packet.context != .pathResponse ? packet.destinationHash : nil
+                    controlOut.withValue { $0.append(ControlPacket(interface: id, fullAnnounceOf: full)) }
+                } else if packet.destinationHash == Transport.pathRequestDestinationHash {
+                    let payload = packet.payload
+                    let tag = payload.count == Transport.pathRequestLegacyLength
+                        ? Data(payload.dropFirst(16).prefix(16)) : Data(payload.dropFirst(32).prefix(16))
+                    controlOut.withValue {
+                        $0.append(ControlPacket(interface: id, requested: Data(payload.prefix(16)), tag: tag))
+                    }
+                }
             default:
                 break
             }
@@ -1491,6 +1522,37 @@ final class Messenger {
         if let listener = port.dialsListener, raw == "tcp:\(listener)" { return .tcpServer }
         return nil
     }
+
+    /// How many announces and path requests this client's Transport has handed an interface so far:
+    /// a mark for `fullAnnouncesSent(since:)` and `pathRequestsSent(for:since:)`.
+    var controlMark: Int { journal.controlOut.value.count }
+
+    /// Full announces (context NONE) of this client's delivery destination its Transport handed an
+    /// interface after `mark`, one per interface it went on (whatever the medium).
+    func fullAnnouncesSent(since mark: Int) -> Int {
+        journal.controlOut.value.dropFirst(mark).filter { $0.fullAnnounceOf == address }.count
+    }
+
+    /// Distinct path requests (by their tag) for `destination` this client's Transport sent after
+    /// `mark`: one request on three interfaces counts once (reference debounces requests, not copies).
+    func pathRequestsSent(for destination: Data, since mark: Int) -> Int {
+        Set(journal.controlOut.value.dropFirst(mark).filter { $0.requested == destination }.compactMap(\.tag)).count
+    }
+
+    /// The announces and path requests after `mark`, one line each (for diagnosing a run).
+    func controlLog(since mark: Int) -> [String] {
+        journal.controlOut.value.dropFirst(mark).map { entry in
+            if let dest = entry.fullAnnounceOf { return "full announce \(dest.prefix(4).hexString) on \(entry.interface.rawValue)" }
+            if let requested = entry.requested { return "path request \(requested.prefix(4).hexString) on \(entry.interface.rawValue)" }
+            return "quiet announce on \(entry.interface.rawValue)"
+        }
+    }
+
+    /// Every PROOF packet that reached this client's Transport, one line each (for diagnosing a run).
+    var proofsReceived: [String] { journal.proofsIn.value }
+
+    /// How many times any interface of this client came up, so far.
+    var interfaceUps: Int { journal.ups.value.values.reduce(0, +) }
 
     /// How many times the interface `id` came up, and went down, at this client so far.
     func timesConnected(_ id: InterfaceID) -> Int { journal.ups.value[id] ?? 0 }
