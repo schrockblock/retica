@@ -1334,7 +1334,7 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
 
 /// Serialized: run in parallel on the main actor, two of these stepping clocks at once hung (each
 /// passes alone in 0.3 s).
-@Suite(.serialized) @MainActor struct SenderTimerTests {
+@Suite(.serialized) @MainActor struct ResourceTimerTests {
 
 /// I1: reference's sender sets `self.rtt` at the first request to the time since the advertisement
 /// went out (Resource.py:553, :1011-1013) and waits `rtt · 3 + 10` for the proof (:661). On LongFast
@@ -1421,6 +1421,28 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
     #expect(store.state.status == .awaitingProof)
     #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries)
     for _ in 0...ResourceTransfer.Const.proofRetries { await store.send(.senderDeadline) }
+}
+
+/// M4: reference hands every RESOURCE packet on the link to every incoming resource
+/// (Link.py:1229-1231), and `receive_part` counts it as activity before looking the part up
+/// (Resource.py:850-875). Link rtt 8 s: the first wait is 4 · (3·464) / 204 + 0.25 ≈ 27.3 s. A part
+/// of another transfer at 20 s is activity (and the round's first response), so at 30 s nothing
+/// has been re-requested.
+@Test func anotherTransfersPartIsActivity() async {
+    let (store, clock, now) = pacedReceiver(rtt: .seconds(8))
+    let mine = senderState(incompressibleData(count: 160))
+    let other = senderState(incompressibleData(count: 160, seed: 7))
+    await store.send(.accept(advertisementPacket(mine)))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.window.window == 4)
+    await pass(20, clock, now, store)
+    await store.send(.received(partPacket(other.parts[0])))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.receivedParts.isEmpty)
+    await pass(10, clock, now, store)
+    #expect(store.state.window.window == 4, "not re-requested")
+    #expect(store.state.retriesLeft == ResourceTransfer.Const.maxRetries)
+    for _ in 0...ResourceTransfer.Const.maxRetries { await store.send(.receiverDeadline) }
 }
 
 }

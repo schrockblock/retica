@@ -549,9 +549,10 @@ public struct ResourceTransfer {
                         if Data(m[j..<(j + 4)]) == mh { index = gi; break }
                         gi += 1; j += 4
                     }
-                    guard let idx = index else { return .none }       // another transfer's part
-                    // Reference `receive_part` (Resource.py:850-875): any part of this resource is
-                    // activity and restores the retries; the first one after a request measures
+                    // Reference `receive_part` (Resource.py:850-875): any RESOURCE packet on the link
+                    // is activity and restores the retries, another transfer's part included
+                    // (Link.py:1229-1231 hands every one to every incoming resource, and the block
+                    // runs before the part is looked up); the first one after a request measures
                     // the round trip, and its rate counts toward the fast window tier.
                     state.lastActivity = now
                     state.retriesLeft = Const.maxRetries
@@ -571,6 +572,8 @@ public struct ResourceTransfer {
                             state.window = state.window.notingRequestResponseRate(state.requestResponseRate)
                         }
                     }
+                    // Another transfer's part: only the activity counts.
+                    guard let idx = index else { return armReceiverWatchdog(&state) }
                     // Already have it (a part re-sent after a re-request): only the activity counts.
                     guard state.receivedParts[idx] == nil else { return armReceiverWatchdog(&state) }
                     state.receivedParts[idx] = chunk
