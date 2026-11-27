@@ -84,6 +84,15 @@ import ComposableArchitecture
 // MeshCore (their pacing is the interface's, which covers it). The RNode airtime is bitrate-only
 // (no preamble or header symbols).
 //
+// Push: what the relay wrote for a client it could not reach is what the push hub would push
+// (`pushedPackets`). `extensionProves` stands for the phone's notification service extension, which
+// proves a pushed DATA packet before the app runs; the proof reaches the relay on its slot for the
+// client and is forwarded by the relay's own Transport. Not modelled: the extension's time budget
+// and key access, a proof lost on the way to the hub, a packet the extension cannot decrypt. A test
+// that hands pushed packets to the app without calling it models a phone with no extension (and
+// `foreground(injecting:)` hands them in while the hub slot is still connecting, so a proof the
+// app makes then is dropped).
+//
 // Restarts: `relaunch(_:restoring:)` ends a client's process and starts a new one with the same
 // identity, handing back whatever the test chooses of what the host had saved. A relaunched node
 // keeps its radio ids, BLE token and listener (they are derived from its name).
@@ -2264,6 +2273,38 @@ extension MessagingWorld {
             guard let packet = Packet(raw: $0), packet.destinationHash == client.address else { return false }
             return packet.packetType == .data || (includingLinkRequests && packet.packetType == .linkRequest)
         }
+    }
+
+    /// The push notification service extension of `client`'s phone proves what was pushed to it, before
+    /// the app runs, and the push hub routes each proof back through the client's dormant interface
+    /// (ReTiCAMsgrCore AppFeature.swift:1698-1708; rns_push/interface.py:283-297, read): for every DATA
+    /// packet in `packets` addressed to the client, a packet proof (the packet hash signed with the
+    /// client's identity, as `Transport.proveSingle` builds it) arrives at its relay on the relay's
+    /// slot for it, and the relay forwards it as Transport does (its reverse table). Returns how
+    /// many proofs were handed in. `T8_NO_EXTENSION_PROOF` set (harness mutation) proves nothing.
+    ///
+    /// What this does not model: the extension's own constraints (time budget, the keys it can read),
+    /// a proof that the extension makes but that never reaches the hub, and a ratchet the extension
+    /// cannot decrypt with: every DATA packet for the client is proved, decryptable or not.
+    @discardableResult
+    func extensionProves(_ client: Messenger, _ packets: [Data]) async -> Int {
+        guard ProcessInfo.processInfo.environment["T8_NO_EXTENSION_PROOF"] == nil,
+              let relay = relays.first(where: { $0.name == client.port.uplinkTo }) else { return 0 }
+        var proved = 0
+        for raw in packets {
+            guard let packet = Packet(raw: raw), packet.packetType == .data,
+                  packet.destinationHash == client.address else { continue }
+            let hash = packet.packetHash
+            let proof = Packet(headerType: .header1, packetType: .proof, transportType: .broadcast,
+                               destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                               destinationHash: Data(hash.prefix(Packet.addressLength)),
+                               transportId: nil, payload: client.identity.sign(hash))
+            guard let proofRaw = try? proof.packed() else { continue }
+            await relay.store.send(.transport(.received(client.slotAtRelay, proofRaw)))
+            proved += 1
+        }
+        await settle()
+        return proved
     }
 
     /// End `old`'s process and start a new one that restores `saved` but whose socket is NOT
