@@ -70,10 +70,32 @@ import ComposableArchitecture
 // | hashmap | 34250 + stamp | incompressible | sharedSegment | Resource 75 parts, 1 HMU |
 // | delivery limit | 999966 + stamp | compressible | sharedSegment | Resource 1 part, bz2 |
 // | delivery limit | 999967 + stamp | compressible | sharedSegment | refused (IS-10); first adv Resource 1 part, bz2 |
+// | opportunistic | 365 + stamp | compressible | lan | packet |
+// | opportunistic | 366 + stamp | compressible | lan | link packet |
+// | link packet | 397 + stamp | compressible | lan | link packet |
+// | link packet | 398 + stamp | compressible | lan | Resource 1 part, bz2 |
 //
-// Off (MessageSizeBoundaryOfflineTests; production topology: phones and node behind one relay):
+// The compressed hashmap edge (theCompressedHashmapEdge): content of r seeded random bytes then
+// 'x' filler (80,000 B in all), r found at test time by bisection so the bz2 stream is 74 / 75 parts:
+// | hashmap (bz2) | searched: r random B + filler, 80,000 B content | mixed | sharedSegment | Resource 74 parts, bz2 |
+// | hashmap (bz2) | searched: r random B + filler, 80,000 B content | mixed | sharedSegment | Resource 75 parts, 1 HMU, bz2 |
+// | hashmap (bz2) | searched: r random B + filler, 80,000 B content | mixed | throughRelay | Resource 74 parts, bz2 |
+// | hashmap (bz2) | searched: r random B + filler, 80,000 B content | mixed | throughRelay | Resource 75 parts, 1 HMU, bz2 |
+// | hashmap (bz2) | searched: r random B + filler, 80,000 B content | mixed | lan | Resource 74 parts, bz2 |
+// | hashmap (bz2) | searched: r random B + filler, 80,000 B content | mixed | lan | Resource 75 parts, 1 HMU, bz2 |
+//
+// Off (MessageSizeBoundaryOfflineTests; production topology: phones and node behind one relay).
+// The node-copy method column is ReTiCA's rule (container ≤ Link.mdu 431). Reference cuts at 319
+// (LXMessage.py:434, 445-446), packed 191 / 192: the "reference 319" rows assert ReTiCA's ACTUAL
+// behaviour (a link packet on both sides); the band 192...303 is IS-13, a departure that is faster
+// than reference and interop-safe (`propagation_packet` has no size check, LXMRouter.py:2569-2595),
+// recorded and NOT wrapped.
 // | opportunistic | 399 | compressible | off, fallback | 526 → Resource 2 parts; collected |
 // | opportunistic | 400 | compressible | off, fallback | 542 → Resource 2 parts; collected |
+// | propagated cut (reference 319) | 191 | compressible | off, fallback | 318 → link packet; collected |
+// | propagated cut (reference 319) | 192 | compressible | off, fallback | 334 → link packet; collected |
+// | propagated cut (reference 319) | 157 + stamp | compressible | off, fallback | 318 → link packet; collected |
+// | propagated cut (reference 319) | 158 + stamp | compressible | off, fallback | 334 → link packet; collected |
 // | propagated cut | 303 | compressible | off, fallback | 430 → link packet; collected |
 // | propagated cut | 304 | compressible | off, fallback | 446 → Resource 2 parts; collected |
 // | propagated cut | 269 + stamp | compressible | off, fallback | 430 → link packet; collected |
@@ -82,6 +104,8 @@ import ComposableArchitecture
 // | hashmap | 34144 | incompressible | off, fallback | 34286 → Resource 75 parts, 1 HMU; collected |
 // | PN transfer limit | 256000 | incompressible | off, fallback | 256144 → Resource 553 parts, 7 HMU; collected |
 // | PN transfer limit | 256001 | incompressible | off, fallback | 256144 → Resource 553 parts, 7 HMU; collected (IS-11) |
+// | PN transfer limit | 256000 + stamp | incompressible | off, fallback | 256176 → Resource 553 parts, 7 HMU; collected |
+// | PN transfer limit | 256001 + stamp | incompressible | off, fallback | 256176 → Resource 553 parts, 7 HMU; collected (IS-11) |
 // | pull cap | 999839 | compressible | off, explicit | 999968 → Resource 2156 parts, 29 HMU; collected |
 // | pull cap | 999840 | compressible | off, explicit | 999984 → Resource 2156 parts, 29 HMU; kept by the node (IS-12) |
 // | pull cap | 999871 | compressible | off, explicit | 1000000 → Resource 2156 parts, 29 HMU; kept by the node (IS-12) |
@@ -92,6 +116,8 @@ import ComposableArchitecture
 // Asleep (MessageSizeBoundaryPushTests; production topology, the hub's push batching MODELLED):
 // | push | 399 | compressible | asleep | pushed (1 DATA, 1 push), shown from the push |
 // | push | 400 | compressible | asleep | not pushed; from the node |
+// | push | 365 + stamp | compressible | asleep | pushed (1 DATA, 1 push), shown from the push |
+// | push | 366 + stamp | compressible | asleep | not pushed; from the node |
 // | push batch | 5 × 399 (483 B packets) | compressible | asleep | pushes 5 |
 // | push batch | 6 × 399 (483 B packets) | compressible | asleep | pushes 5 + 1 |
 // | push batch | 8 × 120 (211 B packets) | compressible | asleep | pushes 8 |
@@ -107,6 +133,10 @@ import ComposableArchitecture
 // | fragments | 271 (355 B packet) | compressible | ble | packet, 2 fragments |
 // | fragments | 272 (371 B packet) | compressible | ble | packet, 3 fragments |
 // | fragments | 399 (483 B packet) | compressible | rnode | packet, 1 frame |
+// | fragments | 111 (179 B packet) | compressible | ble, direct | link packet, 1 fragment |
+// | fragments | 112 (195 B packet) | compressible | ble, direct | link packet, 2 fragments |
+// | fragments | 127 (195 B packet) | compressible | meshtastic(shortTurbo), direct | link packet, 1 fragment |
+// | fragments | 128 (211 B packet) | compressible | meshtastic(shortTurbo), direct | link packet, 2 fragments |
 // | fragments | announce 199 B | n/a | meshtastic(shortTurbo) | 1 fragment |
 // | fragments | announce 200 B | n/a | meshtastic(shortTurbo) | 2 fragments |
 // | fragments | announce 296 B | n/a | meshCore | 2 fragments |
@@ -121,9 +151,9 @@ import ComposableArchitecture
 // - Compression on the delivery-limit and segment edges: both compare the UNcompressed data size
 //   (`get_data_size` = total_size, Resource.py:300/329, 1242-1246; LinkSession.swift:999), so an
 //   incompressible payload sits on the same edge and only costs ~2,200 parts more per cell.
-// - The compressible hashmap edge's location: it is wherever bz2's output of the message reaches
-//   34,283 B, a property of the compressor, not of a constant; the compressible rows show the
-//   74-part edge does not apply to 'x' content (1 part either side).
+// - The compressible hashmap edge: covered by the bz2 rows above (searched at test time, since its
+//   location is a property of the compressor, not a constant). The 'x' rows show that 34,283 /
+//   34,284 B of 'x' is 1 part either side.
 // - Compression on every propagated (off) edge: the container is ciphertext, which bz2 cannot
 //   shrink; the content's compressibility never reaches it.
 // - Propagated cut, PN limit, pull cap online: no node copy is made while the recipient confirms
@@ -136,18 +166,30 @@ import ComposableArchitecture
 //   Covered by ProductionTopologyTests (sizes 431, 432 off).
 // - Propagated cut asleep: 303/304 are opportunistic, so the push carries the delivery copy (the
 //   399 push row) and the cut applies only to the node copy (the off rows).
-// - Hashmap, delivery limit, segment asleep: a Resource needs a link; the hub pushes DATA and
-//   LINKREQUEST only (rns-push interface.py:23, 222-224), so nothing carrying it is pushed.
+// - Hashmap, delivery limit, segment asleep: a Resource needs a link; the hub pushes a message
+//   only as DATA (an alert push). It also SILENT-pushes LINKREQUEST packets (rns-push
+//   interface.py:23, 224), which can wake the app to answer a link, and sends a "propagated" alert
+//   with no packet when its store watcher sees mail arrive at the node (interface.py:397-399,
+//   dispatcher.py:34-37, 71). Neither carries the message, and neither is modelled here
+//   (`PushHubModel`); PushedLinkRequestTests covers the link-request push.
 // - PN per-transfer limit against the container (limit × 1000 vs the stored entry + 16): applied
 //   only when one node offers to a peer node (LXMPeer.py:364-381); one node here, no peering. GAP.
-// - Stamped multi-segment and pull-cap rows: the stamp shifts them by 34 B exactly as on the rows
-//   that are run (it is part of `packed`); not run, to keep the 1 MB uploads to six cells.
+// - PN per-SYNC limit, 10,240 KB (the one limit a reference node applies to an upload,
+//   LXMRouter.py:72, 2555-2559; lxmd.py:184; ReTiCA's LinkSession accepts every advertisement,
+//   LinkSession.swift:775-794): IS-14, probable, read only. GAP: one cell (packed 10,239,871 /
+//   10,239,872, containers 10,240,000 / 10,240,016, ~22,071 parts) ran over 17 minutes of wall
+//   time without finishing; it needs a seam that sets a smaller limit on both the node and the
+//   client.
+// - Stamped segment and pull-cap rows (~1 MB uploads, 73-137 s a cell): GAP. The stamp is part
+//   of `packed` and shifts them by 34 B as on the stamped rows that run, but the pull-cap pair's
+//   reference / ReTiCA offset (the propagation stamp) is not re-checked with a delivery stamp.
 // - MAX_B64 3500 as an exact byte pair: it bounds a sum of base64 lengths (multiples of 4) of
 //   packets that grow in 16 B steps; only the count edge (5 / 6 full packets) is reachable.
 // - Fragments on hub, uplink, tcpServer, LAN: no fragmentation (HDLC frames, AutoInterface MTU).
-// - MeshCore and BLE one fragment vs two for a message: the smallest message packs to 111 B, a
-//   195 B packet, over both 148 and 180; the rows move to the 2 / 3 edge. For an announce on
-//   MeshCore likewise (the smallest is 173 B > 148).
+// - MeshCore one fragment vs two for a message: the smallest message packs to 111 B; its
+//   opportunistic packet is 195 B and its direct link packet 179 B (83 + 16·⌊P/16⌋), both over
+//   148; an announce is at least 173 B. The rows move to the 2 / 3 edge. (BLE's 1 / 2 edge IS
+//   reached by a direct message: the "direct" rows, 179 / 195 B.)
 // - RNode fragment edge: an RNode carries whole packets (one frame each, up to the 500 B MTU).
 // - Radio rows through a relay, off or asleep: relays and nodes are TCP-only in MessagingWorld.
 
@@ -181,16 +223,22 @@ import ComposableArchitecture
             #expect(first?.dataSize == UInt64(edge.total), "the advertisement declares the whole message")
             #expect(first?.totalSegments == UInt64(segments), "\(wire)")
             #expect(first?.isCompressed == compressed)
-            withKnownIssue("""
-                IS-10: a reference recipient refuses an incoming DIRECT Resource whose data size is over \
-                1,000,000 B (LXMRouter.py:2313-2320, delivery_resource_advertised, \
-                delivery_per_transfer_limit 1000 KB), so the sender sees REJECTED (LXMessage.py:621-624). \
-                ReTiCA's receiver accepts every advertisement (no delivery limit in LXMFNode/LinkSession), \
-                so the message arrives and is confirmed.
-                """) {
+            // One wrapper per effect the person (or the wire) shows, so a partial fix shows which
+            // effect it fixed.
+            withKnownIssue(Self.is10("the sender is told it was refused")) {
                 #expect(outcomes == [.rejected(sent)])
+            }
+            withKnownIssue(Self.is10("it never reaches the recipient's app")) {
                 #expect(bob.inbox.isEmpty)
-                #expect(wire.advertisements.count == 1, "\(wire)")
+            }
+            if segments > 1 {
+                withKnownIssue(Self.is10("the transfer ends at its first advertisement")) {
+                    #expect(wire.advertisements.count == 1, "\(wire)")
+                }
+            } else {
+                #expect(wire.advertisements.count == 1, "one segment, one advertisement: \(wire)")
+            }
+            withKnownIssue(Self.is10("no part is sent")) {
                 #expect(wire.parts == 0, "\(wire)")
             }
         } else {
@@ -217,6 +265,79 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
+    static func is10(_ effect: String) -> Comment {
+        Comment(rawValue: """
+            IS-10 (\(effect)): a reference recipient refuses an incoming DIRECT Resource whose data size \
+            is over 1,000,000 B (LXMRouter.py:2313-2320, delivery_resource_advertised, \
+            delivery_per_transfer_limit 1000 KB), so the sender sees REJECTED (LXMessage.py:621-624). \
+            ReTiCA's receiver accepts every advertisement (no delivery limit in LXMFNode/LinkSession), \
+            so the message arrives and is confirmed.
+            """)
+    }
+
+    /// The 74-part edge for content bz2 shrinks: a message of seeded random bytes followed by
+    /// filler, the random prefix searched at test time (bz2 is deterministic on the bytes it is
+    /// given) so that the compressed stream is 74 parts on one side and 75 on the other. The
+    /// exact message the search measured is the one sent.
+    @Test(arguments: [Topology.sharedSegment, .throughRelay, .lan], [74, 75])
+    func theCompressedHashmapEdge(_ topology: Topology, parts expected: Int) async {
+        let world = MessagingWorld()
+        let (alice, bob) = await world.sizePair(on: topology)
+        guard let (below, above) = Self.compressedHashmapPair(from: alice, to: bob, at: world.now) else {
+            Issue.record("no random prefix puts the compressed stream on the 74 / 75 part edge")
+            return
+        }
+        let message = expected == 74 ? below : above
+        let keys = LinkKeys()
+        let start = world.elapsed
+        await alice.store.send(.sendMessage(message: message, fallbackToPropagation: false))
+        await world.settle()
+        let sent = message.hash
+        await world.advance(upTo: 120, until: {
+            keys.harvest([alice])
+            return !alice.outcomes(of: sent).isEmpty
+        })
+        keys.harvest([alice])
+        let wire = world.wire(from: alice.port, to: bob.address, since: start, keys: keys)
+        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
+        #expect(bob.inbox == [Received(content: String(decoding: message.content, as: UTF8.self), from: alice.address,
+                                       validated: true, method: .direct)])
+        #expect(wire.method == .resource(parts: expected, segments: 1, hashmapUpdates: expected - 74, compressed: true),
+                "\(wire)")
+        #expect(wire.advertisements.first?.dataSize == UInt64(message.packed.count))
+        await world.advance(seconds: 90, step: 5)
+        #expect(bob.inbox.count == 1)
+        #expect(world.wire(from: alice.port, to: bob.address, since: start, keys: keys) == wire, "nothing more was sent")
+        await world.shutDown()
+    }
+
+    /// Two messages of 80,000 content bytes, `r` and `r + 1` seeded random bytes then 'x' filler,
+    /// whose bz2-compressed Resource streams are 74 and 75 parts (searched by bisection on `r`; the
+    /// pair returned is adjacent and measured, so it holds whatever bz2 does elsewhere).
+    static func compressedHashmapPair(from alice: Messenger, to bob: Messenger, at now: Date) -> (LXMessage, LXMessage)? {
+        let random = SeededBytes.make(80_000, seed: 74)
+        func message(_ r: Int) -> LXMessage {
+            LXMessage.create(source: alice.identity, destinationHash: bob.address, timestamp: now.timeIntervalSince1970,
+                             title: Data(), content: random.prefix(r) + Data(repeating: UInt8(ascii: "x"), count: 80_000 - r))
+        }
+        func parts(_ m: LXMessage) -> Int {
+            guard let compressed = Bzip2.compress(m.packed), compressed.count < m.packed.count else { return .max }
+            return Resource.parts(stream: Resource.buildStream(data: compressed, prefix: Data(count: 4),
+                                                               sessionKey: Data(repeating: 3, count: 64)),
+                                  sdu: LinkSession.resourceSDU).count
+        }
+        var lo = 0, hi = 80_000
+        var low = message(lo), high = message(hi)
+        guard parts(low) <= 74, parts(high) > 74 else { return nil }
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            let m = message(mid)
+            if parts(m) <= 74 { lo = mid; low = m } else { hi = mid; high = m }
+        }
+        guard parts(low) == 74, parts(high) == 75 else { return nil }
+        return (low, high)
+    }
+
     /// Every edge the scenarios sit on, re-derived from the production code's own constants and
     /// builders, against the literal reference value the scenarios assume.
     @Test func theEdgesAreWhereTheProductionCodePutsThem() async {
@@ -239,6 +360,9 @@ import ComposableArchitecture
                                                        iv: Data(repeating: 2, count: 16)) + Data(count: LXStamper.stampSize)
             return LXMFPropagation.container(timestamp: world.now.timeIntervalSince1970, entries: [entry]).count
         }
+        // Reference's cut is LINK_PACKET_MAX_CONTENT = Link.MDU − 112 = 319 (LXMessage.py:434).
+        #expect(container(191) == 318 && container(192) == 334)
+        #expect(container(191) <= Link.mdu - 112 && container(192) > Link.mdu - 112)
         #expect(container(303) == 430 && container(303) <= Link.mdu)
         #expect(container(304) == 446 && container(304) > Link.mdu)
         #expect(container(34_143) == 34_270 && container(34_144) == 34_286)
@@ -280,7 +404,11 @@ import ComposableArchitecture
     @Test func theMatrixInTheHeaderIsTheParameterLists() throws {
         let source = try String(contentsOfFile: #filePath, encoding: .utf8)
         let rows = OnlineEdge.all.map(\.row) + OfflineEdge.all.map(\.row)
-            + [PushEdge(packed: 399, pushed: true), PushEdge(packed: 400, pushed: false)].map(\.row)
+            + PushEdge.all.map(\.row)
+            + [Topology.sharedSegment, .throughRelay, .lan].flatMap { t in
+                [74, 75].map { "| hashmap (bz2) | searched: r random B + filler, 80,000 B content | mixed | \(t.testDescription) | "
+                    + "Resource \($0) parts\($0 == 75 ? ", 1 HMU" : ""), bz2 |" }
+            }
             + PushBurst.all.map(\.row) + FragmentEdge.messages.map(\.row) + FragmentEdge.announces.map(\.row)
         let missing = rows.filter { !source.contains("// " + $0) }
         let listing = missing.map { "// " + $0 }.joined(separator: "\n")
@@ -358,7 +486,7 @@ struct OnlineEdge: Sendable, CustomTestStringConvertible {
         .init("hashmap", 34_283, .compressible, .sharedSegment, .resource(parts: 1, segments: 1, hashmapUpdates: 0, compressed: true)),
         .init("hashmap", 34_284, .compressible, .sharedSegment, .resource(parts: 1, segments: 1, hashmapUpdates: 0, compressed: true)),
     ]
-    + [Topology.sharedSegment, .throughRelay].flatMap { t -> [OnlineEdge] in [
+    + [Topology.sharedSegment, .throughRelay, .lan].flatMap { t -> [OnlineEdge] in [
         // A stamped recipient: every packed-size edge moves down by the stamp's 34 B.
         .init("opportunistic", 365, .compressible, t, .opportunistic, stamped: true),
         .init("opportunistic", 366, .compressible, t, .linkPacket, stamped: true),

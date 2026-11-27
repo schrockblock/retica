@@ -14,10 +14,10 @@ import ComposableArchitecture
 
     /// 399 B goes as one packet, so it is pushed and shown from the push; 400 B needs a link, so
     /// nothing that carries it is pushed and it reaches the phone from the node.
-    @Test(arguments: [PushEdge(packed: 399, pushed: true), PushEdge(packed: 400, pushed: false)])
+    @Test(arguments: PushEdge.all)
     func eachSideOfThePushEdgeIsShownOnce(_ edge: PushEdge) async {
         let world = MessagingWorld()
-        let net = await world.production(ratchets: true)
+        let net = await world.sizeProduction(recipientStampCost: edge.stamped ? 1 : nil)
         let (alice, bob) = (net.alice, net.bob)
 
         world.unplug(bob.port)
@@ -25,7 +25,8 @@ import ComposableArchitecture
         let text = String(decoding: content, as: UTF8.self)
         let sent = await alice.send(content: content, to: bob, fallbackToPropagation: true)
         if edge.pushed {
-            await world.advance(seconds: 5)
+            // A stamped send is stamped off the main actor first.
+            await world.advance(upTo: 5, until: { !world.pushedPackets(for: bob).isEmpty })
         } else {
             await world.advance(upTo: 600, until: { !alice.outcomes(of: sent).isEmpty })
             #expect(alice.outcomes(of: sent) == [.acceptedByPropagationNode(sent)])
@@ -101,11 +102,18 @@ import ComposableArchitecture
 struct PushEdge: Sendable, CustomTestStringConvertible {
     let packed: Int
     let pushed: Bool
-    var testDescription: String { "\(packed)" }
+    /// The phone demands a delivery stamp (cost 1): the edge moves down 34 B.
+    var stamped = false
+    var testDescription: String { "\(packed)\(stamped ? "+34" : "")" }
     var row: String {
-        "| push | \(packed) | compressible | asleep | "
+        "| push | \(packed)\(stamped ? " + stamp" : "") | compressible | asleep | "
             + (pushed ? "pushed (1 DATA, 1 push), shown from the push" : "not pushed; from the node") + " |"
     }
+
+    static let all: [PushEdge] = [
+        .init(packed: 399, pushed: true), .init(packed: 400, pushed: false),
+        .init(packed: 365, pushed: true, stamped: true), .init(packed: 366, pushed: false, stamped: true),
+    ]
 }
 
 struct PushBurst: Sendable, CustomTestStringConvertible {

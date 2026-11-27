@@ -14,6 +14,10 @@ import ComposableArchitecture
     /// A message on one side of an edge, to a phone that is off: the node holds it once, the copy
     /// to the node went by the method the reference rules give for its container, and the phone
     /// collects it once (or, past the pull cap, the node keeps it).
+    ///
+    /// Not run: the node's per-sync limit (10,240 KB, the one limit a reference node applies to an
+    /// upload; IS-14). One cell is ~22,000 parts and ran over 17 minutes without finishing (fix
+    /// round 1); it needs a seam that sets a smaller limit on both sides. GAP, see the matrix.
     @Test(arguments: OfflineEdge.all)
     func eachSideOfAnEdgeIsLeftWithTheNodeOnceAndCollected(_ edge: OfflineEdge) async {
         let world = MessagingWorld()
@@ -34,13 +38,13 @@ import ComposableArchitecture
         })
         keys.harvest([alice])
         let up = world.wire(from: alice.port, to: node.address, since: start, keys: keys)
-        let toBob = world.wire(from: alice.port, to: bob.address, since: start, keys: keys)
         let outcomes = alice.outcomes(of: sent)
 
         edge.expect(edge.uploadIssue) {
             #expect(ended, "no outcome in 600 s")
             #expect(outcomes == [.acceptedByPropagationNode(sent)])
             #expect(node.storedCount == 1)
+            #expect(up.linkRequests == 1, "one link to the node: \(up)")
             #expect(up.method == edge.nodeCopy, "to the node: \(up)")
             if case .resource = edge.nodeCopy {
                 #expect(up.advertisements.first?.dataSize == UInt64(edge.container), "the container")
@@ -48,22 +52,25 @@ import ComposableArchitecture
                 #expect(up.linkPackets == 1, "one link packet: \(up)")
             }
         }
-        if edge.send == .fallback {
-            // The delivery copy, which bob never answers: a packet while it fits one, else a link.
-            if edge.total <= 399 {
-                #expect(toBob.packets >= 1 && toBob.linkRequests == 0, "to bob: \(toBob)")
-            } else {
-                #expect(toBob.packets == 0 && toBob.linkRequests >= 1, "to bob: \(toBob)")
-            }
-        } else {
-            #expect(toBob.packets == 0 && toBob.linkRequests == 0, "an explicit propagated send: \(toBob)")
-        }
         #expect(bob.inbox.isEmpty)
 
         await world.advance(seconds: 300, step: 10)
         #expect(alice.outcomes(of: sent) == outcomes, "nothing more was reported")
         #expect(world.wire(from: alice.port, to: node.address, since: start, keys: keys).advertisements.count
                 == up.advertisements.count, "the node copy was not sent again")
+        // The delivery copy, which bob never answers, over its whole life: a packet while the
+        // message fits one, else link requests; at most 5 attempts (reference
+        // MAX_DELIVERY_ATTEMPTS, LXMRouter.py:37; LXMFDelivery.maxAttempts).
+        let toBob = world.wire(from: alice.port, to: bob.address, since: start, keys: keys)
+        if edge.send == .fallback {
+            if edge.total <= 399 {
+                #expect((1...5).contains(toBob.packets) && toBob.linkRequests == 0, "to bob: \(toBob)")
+            } else {
+                #expect(toBob.packets == 0 && (1...5).contains(toBob.linkRequests), "to bob: \(toBob)")
+            }
+        } else {
+            #expect(toBob.packets == 0 && toBob.linkRequests == 0, "an explicit propagated send: \(toBob)")
+        }
         let stored = node.storedCount
 
         world.plug(bob.port)
@@ -104,8 +111,10 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
     let payload: Payload
     let send: Send
     let stamped: Bool
-    /// How the copy reaches the node (reference rules: a link packet while the container is
-    /// ≤ 431 B, LXMessage.py:436-451).
+    /// How the copy reaches the node, by ReTiCA's rule: a link packet while the container is
+    /// ≤ `Link.mdu` 431 B (LXMFRouter.swift:1456, 1650). Reference cuts lower, at
+    /// `LINK_PACKET_MAX_CONTENT` = 431 − 112 = 319 B (LXMessage.py:434, 445-446): IS-13, a
+    /// departure not wrapped (see `is13`).
     let nodeCopy: WireMethod
     /// The container's size (`msgpack([timestamp, [entry]])`), derived in the report.
     let container: Int
@@ -160,6 +169,15 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
         len(lxmf_data)`), so ReTiCA serves messages up to 32 B larger than a reference node would.
         """
 
+    /// IS-13 (a departure, NOT wrapped; the owner decides): reference sends a propagated copy as
+    /// one link packet only while its container is ≤ `LINK_PACKET_MAX_CONTENT` = Link.MDU −
+    /// LXMF_OVERHEAD = 319 B (LXMessage.py:63, 90, 434, 445-446; the stamp is already inside,
+    /// LXMRouter.py:3013-3016), so packed 192...303 goes as a Resource there. ReTiCA compares the
+    /// container with `Link.mdu` 431 (LXMFRouter.swift:1456, 1650) and sends that band as one link
+    /// packet: faster than reference, and interop-safe, since a reference node's
+    /// `propagation_packet` has no size check (LXMRouter.py:2569-2595).
+    static let is13 = "IS-13"
+
     static let all: [OfflineEdge] = [
         // Opportunistic edge with the recipient off: only the delivery copy's form changes; the
         // container (526 / 542 B) is a Resource either way.
@@ -167,7 +185,13 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
               .resource(parts: 2, segments: 1, hashmapUpdates: 0, compressed: false), container: 526),
         .init("opportunistic", 400, .compressible, .fallback,
               .resource(parts: 2, segments: 1, hashmapUpdates: 0, compressed: false), container: 542),
-        // The propagated-copy cut: container = 158 + 16·⌊(packed − 16)/16⌋ ≤ 431 ⇔ packed ≤ 303.
+        // The reference propagated-copy cut: container ≤ 319 (LXMessage.py:434, 445-446) ⇔ packed
+        // ≤ 191 (containers 318 / 334). ReTiCA sends both as one link packet (IS-13, not wrapped).
+        .init("propagated cut (reference 319)", 191, .compressible, .fallback, .linkPacket, container: 318),
+        .init("propagated cut (reference 319)", 192, .compressible, .fallback, .linkPacket, container: 334),
+        .init("propagated cut (reference 319)", 157, .compressible, .fallback, .linkPacket, container: 318, stamped: true),
+        .init("propagated cut (reference 319)", 158, .compressible, .fallback, .linkPacket, container: 334, stamped: true),
+        // ReTiCA's own cut: container = 158 + 16·⌊(packed − 16)/16⌋ ≤ Link.mdu 431 ⇔ packed ≤ 303.
         .init("propagated cut", 303, .compressible, .fallback, .linkPacket, container: 430),
         .init("propagated cut", 304, .compressible, .fallback,
               .resource(parts: 2, segments: 1, hashmapUpdates: 0, compressed: false), container: 446),
@@ -185,6 +209,14 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
         .init("PN transfer limit", 256_001, .incompressible, .fallback,
               .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false), container: 256_144,
               uploadIssue: is11),
+        // Stamped: ReTiCA checks the message BEFORE its delivery stamp (LXMFNode.swift:1600 reads
+        // `message.packed`), so the edge stays at 256,000 unstamped; reference stores both.
+        .init("PN transfer limit", 256_000, .incompressible, .fallback,
+              .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false), container: 256_176,
+              stamped: true),
+        .init("PN transfer limit", 256_001, .incompressible, .fallback,
+              .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false), container: 256_176,
+              stamped: true, uploadIssue: is11),
         // The pull cap: the node serves while 24 + (stored + 16) ≤ 1000 KB × 1000 (LXMRouter.py:1765),
         // stored = 144 + 16·⌊(packed − 16)/16⌋ with the stamp: reference packed ≤ 999,839; ReTiCA,
         // without the stamp, packed ≤ 999,871.
@@ -208,4 +240,5 @@ struct OfflineEdge: Sendable, CustomTestStringConvertible {
               .resource(parts: 2261, segments: 2, hashmapUpdates: 30, compressed: false), container: 1_048_576,
               collected: false),
     ]
+
 }

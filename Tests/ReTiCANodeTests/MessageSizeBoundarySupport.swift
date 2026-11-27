@@ -246,7 +246,11 @@ extension MessagingWorld {
 /// destination; when the batch's encoded size plus the new entry would exceed `MAX_B64` the batch is
 /// flushed as one push first, and a batch that reaches `MAX_PACKETS` is flushed at once. Not
 /// modelled: the 0.5 s window (`WINDOW`, :9; every packet here is taken as arriving in one window),
-/// the alert and silent rate limits (20 and 6 a minute, :12-14), silent pushes for link requests.
+/// the alert and silent rate limits (20 and 6 a minute, :12-14); the SILENT pushes rns-push also
+/// sends for LINKREQUEST packets (interface.py:23, 224; batched apart, keyed `(destination,
+/// silent)`); and the "propagated" alert it sends when its store watcher sees a message for the
+/// phone arrive at the node (interface.py:397-399, dispatcher.py:34-37, 71), which carries no
+/// packet and only tells the app to sync.
 enum PushHubModel {
     static let maxPackets = 8
     static let maxBase64 = 3500

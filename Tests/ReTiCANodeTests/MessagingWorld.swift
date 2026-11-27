@@ -1755,6 +1755,18 @@ extension Messenger {
         return message.hash
     }
 
+    /// Send `content` to `recipient` over a link even if it would fit one packet (`.send(…, method:
+    /// .direct)`). Returns the hash of the message the node builds (as `sendViaPropagation`).
+    @discardableResult
+    func sendDirect(content: Data, to recipient: Messenger) async -> Data {
+        let hash = LXMessage.create(source: identity, destinationHash: recipient.address,
+                                    timestamp: world.now.timeIntervalSince1970,
+                                    title: Data(), content: content).hash
+        await store.send(.send(destinationHash: recipient.address, title: Data(), content: content, method: .direct))
+        await world.settle()
+        return hash
+    }
+
     /// Send `content` to `recipient` by its propagation node only (`.sendViaPropagation`, the
     /// explicit propagated send). Returns the hash of the message the node builds: it creates it at
     /// the same virtual time from the same parts, and the hash covers no signature or randomness.

@@ -26,15 +26,22 @@ import ComposableArchitecture
         }
         let content = alice.content(packing: edge.bytes, .compressible, to: bob)
         let since = world.elapsed
-        let sent = await alice.send(content: content, to: bob)
+        let sent = edge.direct
+            ? await alice.sendDirect(content: content, to: bob)
+            : await alice.send(content: content, to: bob)
         await world.advance(upTo: 300, until: { !alice.outcomes(of: sent).isEmpty })
 
         #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
         #expect(bob.inbox == [Received(content: String(decoding: content, as: UTF8.self), from: alice.address,
-                                       validated: true, method: .opportunistic)])
+                                       validated: true, method: edge.direct ? .direct : .opportunistic)])
+        // The message's packet: DATA to bob's destination, or (direct) the one link packet with no
+        // context, the only such packet alice puts on the air for this send.
         func messagePackets() -> [AiredPacket] {
             world.airedPackets(by: alice, on: edge.medium, since: since).filter {
-                $0.packet?.packetType == .data && $0.packet?.destinationHash == bob.address
+                guard let packet = $0.packet, packet.packetType == .data else { return false }
+                return edge.direct
+                    ? packet.destinationType == .link && packet.context == .none
+                    : packet.destinationHash == bob.address
             }
         }
         let aired = messagePackets()
@@ -76,19 +83,27 @@ struct FragmentEdge: Sendable, CustomTestStringConvertible {
     let packetBytes: Int
     let fragments: Int
     let isAnnounce: Bool
+    /// Sent with `method: .direct`: one link packet of 83 + 16·⌊packed/16⌋ B.
+    var direct = false
 
     var testDescription: String {
-        isAnnounce ? "\(medium) announce \(packetBytes) B" : "\(medium) \(bytes) → \(packetBytes) B"
+        isAnnounce ? "\(medium) announce \(packetBytes) B"
+            : "\(medium) \(direct ? "direct " : "")\(bytes) → \(packetBytes) B"
     }
     var row: String {
         isAnnounce
             ? "| fragments | announce \(packetBytes) B | n/a | \(medium.testDescription) | \(fragments) fragment\(fragments == 1 ? "" : "s") |"
-            : "| fragments | \(bytes) (\(packetBytes) B packet) | compressible | \(medium.testDescription) | "
-                + "packet, \(fragments) \(medium == .rnode ? "frame" : "fragment\(fragments == 1 ? "" : "s")") |"
+            : "| fragments | \(bytes) (\(packetBytes) B packet) | compressible | \(medium.testDescription)"
+                + (direct ? ", direct" : "") + " | "
+                + "\(direct ? "link packet" : "packet"), \(fragments) \(medium == .rnode ? "frame" : "fragment\(fragments == 1 ? "" : "s")") |"
     }
 
     static func message(_ medium: Medium, _ packed: Int, _ packetBytes: Int, _ fragments: Int) -> FragmentEdge {
         FragmentEdge(medium: medium, bytes: packed, packetBytes: packetBytes, fragments: fragments, isAnnounce: false)
+    }
+    static func direct(_ medium: Medium, _ packed: Int, _ packetBytes: Int, _ fragments: Int) -> FragmentEdge {
+        FragmentEdge(medium: medium, bytes: packed, packetBytes: packetBytes, fragments: fragments, isAnnounce: false,
+                     direct: true)
     }
     static func announce(_ medium: Medium, _ packetBytes: Int, _ fragments: Int) -> FragmentEdge {
         FragmentEdge(medium: medium, bytes: 0, packetBytes: packetBytes, fragments: fragments, isAnnounce: true)
@@ -109,6 +124,12 @@ struct FragmentEdge: Sendable, CustomTestStringConvertible {
         message(.ble, 271, 355, 2),
         message(.ble, 272, 371, 3),
         message(.rnode, 399, 483, 1),
+        // A direct message is one link packet, 16 B smaller than the opportunistic packet of the
+        // same message, so it reaches BLE's one-fragment size: 179 B is one, 195 B two.
+        direct(.ble, 111, 179, 1),
+        direct(.ble, 112, 195, 2),
+        direct(meshtastic, 127, 195, 1),
+        direct(meshtastic, 128, 211, 2),
     ]
 
     static let announces: [FragmentEdge] = [
