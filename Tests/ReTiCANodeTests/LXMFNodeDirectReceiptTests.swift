@@ -229,13 +229,51 @@ private func advance(_ store: TestStoreOf<Recorded>, _ clock: TestClock<Duration
         await timeOut(store, token: token)
         #expect(count(log, .linkClosedByUs(bobLink)) == 1)
         #expect(count(log, .linkClosedByUs(pnLink)) == 0)
-        #expect(store.state.directPacketReceipts[token] == nil)
+        #expect(store.state.directPacketReceipts[LXMFNode.directReceiptToken(m.hash)] == nil)
 
         let confirmed = message("confirmed first")
         let confirmedToken = try #require(await sendDirect(store, log, confirmed))
         await deliver(store, token: confirmedToken)
         await timeOut(store, token: confirmedToken)
         #expect(count(log, .linkClosedByUs(bobLink)) == 1, "a timeout after the proof closes nothing")
+    }
+
+    /// The router resends on its own retry timer (10 s), sooner than the first send's receipt times
+    /// out (11.25 s on a fast link), so the first send's lost proof is reported while the resend is
+    /// in flight on the same link. That timeout closes nothing; the resend's own does. Reference never
+    /// has two sends of one message outstanding (it resends only after the receipt timed out,
+    /// LXMessage.py:638-643), so its teardown always concerns the latest send.
+    @Test func onlyTheLatestSendsLostProofTearsTheLinkDown() async throws {
+        let log = LockIsolated<[Seen]>([])
+        let clock = TestClock()
+        let store = directStore(log: log, clock: clock)
+        let m = message("resent before the first receipt ran out")
+        let first = try #require(await sendDirect(store, log, m))
+        await advance(store, clock, retries: 1)                             // the resend, at 10 s
+        #expect(directSends(log, m) == 2)
+        let second = try #require(token(log, m))
+        #expect(second != first, "each send has its own receipt token")
+
+        await timeOut(store, token: first)                                  // the first's receipt, at 11.25 s
+        #expect(count(log, .linkClosedByUs(bobLink)) == 0, "the link carrying the resend stays up")
+        #expect(store.state.directPacketReceipts[LXMFNode.directReceiptToken(m.hash)] != nil)
+
+        await timeOut(store, token: second)
+        #expect(count(log, .linkClosedByUs(bobLink)) == 1, "the latest send's lost proof tears it down")
+    }
+
+    /// The proof of an earlier send still confirms the message after a resend.
+    @Test func anEarlierSendsProofConfirmsAfterAResend() async throws {
+        let log = LockIsolated<[Seen]>([])
+        let clock = TestClock()
+        let store = directStore(log: log, clock: clock)
+        let m = message("the first proof was late")
+        let first = try #require(await sendDirect(store, log, m))
+        await advance(store, clock, retries: 1)
+        #expect(directSends(log, m) == 2)
+        await deliver(store, token: first)
+        #expect(count(log, .confirmed(m.hash)) == 1)
+        #expect(store.state.directPacketReceipts.isEmpty)
     }
 
     /// (d) The link closes before the receipt: the message is left to the router's retry path
@@ -339,13 +377,14 @@ private func advance(_ store: TestStoreOf<Recorded>, _ clock: TestClock<Duration
         }
 
         let m = message("fresh")
-        let token = try #require(await sendDirect(seededStore, log, m))
+        _ = try #require(await sendDirect(seededStore, log, m))
         #expect(seededStore.state.directPacketReceipts[staleToken] == nil, "an entry with no pending copy was pruned")
         #expect(seededStore.state.directPacketReceipts.count == 1)
 
-        await advance(seededStore, clock, retries: 1)                       // the resend: same token, one entry
+        await advance(seededStore, clock, retries: 1)                       // the resend: same key, one entry
         #expect(directSends(log, m) == 2)
-        #expect(seededStore.state.directPacketReceipts.keys.sorted { $0.lexicographicallyPrecedes($1) } == [token])
+        #expect(seededStore.state.directPacketReceipts.keys.sorted { $0.lexicographicallyPrecedes($1) }
+                == [LXMFNode.directReceiptToken(m.hash)])
     }
 
     /// The table is emptied for a message on its confirmation, its failure and its cancel, and for a

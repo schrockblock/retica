@@ -121,6 +121,9 @@ public struct LXMFNode {
         /// every insert. Emptied for a message on its outcome (confirmed, failed, rejected,
         /// cancelled) and on `cancelOutbound`, and for a link when it closes.
         var directPacketReceipts: [Data: DirectPacketReceipt] = [:]
+        /// Counts direct link-packet sends, so each carries its own receipt token
+        /// (`directReceiptToken(_:generation:)`).
+        var directSendGeneration: UInt64 = 0
         /// Our served `lxmf.propagation` destination hash while node-mode is on (nil = not serving).
         /// Data arriving on a link to this destination is a propagation offer, not a direct message.
         public var propagationDestinationHash: Data?
@@ -698,18 +701,37 @@ public struct LXMFNode {
     struct DirectPacketReceipt: Equatable, Sendable {
         var messageHash: Data
         var linkID: Data
+        /// The send this entry is for (`State.directSendGeneration` when it went out): only that
+        /// send's lost proof tears its link down.
+        var generation: UInt64 = 0
     }
 
     /// Marks a link receipt token as a direct message's. The propagated copy's token is the bare
     /// 32-byte message hash, so a token with this suffix can never be taken for one.
     static let directReceiptTokenSuffix = Data("direct".utf8)
 
-    /// The receipt token of `messageHash`'s direct link packet: one per message, so every resend of
-    /// it on a link shares the token, and the first proof of any of them confirms it.
+    /// `messageHash`'s key in `State.directPacketReceipts`: one per message, so a resend replaces
+    /// the entry, and the first proof of any of its sends confirms it.
     static func directReceiptToken(_ messageHash: Data) -> Data { messageHash + directReceiptTokenSuffix }
 
+    /// The token one send of `messageHash`'s direct link packet carries: the message's key and the
+    /// send's generation. Each send has its own link receipt (reference: one `PacketReceipt` per
+    /// `LXMessage.send`), so a resend's token differs from the send before it.
+    static func directReceiptToken(_ messageHash: Data, generation: UInt64) -> Data {
+        var g = generation.bigEndian
+        return directReceiptToken(messageHash) + Data(bytes: &g, count: 8)
+    }
+
     static func isDirectReceiptToken(_ token: Data) -> Bool {
-        token.count == 32 + directReceiptTokenSuffix.count && token.suffix(directReceiptTokenSuffix.count) == directReceiptTokenSuffix
+        let key = 32 + directReceiptTokenSuffix.count
+        return token.count == key + 8 && token.prefix(key).suffix(directReceiptTokenSuffix.count) == directReceiptTokenSuffix
+    }
+
+    /// A direct send token's message key and generation.
+    static func directReceiptParts(_ token: Data) -> (key: Data, generation: UInt64) {
+        let key = Data(token.prefix(32 + directReceiptTokenSuffix.count))
+        let generation = token.suffix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        return (key, generation)
     }
 
     /// A sync answered with `error` on `linkID`: tell the router (which sets the state only if
@@ -2441,8 +2463,11 @@ public struct LXMFNode {
                     state.directPacketReceipts = state.directPacketReceipts.filter {
                         pending[.delivery($0.value.messageHash)] != nil
                     }
-                    let token = LXMFNode.directReceiptToken(hash)
-                    state.directPacketReceipts[token] = DirectPacketReceipt(messageHash: hash, linkID: linkID)
+                    state.directSendGeneration &+= 1
+                    let generation = state.directSendGeneration
+                    state.directPacketReceipts[LXMFNode.directReceiptToken(hash)] =
+                        DirectPacketReceipt(messageHash: hash, linkID: linkID, generation: generation)
+                    let token = LXMFNode.directReceiptToken(hash, generation: generation)
                     return .send(.endpoint(.sendWithReceiptOverLink(linkID: linkID, data: data, token: token)))
                 }
                 // A new transfer starts on this link; its first sender progress names its hash.
@@ -2461,10 +2486,12 @@ public struct LXMFNode {
                 // is the recipient's own proof. A direct link packet's token confirms the DELIVERY
                 // copy; once confirmed (or with its link gone) the token is no longer held, and a
                 // later proof of a resend confirms nothing more.
-                if let receipt = state.directPacketReceipts.removeValue(forKey: token) {
+                if LXMFNode.isDirectReceiptToken(token) {
+                    // The proof of any send of the message confirms it, an earlier one included.
+                    let key = LXMFNode.directReceiptParts(token).key
+                    guard let receipt = state.directPacketReceipts.removeValue(forKey: key) else { return .none }
                     return .send(.router(.delivered(messageHash: receipt.messageHash, leg: .delivery)))
                 }
-                guard !LXMFNode.isDirectReceiptToken(token) else { return .none }
                 // Any other token is the message hash `sendPropagatedPacket` sent with: the PROPAGATED copy.
                 return .send(.router(.delivered(messageHash: token, leg: .propagated)))
 
@@ -2480,8 +2507,17 @@ public struct LXMFNode {
                 // dropped the link: on a paced radio the link's stale time is reference's 720 s
                 // (`LinkSession.State.timingRTT`), and every resend into such a half-open link was
                 // lost until then.
+                //
+                // Only the LATEST send's loss does. Reference never has two sends of one message
+                // outstanding (the router resends only after the receipt's timeout set the message
+                // back to OUTBOUND, LXMessage.py:643), but ReTiCA's router resends on its own retry
+                // timer, which can be shorter than the receipt's (10 s against 11.25 s on a fast
+                // link). An earlier send's timeout would then close the link carrying the resend.
                 if LXMFNode.isDirectReceiptToken(token) {
-                    guard let receipt = state.directPacketReceipts.removeValue(forKey: token) else { return .none }
+                    let (key, generation) = LXMFNode.directReceiptParts(token)
+                    guard let receipt = state.directPacketReceipts[key], receipt.generation == generation
+                    else { return .none }
+                    state.directPacketReceipts[key] = nil
                     return .send(.endpoint(.closeLink(linkID: receipt.linkID)))
                 }
                 // A propagated packet's lost proof is not charged either (it was, as a `retryDue`,
