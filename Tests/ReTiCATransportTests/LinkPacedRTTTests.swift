@@ -101,6 +101,37 @@ private func advance(_ clock: TestClock<Duration>, _ seconds: Int,
     await store.send(.close)
 }
 
+/// M2: the responder's rtt is reference's `max(measured, rtt)` (Link.py:604-608), the measurement
+/// running from the LINKREQUEST's arrival (`request_time`, Link.py:222) to the LRRTT's.
+@Test(arguments: [(0.0, 20.0), (30.0, 30.0)])
+@MainActor func aRespondersRttIsTheLargerOfItsMeasurementAndTheOneSent(sent: Double, expected: Double) async {
+    let clock = TestClock<Duration>()
+    let now = LockIsolated<Double>(0)
+    let owner = Identity()
+    let request = try! Packet(headerType: .header1, packetType: .linkRequest, transportType: .broadcast,
+                              destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                              destinationHash: Data(repeating: 0x66, count: 16), transportId: nil,
+                              payload: Identity().publicKey + Link.signallingBytes).packed()
+    let state = LinkSession.State(responderFor: owner, destinationHash: Data(repeating: 0x66, count: 16),
+                                  interfaceID: InterfaceID("tcp"))
+    let store = TestStore(initialState: state) { LinkSession() } withDependencies: {
+        $0.date = DateGenerator { Date(timeIntervalSince1970: now.value) }
+        $0.continuousClock = clock; $0.uuid = .incrementing
+    }
+    store.exhaustivity = .off
+    await store.send(.acceptRequest(request))
+    _ = await nextTransmit(store)                                       // LRPROOF
+    now.setValue(20)
+    let rtt = Link.encrypt(MsgPack.encode(sent), sessionKey: store.state.sessionKey)
+    await store.send(.received(try! Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
+                                           destinationType: .link, context: .linkRequestRTT, contextFlag: false,
+                                           hops: 0, destinationHash: store.state.linkID, transportId: nil,
+                                           payload: rtt).packed()))
+    #expect(store.state.status == .active)
+    #expect(store.state.rtt == expected)
+    await store.send(.close)
+}
+
 /// IS-21: bob's proof of a 431 B link packet reached alice 32 s after she sent it on LongFast. On
 /// MeshCore the same packet is four 148 B fragments 2.5 s apart (7.5 s) and a proof: 15 s allowed.
 @Test(arguments: [(longFast, 32), (meshCore, 15)])

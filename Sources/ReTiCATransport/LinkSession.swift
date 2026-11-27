@@ -632,6 +632,7 @@ public struct LinkSession {
                 guard let raw = try? packetOut.packed()
                 else { return .send(.delegate(.establishmentFailed(.handshakeRejected))) }
                 state.establishmentCost = data.count + raw.count         // Link.py:215, :459
+                state.requestedAt = date.now.timeIntervalSince1970       // request_time, Link.py:222
                 let id = state.interfaceID
                 // Register our responder linkID before the proof transmit — same F13 timing
                 // guarantee as the initiator path in `.establish`: a reflection is a post-transmit
@@ -739,7 +740,9 @@ public struct LinkSession {
                     guard let plain = authDecrypt(packet.payload, state.sessionKey),
                           let rtt = MsgPack.decodeDouble(plain)
                     else { return .none }
-                    state.rtt = rtt
+                    // Reference `max(measured_rtt, rtt)` (Link.py:604-608): the responder's own time
+                    // from the LINKREQUEST, or the initiator's, whichever is longer.
+                    state.rtt = max(now - (state.requestedAt ?? now), rtt)
                     state.status = .active
                     state.activatedAt = now
                     state.lastInbound = now
