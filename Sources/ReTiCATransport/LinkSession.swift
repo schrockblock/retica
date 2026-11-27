@@ -121,8 +121,11 @@ public struct LinkSession {
         /// handshake has measured one. A fixed 30 s cannot interoperate, because RNS clamps its
         /// own derivation to a 5 s floor on a fast link and reaps a link silent for twice that —
         /// so a peer's tightest stale window is 10 s, and a 30 s keepalive never arrives in time.
+        /// Derived from `timingRTT`: on a paced radio, reference's cadence for the rtt it measures
+        /// there (Link.py:883, 360 s on LongFast), not the 5 s floor of an rtt measured as ≈0, which
+        /// put one paced fragment on the air every 5 s for as long as the link was up.
         var effectiveKeepalive: TimeInterval {
-            guard let rtt else { return keepaliveInterval }
+            guard let rtt = timingRTT else { return keepaliveInterval }
             return min(max(rtt * LinkSession.keepaliveMaxRTTRatio, LinkSession.keepaliveMin),
                        LinkSession.keepaliveMax)
         }
@@ -131,6 +134,23 @@ public struct LinkSession {
         /// so that a link still being kept alive is never reaped by its own watchdog, including
         /// on a slow link where the derived cadence is far longer than 30 s.
         var staleTime: TimeInterval { max(keepaliveInterval, effectiveKeepalive) * 2 }
+        /// The rtt the link's timers use: the measured `rtt`, never below the handshake's airtime at
+        /// `interfaceBitrate` (`LinkTiming.handshakeAirtime`, which says why). It sets the link packet
+        /// receipt and the request deadline (reference's `rtt·6` terms, Packet.py:430, Link.py:577),
+        /// the keepalive and stale time (Link.py:883-884), the rtt handed to every Resource on the
+        /// link, and the rtt an initiator sends in its LRRTT, so the responder (whose own is at least
+        /// it, as reference's `max(measured, rtt)`, Link.py:608) never reaps a link kept alive at
+        /// this cadence. nil until the handshake measured one.
+        ///
+        /// `rtt` keeps the measurement, and the channel still uses it (not changed here).
+        ///
+        /// On LongFast this gives reference's 720 s stale time, so a link the peer has dropped is no
+        /// longer reaped by unanswered 5 s keepalives after 60 s. LXMF tears its delivery link down
+        /// when a link packet's proof times out, as reference does (LXMessage.py:638-643), which is
+        /// what ends such a half-open link there (`LXMFNode`'s `.packetDeliveryFailed`).
+        public var timingRTT: Double? {
+            rtt.map { max($0, LinkTiming.handshakeAirtime(bytes: establishmentCost, bitrate: interfaceBitrate)) }
+        }
         public var relayNextHop: Data? = nil
         /// Responder only: authenticated link traffic (DATA/NONE, LINKIDENTIFY, REQUEST, CHANNEL) that
         /// arrived while still in `.handshake`, i.e. BEFORE the LRRTT that activates the link.
@@ -148,6 +168,10 @@ public struct LinkSession {
         /// sender then sees the transfer REJECTED (Link.py:1208-1215, Resource.py:1148-1151).
         /// `LinkPlane` sets it on a responder link from `LinkPlane.State.incomingResourceLimits`.
         public var incomingResourceLimit: Int? = nil
+        /// The bitrate of the interface the handshake crossed first (the next hop's for an
+        /// initiator, the arrival interface's for a responder), nil when unknown. `rtt` is never
+        /// below the handshake's airtime at it (`LinkTiming.handshakeAirtime`).
+        public var interfaceBitrate: Int? = nil
         /// Bytes of this link's handshake, reference `establishment_cost`: the LINKREQUEST and the
         /// LRPROOF (Link.py:215, :401, :459, :496).
         public var establishmentCost: Int = 0
@@ -686,9 +710,10 @@ public struct LinkSession {
                     state.activatedAt = now
                     state.lastInbound = now
                     state.establishmentCost += data.count                // Link.py:496
-                    let rtt = now - (state.requestedAt ?? now)
-                    state.rtt = rtt
-                    let cipher = Link.encrypt(MsgPack.encode(rtt), sessionKey: key)
+                    state.rtt = now - (state.requestedAt ?? now)         // Link.py:504
+                    // The LRRTT carries the timers' rtt (see `timingRTT`), so the responder's stale
+                    // window is never shorter than two of our keepalives.
+                    let cipher = Link.encrypt(MsgPack.encode(state.timingRTT ?? 0), sessionKey: key)
                     let established = Action.delegate(.established(linkID: state.linkID, sessionKey: key))
                     let extra = Effect<Action>.merge(.cancel(id: CancelID.establishment),
                                                      inactivityTimer(state.staleTime),
@@ -810,7 +835,7 @@ public struct LinkSession {
                         guard let rid = adv.requestID, state.pendingRequests.contains(rid) else { return .none }
                     }
                     let newID = uuid()
-                    let transferRTT: Duration = .seconds(state.rtt ?? 1)
+                    let transferRTT: Duration = .seconds(state.timingRTT ?? 1)
                     state.transfers.append(ResourceTransfer.State(
                         receivingOn: state.linkID, sessionKey: state.sessionKey,
                         interfaceID: state.interfaceID, rtt: transferRTT,
@@ -1033,7 +1058,7 @@ public struct LinkSession {
                     state.transfers.append(ResourceTransfer.State(
                         sending: data, linkID: state.linkID, sessionKey: state.sessionKey,
                         interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
-                        sdu: Self.resourceSDU, rtt: .seconds(state.rtt ?? 1), id: newID))
+                        sdu: Self.resourceSDU, rtt: .seconds(state.timingRTT ?? 1), id: newID))
                     return .send(.transfer(.element(id: newID, action: .advertise)))
                 }
                 // Split into ceil(count / maxEfficientSize) segments (index order).
@@ -1051,7 +1076,7 @@ public struct LinkSession {
                     interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
                     sdu: Self.resourceSDU, segmentIndex: 1, totalSegments: total,
                     originalHash: nil, totalDataSize: UInt64(data.count),
-                    rtt: .seconds(state.rtt ?? 1), id: newID))
+                    rtt: .seconds(state.timingRTT ?? 1), id: newID))
                 let originalHash = state.transfers[id: newID]?.resourceHash ?? Data()
                 state.segmentedSend = State.SegmentedSend(
                     remaining: Array(segments.dropFirst()), nextIndex: 2, total: total,
@@ -1073,7 +1098,7 @@ public struct LinkSession {
                                                     .bin(pathHash), MsgPack.decodeValue(data) ?? .null]))
                 let ifID = state.interfaceID
                 // Reference `rtt · TRAFFIC_TIMEOUT_FACTOR + RESPONSE_MAX_GRACE_TIME · 1.125` (Link.py:577).
-                let timeout = (state.rtt ?? 0.5) * 6 + 11.25
+                let timeout = (state.timingRTT ?? 0.5) * 6 + 11.25
                 if packed.count <= Self.requestMDU {
                     let packet = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
                                         destinationType: .link, context: .request, contextFlag: false, hops: 0,
@@ -1100,7 +1125,7 @@ public struct LinkSession {
                         sending: packed, linkID: state.linkID, sessionKey: state.sessionKey,
                         interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
                         sdu: Self.resourceSDU, requestID: requestID, isResponse: false,
-                        rtt: .seconds(state.rtt ?? 1), id: newID))
+                        rtt: .seconds(state.timingRTT ?? 1), id: newID))
                     return .merge(
                         .concatenate(.send(.delegate(.requestSent(requestID: requestID, path: path))),
                                      .send(.transfer(.element(id: newID, action: .advertise)))),
@@ -1126,7 +1151,7 @@ public struct LinkSession {
                         sending: packed, linkID: state.linkID, sessionKey: state.sessionKey,
                         interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
                         sdu: Self.resourceSDU, requestID: requestID, isResponse: true,
-                        rtt: .seconds(state.rtt ?? 1), id: newID))
+                        rtt: .seconds(state.timingRTT ?? 1), id: newID))
                     return .send(.transfer(.element(id: newID, action: .advertise)))
                 }
 
@@ -1200,7 +1225,7 @@ public struct LinkSession {
                 guard let raw = try? packet.packed() else { return .none }
                 state.pendingDataReceipts[packetHash] = token
                 // Reference `max(rtt · 6, 5 ms)` (Packet.py:430), with ReTiCA's 11.25 s grace on top.
-                let timeout = (state.rtt ?? 0.5) * 6 + 11.25
+                let timeout = (state.timingRTT ?? 0.5) * 6 + 11.25
                 return .merge(
                     .send(.delegate(.transmit(state.interfaceID, raw))),
                     .run { [timeout] send in
@@ -1336,7 +1361,7 @@ public struct LinkSession {
                         interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
                         sdu: Self.resourceSDU, segmentIndex: idx, totalSegments: send.total,
                         originalHash: send.originalHash, totalDataSize: send.totalDataSize,
-                        rtt: .seconds(state.rtt ?? 1), id: nextID))
+                        rtt: .seconds(state.timingRTT ?? 1), id: nextID))
                     send.nextIndex += 1
                     send.currentTransferID = nextID
                     state.segmentedSend = send

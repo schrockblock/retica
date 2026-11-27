@@ -76,7 +76,7 @@ private func fixture(_ name: String) throws -> StampedCase {
 private func openedWithCost(_ store: TestStoreOf<TransportEndpoint>) async -> Double?? {
     let cost = LockIsolated<Double??>(nil)
     await store.receive({ action in
-        guard case let .linkPlane(.openLink(_, _, _, _, _, linkCost)) = action else { return false }
+        guard case let .linkPlane(.openLink(_, _, _, _, _, linkCost, _)) = action else { return false }
         cost.setValue(.some(linkCost))
         return true
     }, timeout: .seconds(10))
@@ -328,7 +328,7 @@ private struct SearchCountingNode: Reducer {
                Packet(raw: raw)?.packetType == .linkRequest {
                 linkRequests.withValue { $0 += 1 }
             }
-            if case let .endpoint(.linkPlane(.openLink(_, _, _, _, _, cost))) = action, let cost, cost > 0 {
+            if case let .endpoint(.linkPlane(.openLink(_, _, _, _, _, cost, _))) = action, let cost, cost > 0 {
                 searches.withValue { $0 += 1 }
             }
             switch action {

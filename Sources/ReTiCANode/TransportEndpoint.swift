@@ -431,9 +431,8 @@ public struct TransportEndpoint {
                 let relayNextHop = learned.relayNextHop(toward: destinationHash)
                 // Contract 4: the deadline follows the next hop's bitrate and the path's length,
                 // read NOW, so a re-registered interface's new bitrate applies to the next link.
-                let timeout = LinkTiming.initiatorEstablishmentTimeout(
-                    bitrate: state.transport.nextHopInterfaceProfile(destinationHash)?.bitrate,
-                    wireHops: learned.hops)
+                let bitrate = state.transport.nextHopInterfaceProfile(destinationHash)?.bitrate
+                let timeout = LinkTiming.initiatorEstablishmentTimeout(bitrate: bitrate, wireHops: learned.hops)
                 // RNS 1.6.0: a destination that announced a link cost gets a stamped LINKREQUEST
                 // (Link.py:310). Read from the known destinations, which every valid announce
                 // refreshes, not from `learned`, which only a better announce replaces.
@@ -444,14 +443,14 @@ public struct TransportEndpoint {
                                                       interfaceID: learned.interfaceID,
                                                       relayNextHop: relayNextHop,
                                                       establishmentTimeout: timeout,
-                                                      linkCost: linkCost)))
+                                                      linkCost: linkCost, bitrate: bitrate)))
                 }
                 return .send(.linkPlane(.openOwnedLink(owner: owner, initiatorTo: learned.identity,
                                                        destinationHash: destinationHash,
                                                        interfaceID: learned.interfaceID,
                                                        relayNextHop: relayNextHop,
                                                        establishmentTimeout: timeout,
-                                                       linkCost: linkCost)))
+                                                       linkCost: linkCost, bitrate: bitrate)))
     }
 
     /// The rest of the container's wiring (a separate function so the compiler type-checks it apart).

@@ -146,6 +146,7 @@ public struct LinkPlane {
         public let linkCost: Double
         let ed25519PrivateKey: Data
         public let ed25519PublicKey: Data
+        public var bitrate: Int? = nil
     }
 
     /// Who opened a link that is not the host's ordinary (client) link. Reference keeps such links
@@ -181,17 +182,20 @@ public struct LinkPlane {
         /// `Identity.recall_link_cost`), or nil. With a positive cost the plane first searches for an
         /// ephemeral X25519 key meeting it (Link.py:344-382) and opens the link only once it has one;
         /// see `maxLinkStampCost` and `NetworkStamp.linkStampTimeout`.
+        ///
+        /// `bitrate` is the next hop's interface bitrate (nil: unknown). The link's rtt is never
+        /// taken below its handshake's airtime at that bitrate (`LinkSession.State.interfaceBitrate`).
         case openLink(initiatorTo: Identity, destinationHash: Data,
                       interfaceID: InterfaceID, relayNextHop: Data?,
                       establishmentTimeout: TimeInterval = LinkTiming.defaultEstablishmentTimeout,
-                      linkCost: Double? = nil)
+                      linkCost: Double? = nil, bitrate: Int? = nil)
         /// `.openLink` for `owner`: the same link, but its establishment and every failure before it
         /// are reported only as `ownedLinkEstablished` / `ownedLinkFailed`, and
         /// `abandonStampSearches` never touches its key search.
         case openOwnedLink(owner: LinkOwner, initiatorTo: Identity, destinationHash: Data,
                            interfaceID: InterfaceID, relayNextHop: Data?,
                            establishmentTimeout: TimeInterval = LinkTiming.defaultEstablishmentTimeout,
-                           linkCost: Double? = nil)
+                           linkCost: Double? = nil, bitrate: Int? = nil)
         /// A search for `stampingLinks[id]` found an X25519 key meeting the cost.
         case stampedKeyFound(id: UUID, x25519PrivateKey: Data, x25519PublicKey: Data)
         /// A search for `stampingLinks[id]` ran out `NetworkStamp.linkStampTimeout`.
@@ -332,11 +336,12 @@ public struct LinkPlane {
     private static func initiatorLink(id: UUID, to identity: Identity, destinationHash: Data,
                                       interfaceID: InterfaceID, ephemeral: Identity = Identity(),
                                       establishmentTimeout: TimeInterval,
-                                      relayNextHop: Data?, resourceLimit: Int?) -> LinkSession.State {
+                                      relayNextHop: Data?, resourceLimit: Int?, bitrate: Int?) -> LinkSession.State {
         var link = LinkSession.State(id: id, initiatorTo: identity, destinationHash: destinationHash,
                                      interfaceID: interfaceID, ephemeral: ephemeral,
                                      establishmentTimeout: establishmentTimeout, relayNextHop: relayNextHop)
         link.incomingResourceLimit = resourceLimit
+        link.interfaceBitrate = bitrate
         return link
     }
 
@@ -359,14 +364,15 @@ public struct LinkPlane {
     private var core: some ReducerOf<Self> {
         Reduce { state, action in
             switch action {
-            case let .openLink(identity, destinationHash, interfaceID, relayNextHop, establishmentTimeout, linkCost):
+            case let .openLink(identity, destinationHash, interfaceID, relayNextHop, establishmentTimeout, linkCost,
+                               bitrate):
                 return open(&state, owner: nil, identity, destinationHash, interfaceID, relayNextHop,
-                            establishmentTimeout, linkCost)
+                            establishmentTimeout, linkCost, bitrate)
 
             case let .openOwnedLink(owner, identity, destinationHash, interfaceID, relayNextHop,
-                                    establishmentTimeout, linkCost):
+                                    establishmentTimeout, linkCost, bitrate):
                 return open(&state, owner: owner, identity, destinationHash, interfaceID, relayNextHop,
-                            establishmentTimeout, linkCost)
+                            establishmentTimeout, linkCost, bitrate)
 
             case let .stampedKeyFound(id, x25519PrivateKey, x25519PublicKey):
                 guard let pending = state.stampingLinks.remove(id: id) else { return .none }
@@ -384,7 +390,8 @@ public struct LinkPlane {
                                                       relayNextHop: pending.relayNextHop,
                                                       resourceLimit: state.linkOwners[id] == nil
                                                           ? state.initiatorResourceLimits.removeValue(forKey: pending.destinationHash)
-                                                          : nil))
+                                                          : nil,
+                                                      bitrate: pending.bitrate))
                 // `.establish` arms the establishment timer, so it starts now, after the search.
                 return .send(.link(.element(id: id, action: .establish)))
 
@@ -415,7 +422,7 @@ public struct LinkPlane {
     /// tagged with `owner` when one is given.
     private func open(_ state: inout State, owner: LinkOwner?, _ identity: Identity, _ destinationHash: Data,
                       _ interfaceID: InterfaceID, _ relayNextHop: Data?, _ establishmentTimeout: TimeInterval,
-                      _ linkCost: Double?) -> Effect<Action> {
+                      _ linkCost: Double?, _ bitrate: Int?) -> Effect<Action> {
                 let newID = uuid()
                 if let owner { state.linkOwners[newID] = owner }
                 // Reference stamps when `stamp_cost` is truthy (Link.py:313): no cost, or zero, means an
@@ -430,7 +437,8 @@ public struct LinkPlane {
                                                           relayNextHop: relayNextHop,
                                                           resourceLimit: owner == nil
                                                               ? state.initiatorResourceLimits.removeValue(forKey: destinationHash)
-                                                              : nil))
+                                                              : nil,
+                                                          bitrate: bitrate))
                     return .send(.link(.element(id: newID, action: .establish)))
                 }
                 guard cost <= Self.maxLinkStampCost else { return Self.stampFailed(&state, id: newID, destinationHash) }
@@ -442,7 +450,8 @@ public struct LinkPlane {
                                            relayNextHop: relayNextHop,
                                            establishmentTimeout: establishmentTimeout, linkCost: cost,
                                            ed25519PrivateKey: signing.rawRepresentation,
-                                           ed25519PublicKey: signing.publicKey.rawRepresentation)
+                                           ed25519PublicKey: signing.publicKey.rawRepresentation,
+                                           bitrate: bitrate)
                 state.stampingLinks.append(pending)
                 let material = destinationHash + pending.ed25519PublicKey
                 let clock = clock
@@ -559,6 +568,7 @@ public struct LinkPlane {
                                                   interfaceID: interfaceID,
                                                   establishmentTimeout: timeout)
                 responder.incomingResourceLimit = state.incomingResourceLimits[destinationHash]
+                responder.interfaceBitrate = arrivalBitrate
                 state.links.append(responder)
                 return .send(.link(.element(id: newID, action: .acceptRequest(data))))
 
