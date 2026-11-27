@@ -160,16 +160,22 @@ private func makeAnnouncePacket(identity: Identity, appName: String, aspects: [S
     await teardown(store)
 }
 
-/// A BLE peer that reconnects gets a NEW InterfaceID by construction, so a learned entry from
-/// before the reconnect names an interface that is gone. Opening a link on it mints a session
-/// bound to a dead interface: every transmit yields .sendFailed (which nothing consumes), so the
-/// 15s establishment deadline is the only exit — ~75s across the budget, against a peer that is
-/// physically connected. Gate on reachableLearned instead, and say WHY it failed.
-@Test @MainActor func bleOpenLinkOnStaleInterfaceFailsImmediatelyAsPathStale() async {
+/// A BLE peer that reconnects gets a NEW InterfaceID by construction, so a route from before the
+/// reconnect names an interface that is gone. Opening a link on it would mint a session bound to a
+/// dead interface: every transmit yields .sendFailed (which nothing consumes), so the 15s
+/// establishment deadline is the only exit — ~75s across the budget, against a peer that is
+/// physically connected. A BLE peer is a spawned interface, so its routes are culled when it goes
+/// (`InterfaceProfile.spawned`, reference Transport.py:1141-1144): the open finds no path and
+/// fails at once, and says why.
+///
+/// Rewritten 2026-11-26 (was `bleOpenLinkOnStaleInterfaceFailsImmediatelyAsPathStale`, which pinned
+/// the route surviving the departure and the open failing `.pathStale`; reference has no such
+/// stranded route). The `.pathStale` gate still serves routes on interfaces that are not spawned.
+@Test @MainActor func bleOpenLinkAfterThePeerLeftFailsImmediatelyWithNoPath() async {
     // Drive: interface connects, announce learned on it, interface DISCONNECTS
-    // (so transport.interfaces loses the ID while transport.learned keeps the entry),
+    // (so transport.interfaces loses the ID and the route on it is culled),
     // then .openLink(dest).
-    // Assert: .delegate(.linkFailed(destinationHash: dest, reason: .pathStale)) immediately,
+    // Assert: .delegate(.linkFailed(destinationHash: dest, reason: .noPath)) immediately,
     //         and NO .linkPlane(.openLink) — nothing was minted.
     // Drive the disconnect through the real action; do not seed transport.interfaces.
     let (store, events, _) = makeNode()
@@ -186,19 +192,19 @@ private func makeAnnouncePacket(identity: Identity, appName: String, aspects: [S
     #expect(store.state.transport.learned[destHash] != nil)
 
     // Peer goes OFFLINE: interfaceDisconnected removes bleInterfaceID(peerToken) from
-    // transport.interfaces, so reachableLearned(destHash) will return nil even though
-    // learned[destHash] still exists.
+    // transport.interfaces and culls the route on it, reporting the removal.
     events.yield(.channelClosed(channel, reason: nil))
     await store.receive { if case .ble(.delegate(.peerOffline)) = $0 { return true }; return false }
-    // That was the last peer, so maintenance also stops. Drain it here, while exhaustivity is
-    // still .off, so the .on window below sees only what `.openLink` itself produces.
+    // That was the last peer, so maintenance also stops. Drain it and the removal report here,
+    // while exhaustivity is still .off, so the .on window below sees only what `.openLink` produces.
     await store.receive { if case .transport(.stopMaintenance) = $0 { return true }; return false }
+    await store.skipReceivedActions(strict: false)
 
-    // Sanity: learned entry survives (non-destructive by design), interface is gone.
-    #expect(store.state.transport.learned[destHash] != nil)
+    // Sanity: the route went with the interface.
+    #expect(store.state.transport.learned[destHash] == nil)
     #expect(store.state.transport.interfaces[bleInterfaceID(peerToken)] == nil)
 
-    // openLink must fail immediately with .pathStale — and NOTHING may be minted.
+    // openLink must fail immediately with .noPath — and NOTHING may be minted.
     //
     // Exhaustivity is flipped to .on for this send. Under .off a stray `.linkPlane(.openLink)`
     // is silently drained and never applied, so `store.state.links` reads empty whether or not a
@@ -207,7 +213,7 @@ private func makeAnnouncePacket(identity: Identity, appName: String, aspects: [S
     // instead of via a 1-second receive timeout.
     store.exhaustivity = .on
     await store.send(.openLink(destinationHash: destHash))
-    await store.receive(.delegate(.linkFailed(destinationHash: destHash, reason: .pathStale)))
+    await store.receive(.delegate(.linkFailed(destinationHash: destHash, reason: .noPath)))
     store.exhaustivity = .off
     #expect(store.state.links.isEmpty)
 

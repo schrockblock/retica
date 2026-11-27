@@ -131,13 +131,17 @@ private func makeAnnouncePacket(identity: Identity, appName: String, aspects: [S
     serverEvents.yield(.accepted(conn))
     await store.skipReceivedActions(strict: false)
 
-    // Learn a path over the server connection.
+    // Learn a path over the CLIENT. (Not over the server connection: an accepted connection is a
+    // spawned interface, and its routes are culled when it closes, as reference culls them, so a
+    // path on it would be gone whether or not maintenance runs. A client's route is kept across its
+    // drop, as reference keeps the client interface.)
     let remote = Identity()
     let (announceRaw, destHash) = makeAnnouncePacket(identity: remote, appName: "app",
                                                      aspects: ["svc"], hops: 3, emitted: 1000)
-    serverEvents.yield(.data(conn, HDLC.frame(announceRaw)))
+    clientEvents.yield(.data(HDLC.frame(announceRaw)))
     await store.receive { if case .delegate(.pathLearned) = $0 { return true }; return false }
-    #expect(store.state.learned[destHash]?.interfaceID == serverIfID)
+    #expect(store.state.learned[destHash]?.interfaceID != serverIfID)
+    #expect(store.state.learned[destHash] != nil)
 
     // Drop BOTH drivers' interfaces: client first (2→1, maintenance must stay up), then the server
     // connection (1→0, the node's LAST interface → maintenance stops).
@@ -291,11 +295,16 @@ private func makeServerOnly(log: LockIsolated<[String]>, listenerStops: LockIsol
             "the link plane must hear each departure too")
     #expect(log.value.filter { $0 == "stop" }.count == 1, "the shared loop stops once, at the last interface")
 
+    // The path through the closed connection went with it (a spawned interface's routes are
+    // culled, as reference culls them); the known row stays and is what the tick would sweep.
+    #expect(store.state.learned[destHash] == nil)
+    #expect(store.state.knownDestinations[destHash] != nil)
+
     // The loop is really gone: aging past expiry and ticking sweeps nothing.
-    now.setValue(Date(timeIntervalSince1970: Transport.pathExpiry + 1))
+    now.setValue(Date(timeIntervalSince1970: Transport.knownDestinationExpiry + 1))
     await clock.advance(by: .seconds(Transport.maintenanceTickInterval))
     await store.skipReceivedActions(strict: false)
-    #expect(store.state.learned[destHash] != nil, "with the loop stopped no tick sweeps the path")
+    #expect(store.state.knownDestinations[destHash] != nil, "with the loop stopped no tick sweeps the known row")
 }
 
 @Test @MainActor func aLateCloseAfterTheStopIsNotReportedASecondTime() async throws {

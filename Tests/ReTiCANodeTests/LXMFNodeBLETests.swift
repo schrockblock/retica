@@ -188,9 +188,12 @@ private func teardown(_ store: TestStore<LXMFNode.State, LXMFNode.Action>) async
 /// slice that shape burned `maxAttempts` × the establishment timeout against a dead interface; the
 /// exact figure is deliberately not restated here, having gone stale three times — the clock
 /// advances below are the executable version.) Drives the real chain — announce learned on
-/// interface A, A disconnects, message queued (which trips the stale-path gate immediately),
-/// peer returns as interface B with a genuinely different InterfaceID (new HELLO token), B
-/// announces, path re-learned on B, router exits the awaitingPath park and opens a link on B.
+/// interface A, A disconnects (its route is culled with it, as reference culls it), message sent
+/// (no path, so a path is requested at once and the message waits), peer returns as interface B
+/// with a genuinely different InterfaceID (new HELLO token), B announces, path re-learned on B,
+/// and the waiting message opens a link on B. (Phases 2-3 rewritten 2026-11-26; the paragraphs
+/// below describe the stale-path bounce they used to pin, which `BLEEndpointLinkTests` and the
+/// gate's own tests still cover for interfaces that are not spawned.)
 ///
 /// Budget assertion: `establishAttempts[dest] == 1` after the .pathStale bounce. ONE attempt is
 /// correct and is the whole point — the first `establish` legitimately charges it while
@@ -243,61 +246,38 @@ private func teardown(_ store: TestStore<LXMFNode.State, LXMFNode.Action>) async
     // Path and identity are now known: learned[bDeliveryHash] exists, knownPaths contains it.
     #expect(store.state.endpoint.learned[bDeliveryHash] != nil)
 
-    // ── Phase 2: peer goes offline — interface A is removed; learned entry survives ─────────────
+    // ── Phase 2: peer goes offline — interface A is removed, and the route on it with it ───────
+    // A BLE peer is a spawned interface: its routes are culled at its departure, as reference
+    // culls a path whose interface left (Transport.py:1141-1144).
     events.continuation.yield(.channelClosed(channel, reason: nil))
     await store.receive { if case .endpoint(.ble(.delegate(.peerOffline))) = $0 { return true }; return false }
     // Drain stopMaintenance (emitted when the last peer disconnects).
     await store.receive { if case .endpoint(.transport(.stopMaintenance)) = $0 { return true }; return false }
 
-    // Sanity: learned entry survives; bleInterfaceID(peerToken) is gone.
-    #expect(store.state.endpoint.learned[bDeliveryHash] != nil)
+    // Sanity: the route went with the interface.
+    #expect(store.state.endpoint.learned[bDeliveryHash] == nil)
 
-    // ── Phase 3: send a direct message — hits the stale-path gate immediately ─────────────────
-    // `establish` sees knownPaths.contains(dest) → emits requestLink → BLEEndpoint.openLink.
-    // openLink: reachableLearned returns nil (interface gone) → linkFailed(.pathStale).
-    // LXMFNode.linkFailed(.pathStale): pathLostAndClosed → establish sees no known path →
-    //   awaitingPath park + requestPath delegate.
-    //
-    // The gate makes the failure synchronous and zero-delay: no LINKREQUEST is ever transmitted.
-    // Without the gate, openLink would succeed, a LINKREQUEST would reach the driver, and the
-    // establishment timeout (15s on the TestClock) would be the only exit — meaning `requestPath`
-    // below would never arrive (TestClock not advanced), and the test would time out.
+    // ── Phase 3: send a direct message — no path, so one is asked for at once ────────────────
+    // Rewritten 2026-11-26: this phase used to pin the route surviving the departure and the open
+    // bouncing off the stale-path gate (`.pathStale`, then the router's park). Reference has no
+    // stranded route; with none, LXMFNode asks for a path at once (the first-contact wait,
+    // `waitForPeerCost`, as reference requests one for a destination it has no path to,
+    // LXMRouter.py:2105-2108) and sends nothing until it has one. The property stays: nothing
+    // reaches the driver, no attempt is spent, and the message waits rather than fails.
     let sentCountBeforeSend = sent.value.count
     await store.send(.send(destinationHash: bDeliveryHash,
                            title: Data("hi".utf8), content: Data("hello".utf8), method: .direct))
 
-    // The park emits requestPath immediately (via LXMFNode → endpoint(.requestPath)).
-    // Without the gate this action never arrives (link was minted, TestClock not advanced).
-    await store.receive { if case .router(.delegate(.requestPath)) = $0 { return true }; return false }
-
-    // State assertions: park is in effect.
-    #expect(store.state.router.directLinks[bDeliveryHash] == .awaitingPath,
-            "must be parked in awaitingPath — no live interface to open a link on")
-    #expect(!store.state.router.knownPaths.contains(bDeliveryHash),
-            "pathLostAndClosed must have cleared the stale route belief")
-    // NO attempt: the establish() that emitted the requestLink counted one, but the gate rejected it
-    // with `.pathStale` before any request left the node and with no clock behind it, so it is
-    // refunded (`LXMFNode.chargeUnsentLinkSearch`, review N3). The park that followed is on the clock.
-    // Pre-fix (before the gate), this bounce consumed the whole budget; before the refund, one.
+    await store.receive { action in
+        if case let .endpoint(.requestPath(dest)) = action { return dest == bDeliveryHash }
+        return false
+    }
     #expect(store.state.router.establishAttempts[bDeliveryHash] == nil,
-            "a stale binding sends nothing and must cost no attempt")
-    // Corroborating assertion: no bytes reached the driver during Phase 3.
-    //
-    // The gate short-circuits openLink before any packet is emitted. Without the gate, openLink
-    // proceeds to mint a link and emits a LINKREQUEST — but since the peer interface is already
-    // gone, the transmit hits the `peerInterfaces[txID] == nil` guard in BLEEndpoint and fires
-    // `.sendFailed` instead of calling the driver. So `sent` is unchanged in both cases and
-    // this assertion alone is not the discriminator.
-    //
-    // THE PRIMARY DISCRIMINATOR is the `requestPath` receive above: with the gate,
-    // `.pathStale` fires synchronously and the park is entered immediately. Without the gate,
-    // the link times out after 15s (TestClock not advanced), so `requestPath` never arrives
-    // and the receive times out — exactly the failure seen in the mutation run.
+            "a send with no path sends nothing and must cost no attempt")
     #expect(sent.value.count == sentCountBeforeSend,
-            "no bytes may reach the driver on a stale-path bounce")
-    // The queued message is still parked, not failed.
-    #expect(store.state.router.outboundQueue[bDeliveryHash]?.count == 1,
-            "message must be queued in outboundQueue while parked")
+            "no bytes may reach the driver while there is no path")
+    #expect(store.state.waitingForPeerCost[bDeliveryHash]?.count == 1,
+            "the message must wait for the path, not fail")
 
     // ── Phase 4: peer reconnects as tokenB (a DIFFERENT InterfaceID by construction) ─────────
     // bringPeerOnlineWith does not yield .ready when startFirst is false; the node is running.
@@ -310,7 +290,7 @@ private func teardown(_ store: TestStore<LXMFNode.State, LXMFNode.Action>) async
     let beforeLinkReq = sent.value.count
     events.continuation.yield(.channelData(channel2, announceFramedB))
 
-    // learnedPath → router(.learnedPath) → directLinks[dest] == .awaitingPath → establish() →
+    // pathLearned → the waiting send is handed to the router → establish() →
     //   requestLink → BLEEndpoint.openLink → LINKREQUEST emitted on interface B.
     // Wait for the deepest send — the BLEInterface-level driver call — so we know the
     // LINKREQUEST actually reached the driver before asserting on `sent`.
@@ -326,9 +306,9 @@ private func teardown(_ store: TestStore<LXMFNode.State, LXMFNode.Action>) async
     #expect(Packet(raw: rawPkt)?.packetType == .linkRequest,
             "the packet emitted after path re-learn must be a LINKREQUEST")
 
-    // Confirm the router exited the park: directLinks should now be .establishing.
+    // Confirm the router is establishing the link on B.
     #expect(store.state.router.directLinks[bDeliveryHash] == .establishing,
-            "router must transition from .awaitingPath to .establishing after path re-learn")
+            "router must be establishing after the path re-learn")
 
     // Teardown: the node is still running (one active peer: tokenB).
     await store.send(.endpoint(.stop))

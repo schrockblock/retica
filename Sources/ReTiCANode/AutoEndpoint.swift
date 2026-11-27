@@ -55,6 +55,8 @@ public struct AutoEndpoint {
             var profile = profile
             profile.ifac = IFAC(networkName: ifacNetworkName, passphrase: ifacPassphrase,
                                 size: AutoInterfaceWire.defaultIFACSize)
+            // Each peer is a spawned interface: its routes go when it does (`InterfaceProfile.spawned`).
+            profile.spawned = true
             self.profile = profile
         }
 

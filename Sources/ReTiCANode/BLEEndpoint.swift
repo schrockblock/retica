@@ -41,6 +41,10 @@ public struct BLEEndpoint {
                     l2capEnabled: Bool = true) {
             self.ble = BLEInterface.State(localIdentity: localIdentity, maxPeers: maxPeers,
                                           l2capEnabled: l2capEnabled)
+            // A peer's id is its session's, so an id that went never returns: a spawned interface,
+            // whose routes go with it (`InterfaceProfile.spawned`).
+            var profile = profile
+            profile.spawned = true
             self.profile = profile
         }
     }

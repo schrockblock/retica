@@ -52,6 +52,18 @@ public struct InterfaceProfile: Equatable, Sendable {
     /// (an outbound TCP client) sets it; accepted server connections, BLE, Auto and radio
     /// interfaces never do. It needs `Transport.State.tunnelIdentity`.
     public var wantsTunnel: Bool = false
+    /// A spawned interface: one per LAN peer or per accepted connection, gone for good when it
+    /// disconnects. Reference removes such an interface from `Transport.interfaces` when it goes
+    /// (an AutoInterface peer, AutoInterface.py:687-703; a TCP-server connection, TCPInterface.py:454-455)
+    /// and then culls every path through it within `tables_cull_interval` (Transport.py:345,
+    /// 1141-1144). So Transport drops the routes on a spawned interface at its `.interfaceDisconnected`.
+    /// `AutoEndpoint`, `TCPServerEndpoint` and `BLEEndpoint` (a peer's id changes with each session,
+    /// the same shape by analogy; reference has no BLE interface) set it. A client interface or a
+    /// radio keeps it off: reference keeps that interface object while it reconnects
+    /// (TCPInterface.py:431-433 reconnects an initiator and never removes it), so its paths survive
+    /// a drop, and here a route on it is kept, stranded, until its id returns or a live announce
+    /// re-homes it (see `Transport.State.reachableLearned`).
+    public var spawned: Bool = false
 
     public init(name: String, bitrate: Int, mode: InterfaceMode = .full,
                 hwMTU: Int? = nil, announceCap: Double = 0.02, ifac: IFAC? = nil,
@@ -85,11 +97,19 @@ public struct InterfaceProfile: Equatable, Sendable {
     }()
     /// ble-reticulum protocol v2.2 peers: HW_MTU 500 (BLEInterface.HW_MTU in the reference);
     /// 80 kbps is a conservative guess until measured live (spec §2.8).
-    public static let ble = InterfaceProfile(name: "ble", bitrate: 80_000, hwMTU: 500)
+    public static let ble: InterfaceProfile = {
+        var profile = InterfaceProfile(name: "ble", bitrate: 80_000, hwMTU: 500)
+        profile.spawned = true
+        return profile
+    }()
     /// Reference AutoInterface declared values, RNS 1.6.0 (AutoInterface.py:70 BITRATE_GUESS,
     /// :44 HW_MTU), copied to every spawned peer (AutoInterface.py:565, :596). The IFAC size (16,
     /// AutoInterface.py:50) is not a profile field: `AutoEndpoint` builds the IFAC with it.
-    public static let auto = InterfaceProfile(name: "auto", bitrate: 10_000_000, hwMTU: 1196)
+    public static let auto: InterfaceProfile = {
+        var profile = InterfaceProfile(name: "auto", bitrate: 10_000_000, hwMTU: 1196)
+        profile.spawned = true
+        return profile
+    }()
     /// Reference base-class defaults (Interface.py:104-105).
     public static let `default` = InterfaceProfile(name: "default", bitrate: 62_500)
 }

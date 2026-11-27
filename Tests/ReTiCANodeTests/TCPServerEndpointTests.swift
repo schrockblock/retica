@@ -6,6 +6,14 @@ import ComposableArchitecture
 @testable import ReTiCAInterfaces
 @testable import ReTiCATransport
 
+/// What an accepted connection registers: the endpoint's `.tcp` profile, marked spawned
+/// (`TCPServerEndpoint.State.init`), since reference removes it from Transport when it closes.
+private let acceptedProfile: InterfaceProfile = {
+    var profile = InterfaceProfile.tcp
+    profile.spawned = true
+    return profile
+}()
+
 // Build a raw HEADER_1 ANNOUNCE packet for a synthetic identity (mirrors TCPEndpointTests).
 private func makeAnnouncePacket(identity: Identity, appName: String, aspects: [String],
                                 hops: UInt8, emitted: UInt64, appData: Data? = nil) -> (Data, Data) {
@@ -84,7 +92,7 @@ private func tcpServerDriverEndpoint(port: UInt16 = 4242,
     serverEvents.continuation.yield(.accepted(conn))
     await server.receive(\.transport.interfaceConnected)
     let serverIfID = tcpServerInterfaceID(conn)
-    #expect(server.state.transport.interfaces[serverIfID] == .tcp)
+    #expect(server.state.transport.interfaces[serverIfID] == acceptedProfile)
 
     // 1. Server announces its destination. The framed announce is written to the connection.
     await server.send(.announce(destinationHash: dest.hash, appData: nil))
@@ -148,8 +156,8 @@ private func tcpServerDriverEndpoint(port: UInt16 = 4242,
     let if1 = tcpServerInterfaceID(conn1)
     let if2 = tcpServerInterfaceID(conn2)
     #expect(if1 != if2)
-    #expect(server.state.transport.interfaces[if1] == .tcp)
-    #expect(server.state.transport.interfaces[if2] == .tcp)
+    #expect(server.state.transport.interfaces[if1] == acceptedProfile)
+    #expect(server.state.transport.interfaces[if2] == acceptedProfile)
     #expect(server.state.tcpServer?.connInterfaces[if1] == conn1)
     #expect(server.state.tcpServer?.connInterfaces[if2] == conn2)
 
@@ -226,8 +234,8 @@ private func tcpServerDriverEndpoint(port: UInt16 = 4242,
     serverEvents.continuation.yield(.accepted(conn2))
     await server.receive(\.transport.interfaceConnected)
 
-    #expect(server.state.transport.interfaces[if1] == .tcp)
-    #expect(server.state.transport.interfaces[if2] == .tcp)
+    #expect(server.state.transport.interfaces[if1] == acceptedProfile)
+    #expect(server.state.transport.interfaces[if2] == acceptedProfile)
 
     // Close connection 1. The disconnect must fan out to the link plane keyed on IF1 (and NOT
     // IF2) — this predicate receive fails if no such action arrives.
@@ -241,7 +249,7 @@ private func tcpServerDriverEndpoint(port: UInt16 = 4242,
     #expect(server.state.transport.interfaces[if1] == nil)
     #expect(server.state.tcpServer?.connInterfaces[if1] == nil)
     #expect(server.state.tcpServer?.interface.deframers[conn1] == nil)
-    #expect(server.state.transport.interfaces[if2] == .tcp)
+    #expect(server.state.transport.interfaces[if2] == acceptedProfile)
     #expect(server.state.tcpServer?.connInterfaces[if2] == conn2)
     #expect(server.state.tcpServer?.interface.deframers[conn2] != nil)
 

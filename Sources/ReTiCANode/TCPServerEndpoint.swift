@@ -36,6 +36,11 @@ public struct TCPServerEndpoint {
 
         public init(port: UInt16, profile: InterfaceProfile = .tcp) {
             self.interface = TCPServerInterface.State(port: port)
+            // Each accepted connection is a spawned interface: reference removes it from Transport
+            // when it closes (TCPInterface.py:454-455), and its routes go with it
+            // (`InterfaceProfile.spawned`).
+            var profile = profile
+            profile.spawned = true
             self.profile = profile
         }
     }

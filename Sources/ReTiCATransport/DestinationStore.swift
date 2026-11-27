@@ -105,19 +105,27 @@ public struct DestinationStore: Sendable {
     public var ingest: @Sendable (_ announce: AnnounceIngest) async -> Void
     /// Records whose hash sorts after `after` (nil: from the start), ascending by hash, at most `limit`.
     public var loadPage: @Sendable (_ after: Data?, _ limit: Int) async -> [Record]
+    /// Deletes the path (learned) row of each destination, leaving its known and peer rows.
+    /// `Transport` calls it when it removes a route from state (an interface's cull, an expiry, a
+    /// `.dropPath`), so a later load does not bring the removed route back. A save that arrives
+    /// after it with a path writes that path again. Must return promptly. A store that does not
+    /// implement it keeps the row until its expiry.
+    public var removePaths: @Sendable (_ hashes: [Data]) async -> Void
 
     public init(save: @escaping @Sendable (_ records: [Record]) async -> Void,
                 load: @escaping @Sendable (_ hashes: [Data]) async -> [Record],
                 expire: @escaping @Sendable (_ cutoffs: Cutoffs) async -> Void,
                 flush: @escaping @Sendable () async -> Void,
                 ingest: @escaping @Sendable (_ announce: AnnounceIngest) async -> Void,
-                loadPage: @escaping @Sendable (_ after: Data?, _ limit: Int) async -> [Record]) {
+                loadPage: @escaping @Sendable (_ after: Data?, _ limit: Int) async -> [Record],
+                removePaths: @escaping @Sendable (_ hashes: [Data]) async -> Void = { _ in }) {
         self.save = save
         self.load = load
         self.expire = expire
         self.flush = flush
         self.ingest = ingest
         self.loadPage = loadPage
+        self.removePaths = removePaths
     }
 
     /// A store without the ingest and page closures: `ingest` drops the announce and `loadPage`
@@ -183,6 +191,15 @@ public struct DestinationStore: Sendable {
                     .sorted { $0.hash.lexicographicallyPrecedes($1.hash) }
                 let rest = after.map { after in sorted.filter { after.lexicographicallyPrecedes($0.hash) } } ?? sorted
                 return Array(rest.prefix(max(0, limit)))
+            },
+            removePaths: { hashes in
+                table.withValue { table in
+                    for hash in hashes {
+                        guard var held = table[hash] else { continue }
+                        held.learned = nil
+                        table[hash] = held.isEmpty ? nil : held
+                    }
+                }
             }
         )
     }
