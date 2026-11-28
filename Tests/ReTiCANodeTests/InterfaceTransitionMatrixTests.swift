@@ -71,7 +71,8 @@ import Foundation
 // media's timers (`TransitionTimers`): the retry wait and the link establishment timeout of the
 // first medium's interface, which follow its bitrate (`LXMFDelivery.retryWait`,
 // `LinkTiming.initiatorEstablishmentTimeout`; survey §Q1), reference LXMF's 4 s pass cadence and
-// 7 s path wait (LXMRouter.py:38-40), and the second medium's airtime for what has to cross it
+// path wait (7 s, LXMRouter.py:38-40, or `path_request_wait()` where a radio is up:
+// `referencePathWait`, :1978-1979), and the second medium's airtime for what has to cross it
 // (Meshtastic one 200 B fragment per preset delay, MeshCore one 148 B fragment per 2.5 s, RNode
 // bytes at its bitrate). Each `bound…` function's comment derives its sum.
 //
@@ -85,7 +86,10 @@ import Foundation
 // the no-fault count is reference's own rate for that cell: one request per destination per window
 // (`request_path`, LXMRouter.py:1986-1999), ⌊took/window⌋ + 1, where the window is 60 s while an
 // interface under 2000 bit/s is online and else max(7, medium_path_timeout)
-// (`TransitionScenario.referenceDebounce`). Announces get one per interface that came up
+// (`TransitionScenario.referenceDebounce`); a tiny (opportunistic) copy may also rediscover once,
+// `path_request_wait()` after an earlier request (:3120-3135), so it is allowed 2 +
+// ⌊(took − path wait)/window⌋ once took reaches the path wait (Task 11c,
+// `TransitionScenario.referenceRequests`). Announces get one per interface that came up
 // at alice during the case: the host announces on every `.interfaceConnected`, full unless it
 // allowed quiet announces there (`LXMFNode.announcesQuietly`); bob's own announces are his host's
 // reaction to his own moves, not a cost of alice's fix.
@@ -101,14 +105,18 @@ import Foundation
 // admits three requests in one second whenever took is over two windows; reference's rule is per
 // window, LXMRouter.py:1986-1999 and :3129; a pair whose later request is a rediscovery is held to
 // `path_request_wait()`, `referencePathWait`, since reference's rediscovery bypasses the debounce,
-// :3133, gated by :2001-2005; fix round 3). The window is `referenceDebounce`; where it is 60 s (a
-// radio under 2000 bit/s online) or 8.6 s (RNode) and the library's flat 7 s exceeds it, the clause
-// is IS-24. With no debounce (mutation M5) 148 of the 219 passing burst cells fail.
+// :3133, gated by :2001-2005; fix round 3). The window is `referenceDebounce`: 60 s where a radio
+// under 2000 bit/s is online, 8.6 s where the RNode is the slowest. Until Task 11c the library
+// debounced at a flat 7 s and these clauses were IS-24 on slow media; it now uses reference's
+// windows. With no debounce (mutation M5) 148 of the 219 passing burst cells fail.
 //
-// RUN TIME (restated in fix round 2): the full matrix must finish in ≤ 45 minutes on this Mac, run as
-// 9 suites in parallel processes (one per first medium, plus changeNetwork; each carries its burst
-// rows), six cases at a time per process. Each suite can also run alone
-// (`swift test --filter InterfaceTransitionsFromHub`, or the helper with `--filter`).
+// RUN TIME (restated in fix round 2, split in Task 11c by ruling S21): each suite must finish in
+// under 45 minutes on this Mac. There are 27: three per first medium and three for changeNetwork,
+// split by recipient (`…Online` with the burst rows, `…Asleep`, `…Off`; `TransitionMatrix.Part`).
+// Scripts/transition-matrix/run.sh runs them as separate processes, at most 9 at a time, six cases
+// at a time per process. Each can also run alone (`swift test --filter InterfaceTransitionsFromHubOff`),
+// and the old per-medium filters still select all three of a medium's suites
+// (`--filter InterfaceTransitionsFromHub`).
 //
 // N/A CELLS (legend below the table): PUSH, PUSH1, RT, AW, CN. Each reason can be checked in the code.
 //
@@ -119,8 +127,9 @@ import Foundation
 // silenced, not suspended by iOS (BLE background modes are not modelled); BLE throughput is
 // unmodelled (fragments arrive at once), so BLE airtime is 0 in the bounds.
 //
-// Known issues found by this matrix are wrapped per clause (`TransitionKnownIssues`: IS-24);
-// which (clause, cell) each wraps is generated from the runs into InterfaceTransitionKnownIssues.swift.
+// Known issues found by this matrix are wrapped per clause (`TransitionKnownIssues`; none is open
+// since Task 11c fixed IS-24); which (clause, cell) each wraps is generated from the runs into
+// InterfaceTransitionKnownIssues.swift.
 // IS-26 is ACCEPTED (reference does the same): its cells' bound holds reference's advertisement
 // schedule into a half-open link (`halfOpenAdvertisement`, `is26Schedule`), asserted as `.accepted`.
 //
@@ -926,6 +935,24 @@ enum TransitionMatrix {
     static func cells(first: Medium) -> [TransitionCell] { allCells(first: first).filter { notApplicable($0) == nil } }
     static func changeNetworkCells() -> [TransitionCell] { allChangeNetworkCells().filter { notApplicable($0) == nil } }
 
+    /// Which suite of a first medium's (or changeNetwork's) rows a cell runs in, by recipient: the
+    /// three parts take about the same time (Task 11c, ruling S21), so each suite of a first medium
+    /// is a third of its rows. The online part also carries the burst rows (bob is online in them)
+    /// and the no-fault baselines, which only online cells read.
+    enum Part: CaseIterable {
+        case online, asleep, off
+
+        func contains(_ recipient: TransitionRecipient) -> Bool {
+            switch self {
+            case .online: recipient == .online
+            case .asleep: recipient == .asleepRegistered || recipient == .asleepUnregistered
+            case .off: recipient == .off
+            }
+        }
+    }
+    static func cells(first: Medium, _ part: Part) -> [TransitionCell] { cells(first: first).filter { part.contains($0.recipient) } }
+    static func changeNetworkCells(_ part: Part) -> [TransitionCell] { changeNetworkCells().filter { part.contains($0.recipient) } }
+
     /// The header table: one row per (first, second, transition), one column per (recipient, size).
     static func table() -> [String] {
         func pad(_ s: String, _ n: Int) -> String { s.count >= n ? s : s + String(repeating: " ", count: n - s.count) }
@@ -1110,14 +1137,17 @@ struct TransitionTimers {
 
     /// The node copy: handed off at the third counted attempt (`LXMFDelivery
     /// .propagationFallbackAfterAttempts`), each attempt at most a retry wait (or an establishment
-    /// timeout and a retry wait for links) and a pass apart, plus a 7 s path wait for a send that
-    /// found no path; then the upload, one link to the node on `nodeMedium` and the message on it.
-    func stored(_ size: TransitionSize, nodeMedium: Medium) -> Double {
+    /// timeout and a retry wait for links) and a pass apart, plus one path wait for a send that
+    /// found no path (`pathWait`: reference's `path_request_wait()` for the cell,
+    /// `TransitionScenario.referencePathWait`, which a pathless try waits, LXMRouter.py:2017-2020; 7 s
+    /// unless a radio is up, Task 11c); then the upload, one link to the node on `nodeMedium` and
+    /// the message on it.
+    func stored(_ size: TransitionSize, nodeMedium: Medium, pathWait: Double) -> Double {
         let retry = max(retryFirst, retrySecond)
         let establish = max(establishFirst, establishSecond)
         let handoff: Double = switch size {
-        case .tiny: 3 * (retry + Self.pass) + Self.pathWait
-        case .linkPacket, .resource: 3 * (establish + retry + Self.pass) + Self.pathWait
+        case .tiny: 3 * (retry + Self.pass) + pathWait
+        case .linkPacket, .resource: 3 * (establish + retry + Self.pass) + pathWait
         }
         let upload = Self.deliver(nodeMedium, size == .resource ? .resource : .linkPacket)
         return handoff + upload
@@ -1164,14 +1194,30 @@ enum TransitionKnownIssues {
     /// The same, by a cell's `testDescription` (transition cells and burst cells share the table).
     static func issue(_ description: String, _ clause: TransitionClause) -> (text: String, intermittent: Bool)? {
         guard let entry = TransitionKnownIssueCells.table["\(clause.rawValue)|\(description)"] else { return nil }
-        return (is24, entry.intermittent)
+        return (texts[entry.id] ?? "\(entry.id) (progress.md has the ledger)", entry.intermittent)
     }
 
+    /// The mechanism of each open known issue, by id: the wrapper's message. None is open: IS-24,
+    /// the last, was fixed in Task 11c (see its note below `is26`).
+    static let texts: [String: String] = [:]
+
     /// IS-26, ACCEPTED: a Resource to a recipient flapping on LongFast, whose link can be left
-    /// half-open (see `is26`). Its bound holds `is26Schedule`.
+    /// half-open (see `is26`). The cells where it can happen; the bound holds `is26Schedule` only
+    /// in a run where it did: alice's Resource failed on its link (after its five advertisements,
+    /// `halfOpenHappened`). Ruling S20: in the cells where it does not happen (the hub, the LAN or a
+    /// TCP listener second confirm at about 32 s; since Task 11c MeshCore second at 88 s) the
+    /// allowance would only loosen the bound.
     static func halfOpenAdvertisement(_ cell: TransitionCell) -> Bool {
         cell.first == .meshtastic(preset: .longFast) && cell.transition == .flapping
             && cell.recipient == .online && cell.size == .resource
+    }
+
+    /// Whether this run of an IS-26 cell met the half-open link: a Resource of alice's failed on its
+    /// link (`.resourceFailedOnLink`, not rejected: the transfer timed out, Resource.py:132, :387),
+    /// which on a half-open link happens only after its five advertisements went unanswered.
+    @MainActor static func halfOpenHappened(_ cell: TransitionCell, _ alice: Messenger) -> Bool {
+        guard halfOpenAdvertisement(cell) else { return false }
+        return alice.resourceTransfersTimedOut > 0
     }
 
     /// Reference's schedule of an advertisement into a half-open LongFast link: five sends (the
@@ -1224,17 +1270,12 @@ enum TransitionKnownIssues {
         bound holds the schedule (`is26Schedule`: five sends of 6·rtt + 1, or the 720 s stale time if sooner), \
         so a change that departs from reference's schedule is seen.
         """
-    static let is24 = """
-        IS-24 (ReTiCA asks for paths up to ~8.5× as often as reference on a slow interface): the router debounces \
-        a destination's path requests at a flat 7 s (LXMFRouter.swift:808-816, LXMFDelivery.swift:39); reference \
-        uses 60 s while an interface under 2000 bit/s is online (LXMRouter.py:41-42, :1981-1988) and else \
-        max(7, medium_path_timeout) (:1978-1979; RNS Transport.py:3550-3553). Counted against that per-cell \
-        window, cells with a Meshtastic or MeshCore interface (or an RNode's 8.6 s window) exceed it. Burst \
-        cells (several copies at once) show it in their spacing: a debounced request (a link's park, a pathless \
-        try) less than 60 s after the last one, where reference's `request_path` would not ask. A rediscovery is \
-        held to the shorter `path_request_wait()` (about 46 s on LongFast, 23 s on MeshCore; LXMRouter.py:3133, \
-        gated by :2001-2005), as reference's direct `RNS.Transport.request_path` is.
-        """
+    // IS-24 was FIXED in Task 11c (ReTiCA asked for paths up to ~8.5× as often as reference on a slow
+    // interface: a flat 7 s debounce and path wait). The router now takes reference's windows from the
+    // slowest interface online (`LXMFDelivery.pathRequestDebounce` and `.pathRequestWait`; LXMRouter.py:
+    // 41-42, :1978-1988; RNS Transport.py:3550-3553), and a link that fails on a route Transport has
+    // since replaced keeps the new one (`LXMFNode`, `linkRequestRoutes`). Its 12 wrapped clauses on 10
+    // cells were removed; with the debounce undone they fail again (task-11c-report.md).
 }
 
 // MARK: - The scenario
@@ -1464,6 +1505,21 @@ enum TransitionScenario {
         return max(7, 2 * Double(Packet.mtu * 8) / Double(lowest) + 6)
     }
 
+    /// The most path requests reference makes for one message's copy in `took` seconds (Task 11c).
+    /// Every request through `request_path` is at least `debounce` after the last (LXMRouter.py:
+    /// 1986-1999). An opportunistic copy also rediscovers once, at its third attempt
+    /// (`delivery_attempts == MAX_PATHLESS_TRIES + 1`, :3120), with `RNS.Transport.request_path`
+    /// directly (:3133), gated only by `path_request_pending` (:2001-2005), so it may come as little
+    /// as `pathWait` after an earlier request; requests after it are debounced from it (:3129). So
+    /// ⌊took/debounce⌋ + 1 without a rediscovery, and 2 + ⌊(took − pathWait)/debounce⌋ with one
+    /// once took ≥ pathWait (never fewer: pathWait ≤ debounce). A link copy never rediscovers
+    /// (its DIRECT branch only calls `request_path`, :3190-3200, :3229).
+    static func referenceRequests(took: Double, debounce: Double, pathWait: Double, rediscovers: Bool) -> Int {
+        let debounced = Int(took / debounce) + 1
+        guard rediscovers, took >= pathWait else { return debounced }
+        return max(debounced, Int((took - pathWait) / debounce) + 2)
+    }
+
     /// The bound for this cell (see `TransitionTimers`).
     static func bound(_ cell: TransitionCell, _ timers: TransitionTimers) -> Double {
         let spawned: Set<Medium> = [.lan, .ble, .tcpServer]
@@ -1480,7 +1536,8 @@ enum TransitionScenario {
         case .flapping:
             // Reference reaches the second by rediscovery whatever the first does; the message may
             // also go on the first in an on window, so it is given the slower medium's delivery.
-            // IS-26 cells add reference's advertisement schedule into a half-open link.
+            // IS-26 cells add reference's advertisement schedule into a half-open link (the most a
+            // run can take; `run` checks a run that met no half-open link without it, ruling S20).
             return timers.stale(cell.size) - TransitionTimers.deliver(cell.second, cell.size)
                 + max(TransitionTimers.deliver(cell.first, cell.size), TransitionTimers.deliver(cell.second, cell.size))
                 + (TransitionKnownIssues.halfOpenAdvertisement(cell) ? TransitionKnownIssues.is26Schedule : 0)
@@ -1598,7 +1655,8 @@ enum TransitionScenario {
         let resolution = Double(step)
         // Fine steps up to the larger bound and its resolution; beyond it only a failing cell waits,
         // and a time read there fails its bound however coarsely it is read.
-        let fineFor = Int(max(bound, timers.stored(cell.size, nodeMedium: nodeMedium(cell) ?? second))) + step + 2
+        let fineFor = Int(max(bound, timers.stored(cell.size, nodeMedium: nodeMedium(cell) ?? second,
+                                                   pathWait: referencePathWait(cell)))) + step + 2
         func since(_ d: Duration) -> Double { seconds(d - start) }
         // When alice was first told it was delivered (sampled after every step from here on).
         var confirmedAt: Duration?
@@ -1711,7 +1769,7 @@ enum TransitionScenario {
             }
             let media = bob.arrivalMedia(since: mark)
             await onceWindow()
-            print("CELL \(cell.testDescription) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) full \(full) ups \(ups) window \(Int(window)) links \(spentAtConfirmation.links) frames \(spentAtConfirmation.frames) attempts \(alice.attemptsCounted(for: hash))")
+            print("CELL \(cell.testDescription) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) full \(full) ups \(ups) window \(Int(window)) links \(spentAtConfirmation.links) frames \(spentAtConfirmation.frames) attempts \(alice.attemptsCounted(for: hash)) resourceTimeouts \(alice.resourceTransfersTimedOut)")
             if TransitionKnownIssues.acceptedAsReference(cell) {
                 // IS-20, ACCEPTED: reference does the same (see `TransitionKnownIssues.is20`). The cell
                 // asserts that behaviour, so a change that departs from it is seen.
@@ -1741,10 +1799,13 @@ enum TransitionScenario {
             }
             check(mediaOK, .medium, cell, "it arrived by \(expectedMedia): \(media.map(\.testDescription).sorted())")
             // IS-26, ACCEPTED (reference does the same): the bound holds reference's advertisement
-            // schedule into a half-open link (`TransitionKnownIssues.is26`).
-            let halfOpen = TransitionKnownIssues.halfOpenAdvertisement(cell)
-            check((took ?? .infinity) - resolution <= bound, halfOpen ? .accepted : .bound, cell,
-                  "\(halfOpen ? "accepted (IS-26, reference does the same, its advertisement schedule in the bound): " : "")confirmed within \(String(format: "%.1f", bound)) s of the send: \(took.map { String(format: "%.1f", $0) } ?? "never")")
+            // schedule into a half-open link (`TransitionKnownIssues.is26`), only in a run that met one
+            // (ruling S20).
+            let halfOpen = TransitionKnownIssues.halfOpenHappened(cell, alice)
+            let timeBound = TransitionKnownIssues.halfOpenAdvertisement(cell) && !halfOpen
+                ? bound - TransitionKnownIssues.is26Schedule : bound
+            check((took ?? .infinity) - resolution <= timeBound, halfOpen ? .accepted : .bound, cell,
+                  "\(halfOpen ? "accepted (IS-26, reference does the same, its advertisement schedule in the bound): " : "")confirmed within \(String(format: "%.1f", timeBound)) s of the send: \(took.map { String(format: "%.1f", $0) } ?? "never")")
             // Cost guard: against the same cell with no fault.
             let key = "\(first.testDescription)|\(second.testDescription)|\(cell.size.rawValue)"
             var baseline = baselines[key]
@@ -1756,9 +1817,12 @@ enum TransitionScenario {
             if let baseline, let took {
                 let base = baseline.at(window)
                 let debounce = referenceDebounce(cell)
-                let allowed = base.requests + Int(took / debounce) + 1
+                let pathWait = referencePathWait(cell)
+                let schedule = referenceRequests(took: took, debounce: debounce, pathWait: pathWait,
+                                                 rediscovers: cell.size == .tiny)
+                let allowed = base.requests + schedule
                 check(requests <= allowed, .requests, cell,
-                      "path requests for bob \(requests) ≤ no-fault \(base.requests) over the same \(Int(window)) s + ⌊\(Int(took))/\(String(format: "%.1f", debounce))⌋ + 1 (reference's debounce)")
+                      "path requests for bob \(requests) ≤ no-fault \(base.requests) over the same \(Int(window)) s + \(schedule) (reference's schedule over \(Int(took)) s: one per \(String(format: "%.1f", debounce)) s debounce\(cell.size == .tiny ? ", and one rediscovery \(String(format: "%.1f", pathWait)) s after the last" : ""))")
                 let allowedAnnounces = base.full + ups
                 check(full <= allowedAnnounces, .announces, cell,
                       "full announces \(full) ≤ no-fault \(base.full) over the same \(Int(window)) s + \(ups) of alice's interface ups (one host announce each)")
@@ -1828,7 +1892,7 @@ enum TransitionScenario {
             })
             note()
             let took = decided ? storedAt.map(since) : nil
-            let storedBound = timers.stored(cell.size, nodeMedium: nodeMedium(cell)!)
+            let storedBound = timers.stored(cell.size, nodeMedium: nodeMedium(cell)!, pathWait: referencePathWait(cell))
             // Link requests to bob and to the node, up to the outcome.
             let linksToStore = alice.linkRequestsSent(since: marks.links)
             print("CELL \(cell.testDescription) stored \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", storedBound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) storedCount \(node.storedCount) links \(linksToStore) frames \(spent().frames)")
@@ -2029,74 +2093,172 @@ enum TransitionScenario {
     }
 }
 
-// MARK: - Suites, one per first medium (so they can run as separate processes)
+// MARK: - Suites, three per first medium (so they can run as separate processes)
+//
+// Ruling S21 (Task 11c): one suite per first medium took up to 79 min with all nine running at once,
+// so each first medium's rows are split by recipient into three suites of about the same length:
+// `…Online` (online cells, their no-fault baselines and the burst rows), `…Asleep` (asleep, registered
+// or not) and `…Off`. No cell was dropped or moved between media: `everyCellRunsInExactlyOneSuite`
+// checks the parts against the full lists. A suite name is its medium's old name plus the part, so
+// `--filter InterfaceTransitionsFromHub` still runs all of the hub's rows (three suites), and
+// `--filter InterfaceTransitionsFromHubOff` one of them.
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHub {
-    @Test(arguments: TransitionMatrix.cells(first: .hub))
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHubOnline {
+    @Test(arguments: TransitionMatrix.cells(first: .hub, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
     @Test(arguments: TransitionMatrix.burstCells(first: .hub))
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplink {
-    @Test(arguments: TransitionMatrix.cells(first: .uplink))
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHubAsleep {
+    @Test(arguments: TransitionMatrix.cells(first: .hub, .asleep))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHubOff {
+    @Test(arguments: TransitionMatrix.cells(first: .hub, .off))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplinkOnline {
+    @Test(arguments: TransitionMatrix.cells(first: .uplink, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
     @Test(arguments: TransitionMatrix.burstCells(first: .uplink))
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLAN {
-    @Test(arguments: TransitionMatrix.cells(first: .lan))
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplinkAsleep {
+    @Test(arguments: TransitionMatrix.cells(first: .uplink, .asleep))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplinkOff {
+    @Test(arguments: TransitionMatrix.cells(first: .uplink, .off))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLANOnline {
+    @Test(arguments: TransitionMatrix.cells(first: .lan, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
     @Test(arguments: TransitionMatrix.burstCells(first: .lan))
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServer {
-    @Test(arguments: TransitionMatrix.cells(first: .tcpServer))
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLANAsleep {
+    @Test(arguments: TransitionMatrix.cells(first: .lan, .asleep))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLANOff {
+    @Test(arguments: TransitionMatrix.cells(first: .lan, .off))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServerOnline {
+    @Test(arguments: TransitionMatrix.cells(first: .tcpServer, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
     @Test(arguments: TransitionMatrix.burstCells(first: .tcpServer))
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLE {
-    @Test(arguments: TransitionMatrix.cells(first: .ble))
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServerAsleep {
+    @Test(arguments: TransitionMatrix.cells(first: .tcpServer, .asleep))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServerOff {
+    @Test(arguments: TransitionMatrix.cells(first: .tcpServer, .off))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLEOnline {
+    @Test(arguments: TransitionMatrix.cells(first: .ble, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
     @Test(arguments: TransitionMatrix.burstCells(first: .ble))
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtastic {
-    @Test(arguments: TransitionMatrix.cells(first: .meshtastic(preset: .longFast)))
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLEAsleep {
+    @Test(arguments: TransitionMatrix.cells(first: .ble, .asleep))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLEOff {
+    @Test(arguments: TransitionMatrix.cells(first: .ble, .off))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtasticOnline {
+    @Test(arguments: TransitionMatrix.cells(first: .meshtastic(preset: .longFast), .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
     @Test(arguments: TransitionMatrix.burstCells(first: .meshtastic(preset: .longFast)))
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNode {
-    @Test(arguments: TransitionMatrix.cells(first: .rnode))
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtasticAsleep {
+    @Test(arguments: TransitionMatrix.cells(first: .meshtastic(preset: .longFast), .asleep))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtasticOff {
+    @Test(arguments: TransitionMatrix.cells(first: .meshtastic(preset: .longFast), .off))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNodeOnline {
+    @Test(arguments: TransitionMatrix.cells(first: .rnode, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
     @Test(arguments: TransitionMatrix.burstCells(first: .rnode))
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCore {
-    @Test(arguments: TransitionMatrix.cells(first: .meshCore))
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNodeAsleep {
+    @Test(arguments: TransitionMatrix.cells(first: .rnode, .asleep))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNodeOff {
+    @Test(arguments: TransitionMatrix.cells(first: .rnode, .off))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCoreOnline {
+    @Test(arguments: TransitionMatrix.cells(first: .meshCore, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
     @Test(arguments: TransitionMatrix.burstCells(first: .meshCore))
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetwork {
-    @Test(arguments: TransitionMatrix.changeNetworkCells())
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCoreAsleep {
+    @Test(arguments: TransitionMatrix.cells(first: .meshCore, .asleep))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCoreOff {
+    @Test(arguments: TransitionMatrix.cells(first: .meshCore, .off))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetworkOnline {
+    @Test(arguments: TransitionMatrix.changeNetworkCells(.online))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetworkAsleep {
+    @Test(arguments: TransitionMatrix.changeNetworkCells(.asleep))
+    func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
+}
+
+@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetworkOff {
+    @Test(arguments: TransitionMatrix.changeNetworkCells(.off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
@@ -2115,6 +2277,23 @@ enum TransitionScenario {
             print("MATRIX-TABLE-END")
         }
         #expect(inFile == generated, "the header table is stale: paste the MATRIX-TABLE block printed above")
+    }
+
+    /// Ruling S21: splitting the suites dropped no cell and ran none twice. The parts of each first
+    /// medium (and of changeNetwork) together are its full list, each cell in exactly one part.
+    @Test func everyCellRunsInExactlyOneSuite() {
+        for first in TransitionMatrix.media {
+            let parts = TransitionMatrix.Part.allCases.map { TransitionMatrix.cells(first: first, $0) }
+            let joined = parts.flatMap { $0 }
+            #expect(joined.count == TransitionMatrix.cells(first: first).count, "\(first.testDescription): \(joined.count) in the parts")
+            #expect(Set(joined) == Set(TransitionMatrix.cells(first: first)), "\(first.testDescription): the parts are its cells")
+            #expect(parts.allSatisfy { !$0.isEmpty }, "\(first.testDescription): no part is empty")
+        }
+        let parts = TransitionMatrix.Part.allCases.map { TransitionMatrix.changeNetworkCells($0) }
+        let joined = parts.flatMap { $0 }
+        #expect(joined.count == TransitionMatrix.changeNetworkCells().count)
+        #expect(Set(joined) == Set(TransitionMatrix.changeNetworkCells()))
+        #expect(parts.allSatisfy { !$0.isEmpty })
     }
 
     /// The MeshCore pairing row: bob sends to alice right after the two are introduced on MeshCore

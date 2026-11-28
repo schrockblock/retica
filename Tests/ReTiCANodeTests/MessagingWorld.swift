@@ -1406,6 +1406,9 @@ final class Messenger {
         let propagatedUploads = LockIsolated<[Bool]>([])
         /// Every link the router asked for (`.requestLink`), by destination, in order.
         let routerLinkAsks = LockIsolated<[Data]>([])
+        /// How many of this client's outbound Resources failed on their link without a rejection
+        /// (`.resourceFailedOnLink(rejected: false)`: the transfer timed out).
+        let resourceTimeouts = LockIsolated(0)
 
         /// An announce (`fullAnnounceOf`: its destination, when not a path response) or a path request
         /// (`requested` and `tag`) handed to `interface`.
@@ -1493,6 +1496,8 @@ final class Messenger {
                 linkRequestsOut.withValue { $0.append(entry) }
             case let .router(.delegate(.requestLink(dest))):
                 routerLinkAsks.withValue { $0.append(dest) }
+            case .router(.resourceFailedOnLink(_, rejected: false)):
+                resourceTimeouts.withValue { $0 += 1 }
             case .router(.delegate(.sendPropagated)):
                 propagatedUploads.withValue { $0.append(true) }
             case .router(.delegate(.sendPropagatedPacket)):
@@ -1655,6 +1660,9 @@ final class Messenger {
 
     /// Propagated copies the router started uploading to a node so far (`.resource` ones only when
     /// `resources`): a duplicate upload shows as a second.
+    /// How many of this client's outbound Resources have timed out on their link so far.
+    var resourceTransfersTimedOut: Int { journal.resourceTimeouts.value }
+
     func propagatedUploads(resources: Bool) -> Int {
         journal.propagatedUploads.value.filter { !resources || $0 }.count
     }
