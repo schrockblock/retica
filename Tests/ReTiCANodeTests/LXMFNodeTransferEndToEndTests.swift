@@ -175,7 +175,12 @@ private final class TransferPair {
 
 /// B accepts deliveries up to 4000 KB: the default limit, 1000 KB (reference `DELIVERY_LIMIT`),
 /// refuses a 3 MB message at its advertisement, and this test is about the transfer, not the limit.
-@Test(.timeLimit(.minutes(10))) @MainActor func transferEndToEndThreeMegabytesConfirmWithMonotonicProgress() async {
+///
+/// Time limit 20 min (review N-3, fix round 2 of Task 11c): the test is CPU-bound (about 250 s of CPU
+/// in Task 11c's measurements, the same on its base) and passes alone, but ran past its old 10 min
+/// limit while other test processes shared the machine. Its wall time is not a production measure;
+/// the limit only stops a hang.
+@Test(.timeLimit(.minutes(20))) @MainActor func transferEndToEndThreeMegabytesConfirmWithMonotonicProgress() async {
     let p = TransferPair(configureB: { $0.deliveryTransferLimitKB = 4000 })
     await p.connectAndIntroduce()
     let msg = p.attachmentMessage(bytes: transferIncompressible(count: 3_000_000))
