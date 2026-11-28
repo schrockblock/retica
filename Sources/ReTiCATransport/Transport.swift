@@ -742,7 +742,7 @@ public struct Transport {
         ///
         /// **A row on a spawned interface it was not learned on is dropped, and deleted from the
         /// store** (`Transport.restoredRouteUsable`, IS-30): an AutoInterface peer, an accepted
-        /// TCP-server connection or a BLE peer session never exists at a launch, and `tcpserver:N`
+        /// TCP-server connection or a BLE peer interface never exists at a launch, and `tcpserver:N`
         /// is issued again to whoever connects first. Reference drops a path entry whose interface is
         /// absent at load (RNS 1.6.0 Transport.py:555, :565). The destination's known row is kept.
         case rehydrateLearnedDestinations([Data: LearnedDestination])
@@ -2908,15 +2908,21 @@ public struct Transport {
     /// Whether a route read back from storage may be restored, judged by its interface (IS-30).
     ///
     /// A route on a SPAWNED interface (an AutoInterface peer, an accepted TCP-server connection, a BLE
-    /// peer session: `InterfaceProfile.spawned`) belongs to that interface's incarnation, and it is
-    /// kept only when that interface is registered now and the route was learned on it since it
-    /// connected (`connectedAt`). Otherwise it is dropped:
+    /// peer: `InterfaceProfile.spawned`) belongs to that interface's incarnation, and it is kept only
+    /// when that interface is registered now and the route was learned on it since it connected
+    /// (`connectedAt`, compared at the store's precision, `storedDatePrecision`). Otherwise it is
+    /// dropped:
     ///  - not registered (the common case at a launch, before any peer is spawned): the route would
     ///    look like a path, so nothing asks for one, and a message sent on it goes nowhere;
     ///  - registered, but the route is older than this connection: the id was issued again to
     ///    another peer (`tcpserver:1` in a new process), so a message sent on it reaches the wrong
     ///    peer, and the route, carrying the old peer's newest announce, outranks every copy a hub
     ///    sends back in answer to a path request (`shouldReplace`).
+    /// An `auto:` or `ble:` id names the same peer whenever it comes back (`ble:` is the peer's
+    /// identity hash, ReTiCAInterfaces BLEInterface.swift:490-493, ReTiCANode
+    /// TransportEndpoint.swift:543) and is never given to another, so its route is dropped only
+    /// because the interface is absent at the restore, as reference drops an entry whose interface
+    /// is absent; that costs at most one path request once the peer is back. A `tcpserver:N` id can name another peer in a new process.
     /// A route on any other interface is kept, registered or not: a TCP client or a radio exists from
     /// the start, even before it connects, and comes back under the same id.
     ///
@@ -2934,10 +2940,18 @@ public struct Transport {
         if let profile = interfaces[route.interfaceID] {
             guard profile.spawned else { return true }
             guard let since = connectedAt[route.interfaceID] else { return false }
-            return route.learnedAt >= since
+            // A route learned within the store's precision after the connect reads back truncated
+            // and so looks older than it is; it is kept. The slack is far below any relaunch gap, so
+            // a route of an earlier process on a reissued id is still dropped.
+            return route.learnedAt >= since.addingTimeInterval(-storedDatePrecision)
         }
         return !route.interfaceID.namesSpawnedInterface
     }
+
+    /// The coarsest precision a `DestinationStore` may keep a date at: ReTiCAMsgr's GRDB columns hold
+    /// milliseconds (DestinationStoreDatabase.swift there), so a date read back can be up to this much
+    /// earlier than the one saved. `restoredRouteUsable` compares at this precision.
+    static let storedDatePrecision: TimeInterval = 0.001
 
     /// Restore known rows into `known`, the rules of `.rehydrateKnownDestinations` (see its
     /// declaration): expired, non-finite or future rows are dropped, a row keyed by a local

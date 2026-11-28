@@ -41,10 +41,12 @@ public struct BLEEndpoint {
                     l2capEnabled: Bool = true) {
             self.ble = BLEInterface.State(localIdentity: localIdentity, maxPeers: maxPeers,
                                           l2capEnabled: l2capEnabled)
-            // A peer's id is its session's, so an id that went never returns: a spawned interface,
-            // whose routes go with it (`InterfaceProfile.spawned`), as the BLE fork's
-            // `BLEPeerInterface.teardown` removes the peer from Transport
-            // (`Reticulum/RNS/Interfaces/BLEInterface.py:327-336`).
+            // A peer's interface is registered per session (at peerOnline, gone at peerOffline): a
+            // spawned interface, whose routes go with it (`InterfaceProfile.spawned`). Its id is the
+            // peer's identity hash (BLEInterface.swift:490-493, TransportEndpoint.swift:543), so it
+            // comes back for the same peer and is never another's. It is absent at a launch, so a
+            // restored route on it is dropped, as reference drops an entry whose interface is absent
+            // (RNS 1.6.0 Transport.py:555, :565); that costs at most one path request.
             var profile = profile
             profile.spawned = true
             self.profile = profile

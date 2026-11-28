@@ -5,7 +5,7 @@ import ComposableArchitecture
 @testable import ReTiCA
 
 // IS-30: a route restored from storage on a SPAWNED interface (an AutoInterface peer, an accepted
-// TCP-server connection, a BLE peer session) of an earlier process. Such an interface never exists
+// TCP-server connection, a BLE peer) of an earlier process. Such an interface never exists
 // at a launch, and `tcpserver:N` is numbered from 1 in each process, so the id is issued again to
 // whoever connects first. Reference drops a path entry whose interface is absent at load (RNS 1.6.0
 // Transport.py:534-581; :555, :565, :581). `Transport.restoredRouteUsable` is the rule.
@@ -20,6 +20,9 @@ import ComposableArchitecture
 //  - configured id, not yet registered (tcp, rnode:, meshtastic:)         -> kept
 //  - spawned id, registered now, route older than this connection         -> dropped (id reissued)
 //  - spawned id, registered now, route learned since it connected         -> kept (a mid-process reload)
+//    boundary: learned AT the connect (frozen clocks) -> kept; learned 0.4 ms after it and read back
+//    truncated to the millisecond (ReTiCAMsgr's store), so 0.4 ms "before" -> kept;
+//    1 s before -> dropped (test 3's side)
 //  - configured id, registered now                                         -> kept (covered by the
 //    existing working-set tests, which all restore on the registered "i1")
 
@@ -162,6 +165,65 @@ async -> (transport: TestStoreOf<Transport>, destinations: DestinationStore) {
         for (r, _) in rows {
             #expect(transport.state.learned[r.hash] == r.learned,
                     "live route on \(r.learned!.interfaceID.rawValue) not restored")
+        }
+    }
+
+    /// Both sides of the time clause's threshold, at the store's precision. The interfaces connect at
+    /// C = T0 + 100.0004; the stored routes, read back at T0 + 200:
+    ///  - learned at C exactly (frozen clocks): kept (`>=`, not `>`);
+    ///  - learned 0.3 ms after C and read back from a millisecond store as T0 + 100.000, 0.4 ms
+    ///    "before" C: kept (review of 842a968, finding 1: the app's GRDB columns hold milliseconds);
+    ///  - learned exactly `storedDatePrecision` before C, the threshold itself: kept;
+    ///  - learned 1 s before C (an earlier incarnation): dropped.
+    @Test(arguments: RestorePath.allCases)
+    func aRouteLearnedAtTheConnectOrReadBackTruncatedToTheMillisecondIsRestored(_ path: RestorePath) async {
+        let connectedAt = wsT0 + 100.0004
+        let atConnect = [record(on: listenerConn, learnedAt: connectedAt), record(on: autoPeer, learnedAt: connectedAt),
+                         record(on: blePeer, learnedAt: connectedAt)]
+        let truncated = [record(on: listenerConn, learnedAt: wsT0 + 100), record(on: autoPeer, learnedAt: wsT0 + 100),
+                         record(on: blePeer, learnedAt: wsT0 + 100)]
+        // Exactly one store-precision step before the connect: the threshold itself, kept (`>=`).
+        let edge = connectedAt.addingTimeInterval(-Transport.storedDatePrecision)
+        let atEdge = [record(on: listenerConn, learnedAt: edge), record(on: autoPeer, learnedAt: edge),
+                      record(on: blePeer, learnedAt: edge)]
+        let older = [record(on: listenerConn, learnedAt: connectedAt - 1), record(on: autoPeer, learnedAt: connectedAt - 1),
+                     record(on: blePeer, learnedAt: connectedAt - 1)]
+        let all = atConnect + truncated + atEdge + older
+        let destinations = DestinationStore.inMemory()
+        await destinations.save(all.map(\.record))
+        let clock = LockIsolated(connectedAt)
+        let transport = await wsTransport(destinations, now: clock)
+        for id in [listenerConn, autoPeer, blePeer] { await transport.send(.interfaceConnected(id, .auto)) }
+        #expect(transport.state.interfaceConnectedAt[listenerConn] == connectedAt, "premise: the connect time")
+        clock.setValue(wsT0 + 200)
+        switch path {
+        case .rehydrate:
+            var learned: [Data: LearnedDestination] = [:]
+            for (r, _) in all { learned[r.hash] = r.learned }
+            await transport.send(.rehydrateLearnedDestinations(learned))
+        case .keyedLoad:
+            await transport.send(.addToWorkingSet(Set(all.map(\.record.hash))))
+            await transport.receive(\.destinationsLoaded)
+        case .fullTableLoad:
+            await transport.send(.setTableMode(.full))
+            await transport.receive(\.fullTableLoadFinished)
+        }
+        await transport.finish()
+        for (r, _) in atConnect {
+            #expect(transport.state.learned[r.hash] == r.learned,
+                    "route learned at the connect on \(r.learned!.interfaceID.rawValue) not restored")
+        }
+        for (r, _) in truncated {
+            #expect(transport.state.learned[r.hash] == r.learned,
+                    "route read back truncated to the millisecond on \(r.learned!.interfaceID.rawValue) not restored")
+        }
+        for (r, _) in atEdge {
+            #expect(transport.state.learned[r.hash] == r.learned,
+                    "route one store-precision step before the connect on \(r.learned!.interfaceID.rawValue) not restored")
+        }
+        for (r, _) in older {
+            #expect(transport.state.learned[r.hash] == nil,
+                    "route 1 s older than the connect on \(r.learned!.interfaceID.rawValue) restored")
         }
     }
 
