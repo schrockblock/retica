@@ -555,6 +555,12 @@ public struct LXMFRouter {
         /// attempt for each finds no path, as reference's `RNS.Transport.has_path` does at every
         /// attempt (LXMRouter.py:3111). Nothing else changes: reference reacts at the next attempt.
         case pathsRemoved(destinationHashes: Set<Data>)
+        /// The host wants `destinationHash`'s path for a message it has not handed over yet
+        /// (`LXMFNode`'s wait for a first send's stamp cost). Asked through this router's debounce
+        /// and recorded in `pathRequestTimes`, so it and the router's own requests for that
+        /// destination share one window, as reference has only `request_path` (LXMF 1.3.0
+        /// LXMRouter.py:1986-1999, called once for such a send at :2105-2108). Counts nothing.
+        case requestPathForHost(destinationHash: Data)
         /// Internal: the path wait of an opportunistic copy (`LXMFDelivery.pathRequestWaitSeconds`)
         /// ran out with no path answered. Ignored unless the copy still waits for its path: an answer
         /// already ran its attempt (`learnedPath`), and its own timer may not have been cancelled in
@@ -842,8 +848,11 @@ public struct LXMFRouter {
                 return age < pathRequestDebounce(state)
             }
             /// Record a request for `dest`'s path now, pruning the records the debounce has outlived
-            /// (reference :1995-1996). The debounce is never shorter than the path request wait, so
-            /// a pruned record is one neither test would read.
+            /// (reference :1995-1996). Above about 148 bit/s the debounce is at least the path request
+            /// wait, so a pruned record is one neither test reads. Below it (Meshtastic LongSlow,
+            /// LongModerate) the wait exceeds the 60 s debounce, and pruning can end
+            /// `pathRequestPending` early for another destination, which only lets its rediscovery
+            /// through sooner: more lenient than reference, never stricter.
             func notePathRequest(_ state: inout State, _ dest: Data) {
                 let window = pathRequestDebounce(state)
                 var times = state.pathRequestTimes
@@ -2012,6 +2021,9 @@ public struct LXMFRouter {
                     return establish(&state, dest)
                 }
                 return .none
+
+            case let .requestPathForHost(dest):
+                return requestPath(&state, dest)
 
             case let .pathsRemoved(dests):
                 // One copy out and back for the whole report (a sweep can remove thousands).

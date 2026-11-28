@@ -1174,7 +1174,10 @@ public struct LXMFNode {
     }
 
     /// How many path requests a first send makes, `LXMFDelivery.pathRequestWaitSeconds` apart, before
-    /// it is handed to the router unstamped: 21 s in all. A compromise. Waiting is what gets the
+    /// it is handed to the router unstamped: 21 s in all. Each is asked through the router's debounce
+    /// (`LXMFRouter.Action.requestPathForHost`), so on TCP, BLE and the LAN all three go out, and with
+    /// an interface under 2000 bit/s online only the first does (reference sends one per 60 s and has
+    /// no such wait, LXMRouter.py:1986-1999, :2104-2108). A compromise. Waiting is what gets the
     /// stamp right, but the router only starts its own path budget and any propagation fallback once
     /// it has the message, so a recipient that is really offline is delayed by this long. An announce
     /// that comes after the hand-over still gets the message stamped: `restampUnsentHandOvers`.
@@ -1816,7 +1819,9 @@ public struct LXMFNode {
                 guard requestsLeft > 0 else {
                     return handOverWaitingSends(&state, destinationHash: dest, costMayArriveLater: true)
                 }
-                return .merge(.send(.endpoint(.requestPath(destinationHash: dest))),
+                // Through the router's debounce (`requestPathForHost`), so on a slow interface the
+                // repeats inside its 60 s window are not sent (Task 11c fix round 1, ruling S23).
+                return .merge(.send(.router(.requestPathForHost(destinationHash: dest))),
                               peerCostWaitTimer(dest, requestsLeft: requestsLeft - 1))
 
             // --- Propagation sync: phase-1 (IDENTIFY + list request) ---
@@ -2454,12 +2459,20 @@ public struct LXMFNode {
                 // Deviation from reference, accepted (Task 2 fix round, M5): after a PATH-shaped link
                 // failure (`.pathLostAndClosed`) the router forgets the route while Transport keeps
                 // it, and that route is `failedRoutes[dest]`, so it is not handed back here. An
-                // opportunistic send to that destination then waits for the path's answer, or the 7 s
-                // path wait, where reference (`has_path` true) sends at once on the route the link
-                // failed on. Handing the route back would also reopen the link on it (the router's
-                // `learnedPath` re-establishes a parked link), which is what `failedRoutes` prevents.
-                // A request the router debounced (asked within 7 s) does not come here either, so it
-                // gets no shortcut; the answer to the earlier request serves it.
+                // opportunistic send to that destination then waits for the path's answer, or the
+                // path request wait, where reference (`has_path` true) sends at once on the route the
+                // link failed on. Handing the route back would also reopen the link on it (the
+                // router's `learnedPath` re-establishes a parked link), which is what `failedRoutes`
+                // prevents. A request the router debounced does not come here either, so it gets no
+                // shortcut; the answer to the earlier request serves it.
+                //
+                // The cost WIDENED in Task 11c: the wait and the debounce now follow the slowest
+                // interface online, as reference's do (`LXMFDelivery.pathRequestWait` and
+                // `.pathRequestDebounce`; LXMRouter.py:1978-1988). On TCP, BLE and the LAN both are
+                // still 7 s. With a radio up, a send held back here waits up to 45.6 s (LongFast) or
+                // 22.9 s (MeshCore) per pathless try, and a request debounced within 60 s gets no
+                // shortcut at all, where it used to be 7 s. A route Transport learned AFTER the
+                // failed link was asked is not barred (`linkRequestRoutes`, `.linkFailed`).
                 guard let held = state.endpoint.transport.reachableLearned(dest), state.failedRoutes[dest] != held
                 else { return request }
                 return .concatenate(request, .send(.router(.learnedPath(destinationHash: dest))))
@@ -2631,7 +2644,13 @@ public struct LXMFNode {
                     // repeated, so the link copy failed with a working route in hand
                     // (`ble→meshCore silentRecently online 431+tiny`). The failed route is the one
                     // the link was asked on.
-                    if let held = state.endpoint.transport.reachableLearned(dest), held != tried {
+                    //
+                    // "Another route" is another way out: a different interface or next hop
+                    // (`LXMFNode.sameRoute`). A re-announce over the same interface and next hop only
+                    // refreshes the entry the link failed on, so it is the same route and takes the
+                    // park below (its own `.pathLearned` reaches the router anyway).
+                    if let held = state.endpoint.transport.reachableLearned(dest),
+                       !LXMFNode.sameRoute(held, tried) {
                         state.failedRoutes[dest] = tried
                         return .concatenate(refund, .send(.router(.linkClosed(destinationHash: dest))))
                     }
@@ -3503,6 +3522,13 @@ public struct LXMFNode {
         return .merge(stranded.map { .send(.delegate(.deliveryFailed(messageHash: $0))) })
     }
 
+    /// Whether `route` leaves the same way as `other`: the same interface and next hop. A route that
+    /// is the same apart from when it was learned (a re-announce over it) is the same route.
+    static func sameRoute(_ route: LearnedDestination, _ other: LearnedDestination?) -> Bool {
+        guard let other else { return false }
+        return route.interfaceID == other.interfaceID && route.nextHop == other.nextHop
+    }
+
     /// Park a first send and, for the first one to this destination, start asking for a path.
     private func waitForPeerCost(_ state: inout State, message: LXMessage,
                                  method: LXMFRouter.DeliveryMethod) -> Effect<Action> {
@@ -3516,7 +3542,7 @@ public struct LXMFNode {
         }
         let preparing = reportPhase(&state, message.hash, .waitingForPeer)
         guard !alreadyAsking else { return preparing }
-        return .merge(preparing, .send(.endpoint(.requestPath(destinationHash: dest))),
+        return .merge(preparing, .send(.router(.requestPathForHost(destinationHash: dest))),
                       peerCostWaitTimer(dest, requestsLeft: LXMFNode.peerCostPathRequests - 1))
     }
 
