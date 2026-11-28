@@ -82,7 +82,16 @@ import ComposableArchitecture
 // signal reports (RSSI/SNR nil), REQ retransmission (nothing is lost, so none is asked for),
 // MeshCore BIND (one channel, never rebound), and the radio's own LoRa airtime on Meshtastic and
 // MeshCore (their pacing is the interface's, which covers it). The RNode airtime is bitrate-only
-// (no preamble or header symbols).
+// (no preamble or header symbols). A node's frames on all its radios are carried in the order they
+// went on the air; two written at the same virtual instant on two radios are a tie the real world
+// leaves open, broken by the world's `radioTieOrder` (`RadioTieOrder`, a fixed, named order; a
+// scenario whose result depends on it asserts each order). Across the KINDS of medium a pass carries
+// in a fixed code order (TCP, the LAN, the listener, the radios, BLE), not by write time.
+//
+// Determinism: wherever the world walks a Set or a Dictionary and the walk decides what a node is
+// told first (sockets, accepted connections, BLE channels, radios), it walks a sorted order, so the
+// process's hash seed never decides a run (fix round 2 of Task 11c, ruling S25). Production's own
+// Dictionary orders are left to vary.
 //
 // Push: what the relay wrote for a client it could not reach is what the push hub would push
 // (`pushedPackets`). `extensionProves` stands for the phone's notification service extension, which
@@ -526,9 +535,13 @@ struct Wiring: Sendable {
                           offline: .disconnected(reason: "radio link lost"))
     }
 
+    /// The sockets by key: the order the world walks them in wherever the order can decide what a
+    /// node is told first (a Dictionary's own order follows the process's hash seed).
+    var socketsInOrder: [Socket] { sockets.values.sorted { $0.key < $1.key } }
+
     /// One TCP-client slot per socket.
     var tcpClients: IdentifiedArrayOf<TCPEndpoint.State> {
-        IdentifiedArray(uniqueElements: sockets.values.sorted { $0.key < $1.key }.map {
+        IdentifiedArray(uniqueElements: socketsInOrder.map {
             TCPEndpoint.State(host: $0.host, port: Socket.port, reconnectOnDrop: reconnectOnDrop,
                               interfaceID: InterfaceID("tcp:\($0.host)"))
         })
@@ -684,8 +697,14 @@ final class MessagingWorld {
     /// Dials waiting out the connect timeout: the socket, its node, which of its dials it is, when
     /// it was made.
     var pendingDials: [(socket: Socket, node: NetworkPort, dial: Int, dialedAt: Duration)] = []
+    /// How a tie between two radio frames one node wrote at the same instant is carried
+    /// (`carryRadios`).
+    var radioTieOrder: RadioTieOrder
 
-    init() { epoch = clock.now }
+    init(radioTieOrder: RadioTieOrder = .processDefault) {
+        epoch = clock.now
+        self.radioTieOrder = radioTieOrder
+    }
 
     /// Virtual time since the world began. Zero means no timer of any node has had to fire.
     var elapsed: Duration { epoch.duration(to: clock.now) }
@@ -971,7 +990,7 @@ final class MessagingWorld {
     /// never told about the drop, so the relay's link and path state survive it (a real server would
     /// tear down the spawned interface).
     func dropSocket(of port: NetworkPort) {
-        for socket in port.wiring.sockets.values where socket.role == .uplink {
+        for socket in port.wiring.socketsInOrder where socket.role == .uplink {
             socket.down.setValue(true)
             socket.up.setValue(false)
             socket.input.yield(.disconnected(reason: "dropped"))
@@ -1036,7 +1055,7 @@ final class MessagingWorld {
         for sender in ports where !sender.outputHeld {
             if carryDeaths(of: sender) { moved = true }
             if carryDials(of: sender) { moved = true }
-            for socket in sender.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
+            for socket in sender.wiring.socketsInOrder {
                 let frames = socket.out.value
                 while sender.carried[socket.key, default: 0] < frames.count {
                     let (frame, writtenAt) = frames[sender.carried[socket.key, default: 0]]
@@ -1341,7 +1360,7 @@ final class MessagingWorld {
     func connect(_ port: NetworkPort) {
         port.online = true
         // A dial to a listener is answered when the world carries it (`carryDials`).
-        for socket in port.wiring.sockets.values {
+        for socket in port.wiring.socketsInOrder {
             if case .listener = socket.role { continue }
             socket.up.setValue(true)
             socket.input.yield(.connected)
@@ -1370,8 +1389,9 @@ private extension MessagingEvent {
 /// A messaging client, driven the way the host app drives it.
 @MainActor
 final class Messenger {
-    /// What the host app was told, and what it would have written to disk as it went.
-    fileprivate final class Journal: Sendable {
+    /// What the host app was told, and what it would have written to disk as it went. Internal (not
+    /// fileprivate) so MessengerJournalTests can feed its samplers synthetic states.
+    final class Journal: Sendable {
         let events = LockIsolated<[MessagingEvent]>([])
         let receivedHashes = LockIsolated<[Data]>([])
         let lookedFor = LockIsolated<[Data]>([])

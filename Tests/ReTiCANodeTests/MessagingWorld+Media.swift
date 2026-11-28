@@ -151,6 +151,39 @@ enum WorldRadio {
     }
 }
 
+/// How the world breaks a tie between two frames one node wrote on two of its radios at the same
+/// virtual instant (`MessagingWorld.carryRadios`). The real world leaves that order open (two radios
+/// transmit at once; either copy can arrive first), so a scenario whose result depends on it asserts
+/// each order (InterfaceTransitionMatrixTests, `TransitionTieCells`). The two orders reverse each
+/// other, so every pair of radios is seen both ways.
+enum RadioTieOrder: String, CaseIterable, Sendable, CustomTestStringConvertible {
+    /// Meshtastic, then MeshCore, then RNode. The default.
+    case meshtasticMeshCoreRNode
+    /// RNode, then MeshCore, then Meshtastic.
+    case rnodeMeshCoreMeshtastic
+
+    /// The order every world of this process starts with: `T8_RADIO_TIE_ORDER` names one (a whole
+    /// matrix run under the other order: `T8_RADIO_TIE_ORDER=rnodeMeshCoreMeshtastic`), else the default.
+    static var processDefault: RadioTieOrder {
+        ProcessInfo.processInfo.environment["T8_RADIO_TIE_ORDER"].flatMap(RadioTieOrder.init(rawValue:))
+            ?? .meshtasticMeshCoreRNode
+    }
+
+    /// Where `medium` comes in this order (lower first). Not a radio: after every radio.
+    func rank(_ medium: Medium) -> Int {
+        let forward: Int = switch medium {
+        case .meshtastic: 0
+        case .meshCore: 1
+        case .rnode: 2
+        case .hub, .uplink, .lan, .tcpServer, .ble: 3
+        }
+        guard forward < 3 else { return 3 }
+        return self == .meshtasticMeshCoreRNode ? forward : 2 - forward
+    }
+
+    var testDescription: String { rawValue }
+}
+
 /// The TCP timing every live socket uses (`TCPSocketOptions`, TCPConnection.swift:93-114).
 enum WorldTCP {
     /// An idle connection whose peer is silent fails after the first probe (5 s idle) and 12
@@ -194,7 +227,7 @@ extension MessagingWorld {
     func carryDeaths(of sender: NetworkPort) -> Bool {
         var moved = false
         if !sender.isRelay {
-            for socket in sender.wiring.sockets.values where socket.up.value {
+            for socket in sender.wiring.socketsInOrder where socket.up.value {
                 guard let cut = cutSince(of: socket, at: sender) else { continue }
                 let wrote = socket.out.value.contains { $0.at >= cut }
                 guard elapsed >= deathTime(cut: cut, wroteSince: wrote) else { continue }
@@ -212,7 +245,7 @@ extension MessagingWorld {
             }
         }
         if sender.listens {
-            for (conn, entry) in serverConns[sender.name] ?? [:] {
+            for (conn, entry) in (serverConns[sender.name] ?? [:]).sorted(by: { $0.key < $1.key }) {
                 let cuts = [sender.cutSince(on: .tcpServer), entry.dialer.cutSince(on: .tcpServer)].compactMap { $0 }
                 guard let cut = cuts.min() else { continue }
                 let wrote = sender.wiring.listener.sends.value.contains { $0.conn.rawValue == conn && $0.at >= cut }
@@ -224,7 +257,7 @@ extension MessagingWorld {
         }
         if sender.media.contains(.ble), let cut = sender.cutSince(on: .ble),
            elapsed >= cut + WorldRadio.bleSupervisionTimeout {
-            let mine = bleChannels.filter { $0.value.owner === sender }.map(\.key)
+            let mine = bleChannelEnds(of: sender)
             if !mine.isEmpty { moved = true }
             for id in mine { closeBLEChannel(id, reason: "supervision timeout") }
         }
@@ -266,7 +299,7 @@ extension MessagingWorld {
     /// lingers until its keepalive gives up.
     func carryDials(of sender: NetworkPort) -> Bool {
         var moved = false
-        for socket in sender.wiring.sockets.values {
+        for socket in sender.wiring.socketsInOrder {
             let dials = socket.dials.value
             var index = sender.dialsCarried[socket.key, default: 0]
             while index < dials.count {
@@ -353,7 +386,7 @@ extension MessagingWorld {
             sender.listenerStopsCarried = stops
             moved = true
             // A stopped listener drops every accepted connection.
-            for (conn, entry) in serverConns.removeValue(forKey: sender.name) ?? [:] {
+            for (conn, entry) in (serverConns.removeValue(forKey: sender.name) ?? [:]).sorted(by: { $0.key < $1.key }) {
                 endDialerSide(entry.socket, conn: conn, listener: sender, dialer: entry.dialer,
                               reason: "listener stopped")
             }
@@ -374,31 +407,50 @@ extension MessagingWorld {
 
     /// What a node put on each of its radios reaches every other node on that channel (the same
     /// medium, so a Meshtastic preset is a channel of its own) that is on the air.
+    ///
+    /// Across all of the sender's radios, frames are carried in the order they went on the air (by
+    /// their virtual write time, `RadioLink.out`), each radio's own frames in the order written. Two
+    /// frames written at the same virtual instant on two radios are a tie the real world leaves
+    /// open (either can arrive first); the world breaks it by `radioTieOrder`, a fixed, named order,
+    /// so a run is reproducible. (Before fix round 2 of Task 11c this iterated `media`, a
+    /// `Set<Medium>`, so the tie went by the process's hash seed: review N-1.)
     func carryRadios(of sender: NetworkPort) async -> Bool {
-        var moved = false
-        for medium in sender.media where medium.isRadio {
-            let frames: [(frame: Data, at: Duration)] = switch medium {
+        let radios = sender.media.filter(\.isRadio).sorted { radioTieOrder.rank($0) < radioTieOrder.rank($1) }
+        guard !radios.isEmpty else { return false }
+        func frames(_ medium: Medium) -> [(frame: Data, at: Duration)] {
+            switch medium {
             case .meshtastic: sender.wiring.mesh.out.value
             case .meshCore: sender.wiring.core.out.value
             default: sender.wiring.rnode.out.value
             }
-            var index = sender.radioCarried[medium, default: 0]
-            while index < frames.count {
-                let frame = frames[index].frame
-                index += 1
-                moved = true
-                guard sender.onAir(medium) else { continue }
-                for receiver in ports where receiver !== sender && receiver.onAir(medium) {
-                    let delivered = switch medium {
-                    case .meshtastic: receiver.wiring.mesh.deliver(.fragment(from: sender.wiring.meshNodeNum, frame))
-                    case .meshCore: receiver.wiring.core.deliver(.datagram(frame))
-                    default: receiver.wiring.rnode.deliver(.packet(frame, rssi: nil, snr: nil))
-                    }
-                    if delivered { receiver.noteHeard(on: medium, from: sender.name) }
-                }
-                await Task.megaYield()
+        }
+        let written = radios.map(frames)
+        var next = radios.map { sender.radioCarried[$0, default: 0] }
+        var moved = false
+        while true {
+            // The radio whose next uncarried frame went on the air first; a tie goes to the radio
+            // earlier in `radioTieOrder` (`radios` is sorted by it, and `<` keeps the first).
+            var pick: Int?
+            for r in radios.indices where next[r] < written[r].count {
+                if let p = pick, written[p][next[p]].at <= written[r][next[r]].at { continue }
+                pick = r
             }
-            sender.radioCarried[medium] = index
+            guard let r = pick else { break }
+            let medium = radios[r]
+            let frame = written[r][next[r]].frame
+            next[r] += 1
+            sender.radioCarried[medium] = next[r]
+            moved = true
+            guard sender.onAir(medium) else { continue }
+            for receiver in ports where receiver !== sender && receiver.onAir(medium) {
+                let delivered = switch medium {
+                case .meshtastic: receiver.wiring.mesh.deliver(.fragment(from: sender.wiring.meshNodeNum, frame))
+                case .meshCore: receiver.wiring.core.deliver(.datagram(frame))
+                default: receiver.wiring.rnode.deliver(.packet(frame, rssi: nil, snr: nil))
+                }
+                if delivered { receiver.noteHeard(on: medium, from: sender.name) }
+            }
+            await Task.megaYield()
         }
         return moved
     }
@@ -415,6 +467,13 @@ extension MessagingWorld {
     func newBLEChannel() -> BLEChannelID {
         bleChannelsIssued += 1
         return BLEChannelID(id: UUID(uuidString: String(format: "B1E00000-0000-0000-0000-%012X", bleChannelsIssued))!)
+    }
+
+    /// The open channel ends `node` owns, in the order they were issued (`newBLEChannel` numbers
+    /// them in a fixed-width hex field, so the UUID strings sort as the numbers do), not in the
+    /// Dictionary's hash-seeded order: the order they close in is the order the nodes are told.
+    func bleChannelEnds(of node: NetworkPort) -> [BLEChannelID] {
+        bleChannels.filter { $0.value.owner === node }.map(\.key).sorted { $0.id.uuidString < $1.id.uuidString }
     }
 
     /// Both ends of a channel close: each node is told.
@@ -468,7 +527,7 @@ extension MessagingWorld {
             case let .close(channel):
                 closeBLEChannel(channel)
             case .stop:
-                for id in bleChannels.filter({ $0.value.owner === sender }).map(\.key) { closeBLEChannel(id) }
+                for id in bleChannelEnds(of: sender) { closeBLEChannel(id) }
             }
             await Task.megaYield()
         }

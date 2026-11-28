@@ -167,6 +167,13 @@ import Foundation
 // the extension's proof (harness mutation `T8_NO_EXTENSION_PROOF`). IS-20's 10 accepted cells all fail
 // when a seen-blob path response is adopted over a live route.
 //
+// RADIO TIE ORDER (review N-1, fix round 2 of Task 11c): two frames alice writes at the same virtual
+// instant on two radios may reach bob in either order, and the world breaks that tie by a fixed,
+// named order (`RadioTieOrder`; `T8_RADIO_TIE_ORDER` picks it for a whole run, default
+// `meshtasticMeshCoreRNode`). A cell whose result depends on it asserts what it does under each order
+// (`TransitionTieCells`; `everyTieCellIsAssertedUnderEachRadioTieOrder` runs both in one process).
+// Compare two matrix runs only under the same order.
+//
 // Diagnosis hook: with `T8_ONLY` set (cells separated by ";", `testDescription` exactly), only those
 // cells run and each prints what alice and bob sent and received (lines starting DEBUG).
 
@@ -1182,6 +1189,9 @@ enum TransitionClause: String, Sendable {
     case links
     /// Cost guard, node cells of a Resource: the propagated copy was uploaded once.
     case uploads
+    /// A cell whose result depends on the radio tie order: what it does under this run's order
+    /// (`TransitionTieCells`).
+    case tieOrder
 }
 
 enum TransitionKnownIssues {
@@ -1280,6 +1290,100 @@ enum TransitionKnownIssues {
     // cells were removed; with the debounce undone they fail again (task-11c-report.md).
 }
 
+// MARK: - Cells whose result depends on the radio tie order
+
+/// Cells whose result depends on which of two radio frames alice wrote at the same virtual instant
+/// reaches bob first (`RadioTieOrder`, `MessagingWorld.carryRadios`). The real world leaves that
+/// order open: two radios transmit at once, over media of different airtime, so either copy can
+/// arrive first, and reference behaves as ReTiCA does in each case. Each such cell asserts what it
+/// does under EACH order, exactly, so a run is reproducible and a change in either mode is seen.
+/// Found by review N-1 (fix round 2 of Task 11c): before it, `carryRadios` iterated a `Set<Medium>`
+/// and the cell's mode followed the process's hash seed (12 runs: 4 fast, 8 slow).
+enum TransitionTieCells {
+    /// What a tie cell does under one order: confirmed exactly `took` s after the send (as read at the
+    /// cell's step; the run is reproducible, so no tolerance), with exactly `requests` path requests for bob by the
+    /// confirmation, and (when set) exactly `attempts` delivery attempts counted.
+    struct Expectation {
+        var took: Double
+        var requests: Int
+        var attempts: Int?
+    }
+
+    /// By cell, then by order.
+    ///
+    /// `meshCore→meshtastic(longFast) senderFlapping online tiny`: at t = 20 s (from the send) alice
+    /// writes two copies of her path request in one step, 81 B on MeshCore and 69 B on LongFast, and
+    /// her MeshCore goes down at that instant (the flap loop). Bob answers the copy he is handed first,
+    /// on the interface it came in on, as reference does (RNS Transport.py:3806, `attached_interface`).
+    ///  - Meshtastic first: bob answers on LongFast (175 B at 20 s), alice confirms at 36 s with 1
+    ///    request (4 attempts).
+    ///  - MeshCore first: bob answers on MeshCore (162 B at 20 s); that answer is lost, alice's
+    ///    MeshCore being down. She rediscovers and confirms at 128 s with 2 requests and 6 attempts.
+    ///    128 s is the cell's whole bound (`bound`, senderFlapping: stale(tiny) − deliver(second) +
+    ///    max(deliver(first), deliver(second)) with the 34 s MeshCore retry wait): ZERO margin. It is
+    ///    reference's schedule composed as for every senderFlapping cell, so no margin is added.
+    ///
+    /// The other seven were found by running the whole matrix once under each order and comparing
+    /// cell by cell (fix round 2: 4690 CELL lines, 31 differed; these eight, each the same in 3 of 3
+    /// reruns per order; the other 23 are `meshCore→lan` stored cells, which vary from run to run
+    /// under one order too, so not by the tie: task-11c-report.md, Fix round 2). Each is a MeshCore
+    /// and LongFast pair with the mechanism above: alice's path request goes out on both radios at
+    /// the same instant (81 B on MeshCore, 69 B on LongFast), bob answers on the interface of the copy
+    /// he is handed first, and what follows (the copy, the link, the Resource) runs on that radio.
+    /// Meshtastic first: on LongFast (8 s per fragment), slower. MeshCore first: on MeshCore. In the
+    /// IS-26 cell (`meshtastic(longFast)→meshCore flapping online 2000`) only the LongFast path meets
+    /// the half-open link (488 s, one Resource unanswered, so `halfOpenHappened`); on MeshCore it
+    /// confirms at 88 s with none. Every one is inside its bound under both orders.
+    static let table: [String: [RadioTieOrder: Expectation]] = [
+        "meshCore→meshtastic(longFast) senderFlapping online tiny": [
+            .meshtasticMeshCoreRNode: Expectation(took: 36, requests: 1, attempts: 4),
+            .rnodeMeshCoreMeshtastic: Expectation(took: 128, requests: 2, attempts: 6),
+        ],
+        "meshCore→meshtastic(longFast) comesBack online 2000": [
+            .meshtasticMeshCoreRNode: Expectation(took: 165, requests: 1, attempts: 1),
+            .rnodeMeshCoreMeshtastic: Expectation(took: 79, requests: 1, attempts: 1),
+        ],
+        "meshCore→meshtastic(longFast) comesBack online 431": [
+            .meshtasticMeshCoreRNode: Expectation(took: 61, requests: 1, attempts: 1),
+            .rnodeMeshCoreMeshtastic: Expectation(took: 39, requests: 1, attempts: 1),
+        ],
+        "meshtastic(longFast)→meshCore comesBack online 2000": [
+            .meshtasticMeshCoreRNode: Expectation(took: 177, requests: 1, attempts: 1),
+            .rnodeMeshCoreMeshtastic: Expectation(took: 91, requests: 1, attempts: 1),
+        ],
+        "meshtastic(longFast)→meshCore comesBack online 431": [
+            .meshtasticMeshCoreRNode: Expectation(took: 73, requests: 1, attempts: 1),
+            .rnodeMeshCoreMeshtastic: Expectation(took: 51, requests: 1, attempts: 1),
+        ],
+        "meshtastic(longFast)→meshCore flapping online 2000": [
+            .meshtasticMeshCoreRNode: Expectation(took: 488, requests: 1, attempts: 2),
+            .rnodeMeshCoreMeshtastic: Expectation(took: 88, requests: 1, attempts: 1),
+        ],
+        "meshtastic(longFast)→meshCore flapping online 431": [
+            .meshtasticMeshCoreRNode: Expectation(took: 140, requests: 1, attempts: 2),
+            .rnodeMeshCoreMeshtastic: Expectation(took: 48, requests: 1, attempts: 1),
+        ],
+        "meshtastic(longFast)→meshCore senderFlapping online tiny": [
+            .meshtasticMeshCoreRNode: Expectation(took: 108, requests: 1, attempts: 5),
+            .rnodeMeshCoreMeshtastic: Expectation(took: 26, requests: 1, attempts: 4),
+        ],
+    ]
+
+    static func expectation(_ cell: TransitionCell, _ order: RadioTieOrder) -> Expectation? {
+        table[cell.testDescription]?[order]
+    }
+
+    /// Every cell of the table.
+    static var cells: [TransitionCell] {
+        let all = TransitionMatrix.media.flatMap { TransitionMatrix.cells(first: $0) } + TransitionMatrix.changeNetworkCells()
+        return all.filter { table[$0.testDescription] != nil }
+    }
+
+    /// (cell, order) pairs whose expectation a run checked, so the test that runs every pair can see
+    /// that none was skipped (a failed premise, `T8_ONLY`).
+    @MainActor static var checked: Set<String> = []
+}
+
 // MARK: - The scenario
 
 @MainActor
@@ -1370,8 +1474,8 @@ enum TransitionScenario {
     /// Alice and bob on {first, second} (plus the node's medium), online and introduced, a quiet
     /// minute, and bob's announce on the first medium only. Returns nil (after recording why) when
     /// the premise does not hold.
-    static func build(_ cell: TransitionCell) async -> Network? {
-        let world = MessagingWorld()
+    static func build(_ cell: TransitionCell, radioTieOrder: RadioTieOrder) async -> Network? {
+        let world = MessagingWorld(radioTieOrder: radioTieOrder)
         var media: Set<Medium> = [cell.first, cell.second]
         let nodeMedium = nodeMedium(cell)
         if let nodeMedium { media.insert(nodeMedium) }
@@ -1414,7 +1518,9 @@ enum TransitionScenario {
             return nil
         }
         var bitrates: [Medium: Int] = [:]
-        for (id, profile) in alice.store.state.endpoint.transport.interfaces {
+        // By id, so a medium with two interfaces (two accepted connections) reads the same one in
+        // every process, not the one a hash-seeded Dictionary order ends on.
+        for (id, profile) in alice.store.state.endpoint.transport.interfaces.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
             if let medium = alice.medium(of: id) { bitrates[medium] = profile.bitrate }
         }
         // `.moved`: alice's second-medium interface to bob is down now; it is the same kind as before.
@@ -1568,13 +1674,16 @@ enum TransitionScenario {
     }
 
     /// Run one cell. `fault: false` runs the same cell with no transition and returns its
-    /// measurements (the cost guard's baseline; online cells only).
+    /// measurements (the cost guard's baseline; online cells only). `radioTieOrder`: how the world
+    /// breaks a tie between two radio frames alice wrote at the same instant (`RadioTieOrder`); a
+    /// cell whose result depends on it checks that order's expectation (`TransitionTieCells`).
     @discardableResult
-    static func run(_ cell: TransitionCell, fault: Bool = true) async -> Measured? {
+    static func run(_ cell: TransitionCell, fault: Bool = true,
+                    radioTieOrder: RadioTieOrder = .processDefault) async -> Measured? {
         // Diagnosis only: `T8_ONLY` (cells separated by ";") runs just those cells; unset, every cell runs.
         if fault, let only = ProcessInfo.processInfo.environment["T8_ONLY"],
            !only.split(separator: ";").contains(where: { cell.testDescription == $0 }) { return nil }
-        guard let net = await build(cell) else { return nil }
+        guard let net = await build(cell, radioTieOrder: radioTieOrder) else { return nil }
         let (world, alice, bob, node, timers) = (net.world, net.alice, net.bob, net.node, net.timers)
         let first = cell.first, second = cell.second
         let faultAt = world.elapsed
@@ -1811,12 +1920,23 @@ enum TransitionScenario {
                 ? bound - TransitionKnownIssues.is26Schedule : bound
             check((took ?? .infinity) - resolution <= timeBound, halfOpen ? .accepted : .bound, cell,
                   "\(halfOpen ? "accepted (IS-26, reference does the same, its advertisement schedule in the bound): " : "")confirmed within \(String(format: "%.1f", timeBound)) s of the send: \(took.map { String(format: "%.1f", $0) } ?? "never")")
+            // A tie cell: exactly what it does under this order (`TransitionTieCells`).
+            if let tie = TransitionTieCells.expectation(cell, radioTieOrder) {
+                TransitionTieCells.checked.insert("\(cell.testDescription)|\(radioTieOrder.rawValue)")
+                let attempts = alice.attemptsCounted(for: hash)
+                // Exact, not "within": the other order's mode is faster in some cells, and an upper
+                // bound alone let it pass for the slower mode's expectation (fix round 2, mutation H1).
+                check(abs((took ?? .infinity) - tie.took) < 0.001 && requests == tie.requests
+                          && (tie.attempts == nil || attempts == tie.attempts), .tieOrder, cell,
+                      "tie order \(radioTieOrder.rawValue): confirmed at \(String(format: "%.1f", tie.took)) s with \(tie.requests) requests\(tie.attempts.map { " and \($0) attempts" } ?? ""): took \(took.map { String(format: "%.1f", $0) } ?? "never"), \(requests) requests, \(attempts) attempts")
+            }
             // Cost guard: against the same cell with no fault.
-            let key = "\(first.testDescription)|\(second.testDescription)|\(cell.size.rawValue)"
+            let key = "\(first.testDescription)|\(second.testDescription)|\(cell.size.rawValue)|\(radioTieOrder.rawValue)"
             var baseline = baselines[key]
             if baseline == nil {
                 baseline = await run(TransitionCell(first: first, second: second, transition: .silentRecently,
-                                                    recipient: .online, size: cell.size), fault: false)
+                                                    recipient: .online, size: cell.size), fault: false,
+                                     radioTieOrder: radioTieOrder)
                 if let baseline { baselines[key] = baseline }
             }
             if let baseline, let took {
@@ -1969,7 +2089,7 @@ enum TransitionScenario {
         let name = burst.testDescription
         let sizes = burst.kind.sizes
         // Built as its largest size's cell: the premise and the timers do not depend on the size.
-        guard let net = await build(burst.cell(sizes[0])) else { return }
+        guard let net = await build(burst.cell(sizes[0]), radioTieOrder: .processDefault) else { return }
         let (world, alice, bob, timers) = (net.world, net.alice, net.bob, net.timers)
         let first = burst.first, second = burst.second
         let wallStart = ContinuousClock.now
@@ -2299,6 +2419,21 @@ enum TransitionScenario {
         #expect(joined.count == TransitionMatrix.changeNetworkCells().count)
         #expect(Set(joined) == Set(TransitionMatrix.changeNetworkCells()))
         #expect(parts.allSatisfy { !$0.isEmpty })
+    }
+
+    /// Review N-1 (fix round 2 of Task 11c): a cell whose result depends on which of two radio frames
+    /// alice wrote at the same instant is carried first is asserted under EACH tie order, in one
+    /// process, whatever `T8_RADIO_TIE_ORDER` the matrix run uses (`TransitionTieCells`). Each run must
+    /// reach its order's check (a failed premise would skip it).
+    @Test(arguments: RadioTieOrder.allCases)
+    func everyTieCellIsAssertedUnderEachRadioTieOrder(_ order: RadioTieOrder) async {
+        let cells = TransitionTieCells.cells
+        #expect(cells.count == TransitionTieCells.table.count, "every tie cell names a matrix cell that runs")
+        for cell in cells {
+            await TransitionScenario.run(cell, radioTieOrder: order)
+            #expect(TransitionTieCells.checked.contains("\(cell.testDescription)|\(order.rawValue)"),
+                    "\(cell.testDescription) reached its \(order.rawValue) check")
+        }
     }
 
     /// The MeshCore pairing row: bob sends to alice right after the two are introduced on MeshCore
