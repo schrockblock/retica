@@ -162,6 +162,10 @@ public struct LXMFNode {
         /// When the router last asked for a link to each destination (`.requestLink`), until the
         /// link is established or fails. Bound: one entry per destination with a link being opened.
         var linkRequestedAt: [Data: Date] = [:]
+        /// The route Transport held for each destination when the router asked for its link (nil:
+        /// none), until the link is established or fails: the route a PATH-shaped failure of that
+        /// link argues against. Bound: as `linkRequestedAt`.
+        var linkRequestRoutes: [Data: LearnedDestination] = [:]
         /// Per destination, the age of link key searches that ended `.pathStale` with nothing sent,
         /// carried over until it reaches one retry wait (`chargeUnsentLinkSearch`). Bound: one entry
         /// per destination with an establishment saga under way, each at most
@@ -1269,6 +1273,16 @@ public struct LXMFNode {
     @ReducerBuilder<State, Action>
     var core: some ReducerOf<Self> {
         Scope(state: \.endpoint, action: \.endpoint) { TransportEndpoint() }
+        // The router's path request wait and debounce follow the slowest interface online, as
+        // reference's follow `Transport.lowest_interface_bitrate` (RNS Transport.py:708; LXMF
+        // LXMRouter.py:1978-1988): read from Transport's interfaces (those connected) before the
+        // router runs any action, so every decision it makes sees the interfaces up at that moment.
+        Reduce { state, action in
+            guard case .router = action else { return .none }
+            let lowest = LXMFDelivery.pathTimingBitrate(state.endpoint.transport.interfaces.values.map(\.bitrate).min())
+            if state.router.lowestInterfaceBitrate != lowest { state.router.lowestInterfaceBitrate = lowest }
+            return .none
+        }
         Scope(state: \.router, action: \.router) { LXMFRouter() }
         // The unsent-search carry belongs to one establishment saga (review M3): once the router has
         // neither a link under way nor an attempt counted for a destination (given up, or its work
@@ -2399,6 +2413,7 @@ public struct LXMFNode {
             // --- Direct-over-link: router delegates → endpoint actions ---
             case let .router(.delegate(.requestLink(dest))):
                 state.linkRequestedAt[dest] = date.now
+                state.linkRequestRoutes[dest] = state.endpoint.transport.learned[dest]
                 // A direct link to an `lxmf.delivery` destination is a delivery link in reference once
                 // it has delivered (backchannel, LXMRouter.py:3069-3081 → `delivery_link_established`):
                 // a plain Resource back over it is held to our delivery limit. Any other link we open
@@ -2564,6 +2579,7 @@ public struct LXMFNode {
             case let .endpoint(.delegate(.linkEstablished(linkID, dest))):
                 state.failedRoutes[dest] = nil
                 state.linkRequestedAt[dest] = nil
+                state.linkRequestRoutes[dest] = nil
                 state.unsentLinkSearchTime[dest] = nil
                 state.directLinks[dest] = linkID
                 state.linkDestinations[linkID] = dest
@@ -2586,8 +2602,39 @@ public struct LXMFNode {
             case let .endpoint(.delegate(.linkFailed(dest, reason))):
                 state.directLinks[dest] = nil
                 let asked = state.linkRequestedAt.removeValue(forKey: dest)
+                let tried = state.linkRequestRoutes.removeValue(forKey: dest)
                 switch reason {
                 case .noPath, .pathStale, .establishmentTimedOut:
+                    // `.pathStale` means no LINKREQUEST left this node (a key search the interface's
+                    // disconnect ended, or no reachable route at the open). The router counted an
+                    // establishment attempt when it asked for the link; that attempt is refunded
+                    // unless the clock has run: the unsent searches' ages add up per destination,
+                    // and each full `LXMFDelivery.retryWaitSeconds` of them keeps one attempt.
+                    // So disconnects with no time between them (a flapping interface, a hold and
+                    // release) spend nothing (review N3), and a search the network keeps killing
+                    // still costs one attempt per retry wait of clock, as it would without them.
+                    var refund: Effect<Action> = .none
+                    if reason == .pathStale, let asked {
+                        let charge = LXMFNode.chargeUnsentLinkSearch(
+                            carried: state.unsentLinkSearchTime[dest] ?? 0,
+                            age: date.now.timeIntervalSince(asked))
+                        state.unsentLinkSearchTime[dest] = charge.carried
+                        if !charge.counts { refund = .send(.router(.refundEstablishment(destinationHash: dest))) }
+                    }
+                    // A route Transport learned AFTER the link was asked for (the one the link used
+                    // was culled or replaced since) is not what this failure argues against: keep
+                    // it, and let the router retry the link on it. Reference does the same: its next
+                    // attempt asks `RNS.Transport.has_path` and opens the link on whatever path
+                    // Transport holds then (LXMF 1.3.0 LXMRouter.py:3190-3207, :3215-3226). Without
+                    // this the router forgot the new route and parked for it, and with reference's
+                    // 60 s debounce on a slow interface (Task 11c) its path requests were not
+                    // repeated, so the link copy failed with a working route in hand
+                    // (`ble→meshCore silentRecently online 431+tiny`). The failed route is the one
+                    // the link was asked on.
+                    if let held = state.endpoint.transport.reachableLearned(dest), held != tried {
+                        state.failedRoutes[dest] = tried
+                        return .concatenate(refund, .send(.router(.linkClosed(destinationHash: dest))))
+                    }
                     // Remember the route this failure argues against, so `.requestPath` does not hand
                     // it straight back to the router. Nil when Transport holds none: nothing to avoid.
                     state.failedRoutes[dest] = state.endpoint.transport.learned[dest]
@@ -2607,23 +2654,6 @@ public struct LXMFNode {
                     // entry just removed, so the close re-establishes against the stale route after
                     // all. A `.run` with two `await send`s opens exactly that window at its
                     // MainActor suspension point. `.pathLostAndClosed` does both in one reduction.
-                    //
-                    // `.pathStale` means no LINKREQUEST left this node (a key search the interface's
-                    // disconnect ended, or no reachable route at the open). The router counted an
-                    // establishment attempt when it asked for the link; that attempt is refunded
-                    // unless the clock has run: the unsent searches' ages add up per destination,
-                    // and each full `LXMFDelivery.retryWaitSeconds` of them keeps one attempt.
-                    // So disconnects with no time between them (a flapping interface, a hold and
-                    // release) spend nothing (review N3), and a search the network keeps killing
-                    // still costs one attempt per retry wait of clock, as it would without them.
-                    var refund: Effect<Action> = .none
-                    if reason == .pathStale, let asked {
-                        let charge = LXMFNode.chargeUnsentLinkSearch(
-                            carried: state.unsentLinkSearchTime[dest] ?? 0,
-                            age: date.now.timeIntervalSince(asked))
-                        state.unsentLinkSearchTime[dest] = charge.carried
-                        if !charge.counts { refund = .send(.router(.refundEstablishment(destinationHash: dest))) }
-                    }
                     return .concatenate(refund, .send(.router(.pathLostAndClosed(destinationHash: dest))))
                 case .handshakeRejected:
                     // PEER-shaped failure: the path demonstrably works (the peer replied), but

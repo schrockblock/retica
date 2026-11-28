@@ -37,6 +37,51 @@ public enum LXMFDelivery {
     /// Seconds to wait after requesting a path before the next opportunistic delivery attempt (RNS
     /// `LXMRouter.PATH_REQUEST_WAIT`; distinct from `retryWaitSeconds`).
     public static let pathRequestWaitSeconds = 7
+    /// Seconds within which a destination's path is not requested again while an interface slower
+    /// than `slowInterfaceBitrate` is online (LXMF 1.3.0 `LXMRouter.PATH_REQUEST_DEBOUNCE`,
+    /// LXMRouter.py:41, applied in `request_path`, :1986-1988).
+    public static let pathRequestDebounceSeconds = 60
+    /// Bits per second below which an online interface makes the path-request debounce
+    /// `pathRequestDebounceSeconds` (LXMF 1.3.0 `LXMRouter.SLOW_INTERFACE_BITRATE`, LXMRouter.py:42,
+    /// `slow_interface_online`, :1981-1984).
+    public static let slowInterfaceBitrate = 2000
+
+    /// A full round trip for an MTU on the slowest online interface plus the per-hop grace: RNS 1.6.0
+    /// `Transport.medium_path_timeout()` = 2·(MTU·8 / max(b, MINIMUM_BITRATE)) + DEFAULT_PER_HOP_TIMEOUT
+    /// (Transport.py:3550-3553; MINIMUM_BITRATE 5 and DEFAULT_PER_HOP_TIMEOUT 6, Reticulum.py:134,
+    /// :142). `nil` (no interface online with a bitrate) is 0, as reference returns.
+    public static func mediumPathTimeout(lowestInterfaceBitrate bitrate: Int?) -> Double {
+        guard let bitrate, bitrate > 0 else { return 0 }
+        return 2 * (Double(Packet.mtu * 8) / Double(max(bitrate, 5))) + 6
+    }
+
+    /// Seconds a path request is waited for: max(`PATH_REQUEST_WAIT`, `medium_path_timeout`) (LXMF
+    /// 1.3.0 `path_request_wait()`, LXMRouter.py:1978-1979). The wait of a pathless try
+    /// (`schedule_attempt(path_request=True)`, :2017-2020) and of a rediscovery (:3135), and the window
+    /// of `path_request_pending` (:2001-2005). 7 s on TCP, BLE and the LAN; about 45.6 s on a
+    /// Meshtastic LongFast interface (its paced bitrate, `MeshtasticModemPreset.pacedBitrate`) and
+    /// 22.9 s on MeshCore (473 bit/s).
+    public static func pathRequestWait(lowestInterfaceBitrate bitrate: Int?) -> Double {
+        max(Double(pathRequestWaitSeconds), mediumPathTimeout(lowestInterfaceBitrate: bitrate))
+    }
+
+    /// Seconds within which `request_path` does not ask for the same destination again (LXMF 1.3.0
+    /// LXMRouter.py:1986-1988): `pathRequestDebounceSeconds` while an interface under
+    /// `slowInterfaceBitrate` is online, else `pathRequestWait`.
+    public static func pathRequestDebounce(lowestInterfaceBitrate bitrate: Int?) -> Double {
+        if let bitrate, bitrate < slowInterfaceBitrate { return Double(pathRequestDebounceSeconds) }
+        return pathRequestWait(lowestInterfaceBitrate: bitrate)
+    }
+
+    /// `bitrate` as the router keeps it (`LXMFRouter.State.lowestInterfaceBitrate`): itself when it
+    /// moves either window above off its default (`pathRequestWaitSeconds`), else `nil`, so on TCP,
+    /// BLE and the LAN the router's state does not change.
+    public static func pathTimingBitrate(_ bitrate: Int?) -> Int? {
+        guard let bitrate,
+              pathRequestDebounce(lowestInterfaceBitrate: bitrate) != Double(pathRequestWaitSeconds)
+        else { return nil }
+        return bitrate
+    }
     /// Attempts an opportunistic copy makes before a missing path makes it ask for one instead of
     /// sending; the attempt after that many sent on a path drops the path and rediscovers it (LXMF
     /// 1.3.0 `LXMRouter.MAX_PATHLESS_TRIES`, LXMRouter.py:44; used at :3113 and :3120).

@@ -50,6 +50,33 @@ private func advance(_ store: TestStoreOf<LXMFRouter>, _ clock: TestClock<Durati
         #expect(LXMFDelivery.retryWait(nextHopBitrate: -5) == 10)
     }
 
+    /// Reference's path request wait and debounce (LXMF 1.3.0 LXMRouter.py:1978-1988; RNS 1.6.0
+    /// Transport.py:3550-3553), from the slowest interface online, at both sides of each threshold:
+    /// the wait leaves 7 s below 8000 bit/s (2·4000/b + 6 > 7), the debounce is 60 s below 2000.
+    @Test func thePathRequestWaitAndDebounceFollowTheSlowestInterfaceAsReference() {
+        func near(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 0.05 }
+        // Fast or unknown: 7 s both (medium_path_timeout 0 with no bitrate, LXMRouter.py:1967-1969).
+        for bitrate in [nil, InterfaceProfile.tcp.bitrate, InterfaceProfile.ble.bitrate, 8000] as [Int?] {
+            #expect(LXMFDelivery.pathRequestWait(lowestInterfaceBitrate: bitrate) == 7)
+            #expect(LXMFDelivery.pathRequestDebounce(lowestInterfaceBitrate: bitrate) == 7)
+            #expect(LXMFDelivery.pathTimingBitrate(bitrate) == nil)
+        }
+        // 7999 bit/s: the wait just above 7 s; not slow, so the debounce is the wait.
+        #expect(LXMFDelivery.pathRequestWait(lowestInterfaceBitrate: 7999) > 7)
+        #expect(LXMFDelivery.pathRequestDebounce(lowestInterfaceBitrate: 7999) == LXMFDelivery.pathRequestWait(lowestInterfaceBitrate: 7999))
+        #expect(LXMFDelivery.pathTimingBitrate(7999) == 7999)
+        // 2000 bit/s is not slow (`bitrate < SLOW_INTERFACE_BITRATE`, :1984); 1999 is.
+        #expect(near(LXMFDelivery.pathRequestDebounce(lowestInterfaceBitrate: 2000), 10))
+        #expect(LXMFDelivery.pathRequestDebounce(lowestInterfaceBitrate: 1999) == 60)
+        // LongFast as paced (202 bit/s) and MeshCore (473): the values the matrix holds them to.
+        #expect(near(LXMFDelivery.pathRequestWait(lowestInterfaceBitrate: 202), 45.6))
+        #expect(near(LXMFDelivery.pathRequestWait(lowestInterfaceBitrate: 473), 22.9))
+        #expect(LXMFDelivery.pathRequestDebounce(lowestInterfaceBitrate: 202) == 60)
+        // MINIMUM_BITRATE 5 floors the divisor (Transport.py:3553): 1 bit/s waits as 5 does.
+        #expect(LXMFDelivery.pathRequestWait(lowestInterfaceBitrate: 1) == LXMFDelivery.pathRequestWait(lowestInterfaceBitrate: 5))
+        #expect(near(LXMFDelivery.pathRequestWait(lowestInterfaceBitrate: 5), 1606))
+    }
+
     // --- every retry-arming arm reads the destination's wait ---
 
     @Test func opportunisticSendAndResendBothWaitTheStretchedWait() async {
