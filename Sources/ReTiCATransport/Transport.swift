@@ -531,9 +531,11 @@ public struct Transport {
         /// The learned path to `destinationHash`, but only when its interface is currently connected.
         ///
         /// `LearnedDestination.interfaceID` is captured at announce time and replaced only by a
-        /// strictly-newer announce, so after a BLE peer restarts (its InterfaceID derives from the
-        /// HELLO session token, making a reconnected peer a DIFFERENT interface) the stored binding
-        /// names a dead interface until that peer's next announce — minutes away.
+        /// strictly-newer announce, so while the interface it names is not connected (a TCP slot
+        /// between a drop and its redial) the stored binding names a dead interface until that
+        /// interface comes back or the peer announces again. A BLE peer's interface id is the peer's
+        /// identity hash (BLEInterface.swift:490-493, TransportEndpoint.swift:543), so the same peer
+        /// comes back as the same interface.
         ///
         /// Deliberately NON-DESTRUCTIVE: the entry is retained, not purged. Purging on
         /// `interfaceDisconnected` would discard every path on every TCP reconnect, since TCP's
@@ -581,10 +583,11 @@ public struct Transport {
     public enum SendFailure: Equatable, Sendable {
         case notLearned
         case tooLarge
-        /// The packet was addressed to an interface that is not currently connected. On BLE an
-        /// InterfaceID is derived from the peer's HELLO session token, so a reconnected peer is a
-        /// DIFFERENT interface — anything still bound to the old one (notably a LinkSession, which
-        /// binds its interfaceID once at creation) lands here. Previously a silent drop.
+        /// The packet was addressed to an interface that is not currently connected: anything still
+        /// bound to an interface that has gone (notably a LinkSession, which binds its interfaceID
+        /// once at creation) lands here. A BLE peer's interface id is the peer's identity hash
+        /// (BLEInterface.swift:490-493, TransportEndpoint.swift:543), so a BLE peer that reconnects
+        /// is the same interface again. Previously a silent drop.
         ///
         /// WARNING — `destinationHash` is semantically overloaded across callers:
         /// • For a `.send`/link packet it is the unreachable peer's destination hash.

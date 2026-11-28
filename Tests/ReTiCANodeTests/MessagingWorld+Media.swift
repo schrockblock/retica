@@ -370,7 +370,7 @@ extension MessagingWorld {
                   entry.dialer.onAir(.tcpServer) else { continue }
             entry.socket.input.yield(.data(frame))
             entry.dialer.noteHeard(on: .tcpServer, from: sender.name)
-            await Task.megaYield()
+            await activity.quiet()
         }
         let closes = link.closes.value
         while sender.listenerClosesCarried < closes.count {
@@ -450,7 +450,8 @@ extension MessagingWorld {
                 }
                 if delivered { receiver.noteHeard(on: medium, from: sender.name) }
             }
-            await Task.megaYield()
+            trace("radio \(medium.testDescription) \(sender.name) \(frame.count)B")
+            await activity.quiet()
         }
         return moved
     }
@@ -529,7 +530,7 @@ extension MessagingWorld {
             case .stop:
                 for id in bleChannelEnds(of: sender) { closeBLEChannel(id) }
             }
-            await Task.megaYield()
+            await activity.quiet()
         }
         return moved
     }

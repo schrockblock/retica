@@ -174,6 +174,12 @@ import Foundation
 // (`TransitionTieCells`; `everyTieCellIsAssertedUnderEachRadioTieOrder` runs both in one process).
 // Compare two matrix runs only under the same order.
 //
+// REPRODUCIBLE RUNS (Task 11e, review F-1): a step of the world ends only on quiet
+// (WorldQuiet.swift), never after a pause in real time, so two runs under one tie order print the
+// same CELL lines (`WorldDeterminismTests` checks it on the cell that used to vary). Before, the 23
+// `meshCore→lan` stored cells varied from run to run, and a difference between two runs was
+// evidence of nothing.
+//
 // Diagnosis hook: with `T8_ONLY` set (cells separated by ";", `testDescription` exactly), only those
 // cells run and each prints what alice and bob sent and received (lines starting DEBUG).
 
@@ -1215,8 +1221,10 @@ enum TransitionKnownIssues {
     /// half-open (see `is26`). The cells where it can happen; the bound holds `is26Schedule` only
     /// in a run where it did: alice's Resource failed with its five advertisements unanswered
     /// (`halfOpenHappened`). Ruling S20: in the cells where it does not happen (the hub, the LAN or a
-    /// TCP listener second confirm at about 32 s; since Task 11c MeshCore second at 88 s) the
-    /// allowance would only loosen the bound.
+    /// TCP listener second confirm at about 32 s) the allowance would only loosen the bound. With
+    /// MeshCore second the cell depends on the radio tie order (`TransitionTieCells`): MeshCore
+    /// first, it confirms at 88 s with no half-open link; Meshtastic first, it meets IS-26 (488 s,
+    /// one Resource unanswered).
     static func halfOpenAdvertisement(_ cell: TransitionCell) -> Bool {
         cell.first == .meshtastic(preset: .longFast) && cell.transition == .flapping
             && cell.recipient == .online && cell.size == .resource
@@ -1325,8 +1333,9 @@ enum TransitionTieCells {
     ///
     /// The other seven were found by running the whole matrix once under each order and comparing
     /// cell by cell (fix round 2: 4690 CELL lines, 31 differed; these eight, each the same in 3 of 3
-    /// reruns per order; the other 23 are `meshCore→lan` stored cells, which vary from run to run
-    /// under one order too, so not by the tie: task-11c-report.md, Fix round 2). Each is a MeshCore
+    /// reruns per order; the other 23 are `meshCore→lan` stored cells, which varied from run to run
+    /// under one order too, so not by the tie: task-11c-report.md, Fix round 2; their cause was the
+    /// world's real-time quiet, fixed in Task 11e, WorldQuiet.swift). Each is a MeshCore
     /// and LongFast pair with the mechanism above: alice's path request goes out on both radios at
     /// the same instant (81 B on MeshCore, 69 B on LongFast), bob answers on the interface of the copy
     /// he is handed first, and what follows (the copy, the link, the Resource) runs on that radio.
@@ -1688,7 +1697,9 @@ enum TransitionScenario {
         let first = cell.first, second = cell.second
         let faultAt = world.elapsed
         let wallStart = ContinuousClock.now
-        defer { print("WALL \(fault ? "" : "baseline ")\(cell.testDescription) \(ContinuousClock.now - wallStart)") }
+        defer {
+            print("WALL \(fault ? "" : "baseline ")\(cell.testDescription) \(ContinuousClock.now - wallStart) serialFoundOff \(MainSerial.timesFoundOff)")
+        }
         /// Let `seconds` pass in steps of 5 s while within 240 s of the premise announce (the plan's step
         /// rule), `coarse` after it (the world never steps across a pending announce probe).
         func calm(_ seconds: Int, coarse: Int) async {
@@ -1883,7 +1894,7 @@ enum TransitionScenario {
             }
             let media = bob.arrivalMedia(since: mark)
             await onceWindow()
-            print("CELL \(cell.testDescription) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) full \(full) ups \(ups) window \(Int(window)) links \(spentAtConfirmation.links) frames \(spentAtConfirmation.frames) attempts \(alice.attemptsCounted(for: hash)) unanswered \(alice.resourcesFailedUnanswered)")
+            cellLine("CELL \(cell.testDescription) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) full \(full) ups \(ups) window \(Int(window)) links \(spentAtConfirmation.links) frames \(spentAtConfirmation.frames) attempts \(alice.attemptsCounted(for: hash)) unanswered \(alice.resourcesFailedUnanswered)")
             if TransitionKnownIssues.acceptedAsReference(cell) {
                 // IS-20, ACCEPTED: reference does the same (see `TransitionKnownIssues.is20`). The cell
                 // asserts that behaviour, so a change that departs from it is seen.
@@ -1981,7 +1992,7 @@ enum TransitionScenario {
             }
             let pushed = pushedAt != nil
             let took = pushedAt.map(since)
-            print("CELL \(cell.testDescription) pushed \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name))")
+            cellLine("CELL \(cell.testDescription) pushed \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name))")
             check(pushed, .pushed, cell, "the hub was handed a packet for bob to push")
             check((took ?? .infinity) - resolution <= bound, .bound, cell,
                   "pushed within \(String(format: "%.1f", bound)) s: \(took.map { String(format: "%.1f", $0) } ?? "never")")
@@ -2020,7 +2031,7 @@ enum TransitionScenario {
             let storedBound = timers.stored(cell.size, nodeMedium: nodeMedium(cell)!, pathWait: referencePathWait(cell))
             // Link requests to bob and to the node, up to the outcome.
             let linksToStore = alice.linkRequestsSent(since: marks.links)
-            print("CELL \(cell.testDescription) stored \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", storedBound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) storedCount \(node.storedCount) links \(linksToStore) frames \(spent().frames)")
+            cellLine("CELL \(cell.testDescription) stored \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", storedBound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) storedCount \(node.storedCount) links \(linksToStore) frames \(spent().frames)")
             check(took != nil, .stored, cell, "the node took it: \(alice.outcomes(of: hash).map(Self.name))")
             check((took ?? .infinity) - resolution <= storedBound, .bound, cell,
                   "stored within \(String(format: "%.1f", storedBound)) s: \(took.map { String(format: "%.1f", $0) } ?? "never")")
@@ -2052,7 +2063,7 @@ enum TransitionScenario {
                     print("DEBUG collect: bob sent \(bob.controlLog(since: marks.bob).suffix(12)) path to node \(String(describing: bob.store.state.endpoint.learned[node.address]?.interfaceID)) sync \(bob.syncReports.suffix(4)) stored \(node.storedCount) served \(node.servedCount)")
                 }
                 await onceWindow()
-                print("CELL \(cell.testDescription) collected \(collected) inbox \(bob.inbox.map(\.method)) outcomes \(alice.outcomes(of: hash).map(Self.name)) storedCount \(node.storedCount)")
+                cellLine("CELL \(cell.testDescription) collected \(collected) inbox \(bob.inbox.map(\.method)) outcomes \(alice.outcomes(of: hash).map(Self.name)) storedCount \(node.storedCount)")
                 check(collected, .collected, cell, "bob gets it after he wakes")
                 check(bob.inbox.count == 1, .inbox, cell, "once: \(bob.inbox.map(\.method))")
                 check(!alice.outcomes(of: hash).contains(.failed(hash)), .neverFailed, cell,
@@ -2157,7 +2168,7 @@ enum TransitionScenario {
         let media = bob.arrivalMedia(since: mark)
         for _ in 0..<18 { await world.advance(seconds: 5, step: 5) }
         let debounce = referenceDebounce(burst.cell(.tiny))
-        print("CELL \(name) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(hashes.map { alice.outcomes(of: $0).map(Self.name) }) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) debounce \(debounce)")
+        cellLine("CELL \(name) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(hashes.map { alice.outcomes(of: $0).map(Self.name) }) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) debounce \(debounce)")
         if accepted.contains(true) {
             // IS-20, accepted, and the tiny copy with it: the link copy's park asked for the path
             // within the wait, so at its third attempt the tiny copy waits for that answer and keeps
@@ -2454,7 +2465,7 @@ enum TransitionScenario {
         let bound = TransitionTimers.deliver(.meshCore, .tiny)
         await TransitionScenario.wait(world, upTo: 600, until: { !bob.outcomes(of: hash).isEmpty })
         let took = bob.outcomes(of: hash).contains(.confirmed(hash)) ? TransitionScenario.seconds(world.elapsed - start) : nil
-        print("CELL meshCore pairing took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(bound) outcomes \(bob.outcomes(of: hash).map(TransitionScenario.name))")
+        cellLine("CELL meshCore pairing took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(bound) outcomes \(bob.outcomes(of: hash).map(TransitionScenario.name))")
         #expect(bob.outcomes(of: hash) == [.confirmed(hash)])
         await world.advance(seconds: 90, step: 5)
         #expect(alice.inbox.count == 1)

@@ -91,7 +91,11 @@ import ComposableArchitecture
 // Determinism: wherever the world walks a Set or a Dictionary and the walk decides what a node is
 // told first (sockets, accepted connections, BLE channels, radios), it walks a sorted order, so the
 // process's hash seed never decides a run (fix round 2 of Task 11c, ruling S25). Production's own
-// Dictionary orders are left to vary.
+// Dictionary orders are left to vary. A step ends only on quiet (WorldQuiet.swift, Task 11e): every
+// job on the main serial executor, judged by what the world sees and not by real time, with stamp
+// searches waited for and the clock moved from one pending deadline to the next. So a run repeats:
+// the same frames at the same virtual times (`WorldDeterminismTests`). `WORLD_TRACE` set prints
+// what the world carries and every action of every messenger.
 //
 // Push: what the relay wrote for a client it could not reach is what the push hub would push
 // (`pushedPackets`). `extensionProves` stands for the phone's notification service extension, which
@@ -480,7 +484,11 @@ struct Wiring: Sendable {
     /// The virtual time (since the world began) each datagram in `lanOut` was written, same index.
     let lanOutAt = LockIsolated<[Duration]>([])
     let lanSessions = LockIsolated<[AsyncStream<AutoSocketEvent>.Continuation]>([])
-    let clock: TestClock<Duration>
+    /// The world's clock, which the nodes sleep on (`WorldClock`: it keeps every pending deadline).
+    let worldClock: WorldClock
+    var clock: TestClock<Duration> { worldClock.base }
+    /// What the world sees the node do (WorldQuiet.swift): every driver call is noted.
+    var activity: WorldActivity { worldClock.activity }
     let epoch: TestClock<Duration>.Instant
     /// Whether the client's sockets redial after a drop.
     let reconnectOnDrop: Bool
@@ -504,11 +512,11 @@ struct Wiring: Sendable {
 
     /// Ids, keys and tokens for the node named `name`, derived from the name so a relaunched node
     /// (same device) keeps them.
-    init(name: String, sockets: [String: Socket], nic: AutoNIC, preset: MeshtasticPreset?, clock: TestClock<Duration>,
+    init(name: String, sockets: [String: Socket], nic: AutoNIC, preset: MeshtasticPreset?, clock: WorldClock,
          epoch: TestClock<Duration>.Instant, reconnectOnDrop: Bool, draws: LockIsolated<UInt64>) {
         self.sockets = sockets
         self.nic = nic
-        self.clock = clock
+        self.worldClock = clock
         self.epoch = epoch
         self.reconnectOnDrop = reconnectOnDrop
         self.draws = draws
@@ -548,27 +556,38 @@ struct Wiring: Sendable {
     }
 
     func apply(_ values: inout DependencyValues) {
+        // Every driver call below is activity the world sees (`WorldActivity.note`).
+        let activity = activity
         values.tcpConnectionPool = TCPConnectionPool(connection: { key in
             guard let socket = sockets[key] else {
                 return TCPConnection(open: { _, _ in AsyncStream { $0.finish() } }, send: { _ in }, close: { })
             }
             return TCPConnection(
-                open: { _, _ in socket.open() },
+                open: { _, _ in
+                    activity.note()
+                    return socket.open()
+                },
                 send: { frame in
+                    activity.note()
                     let at = epoch.duration(to: clock.now)
                     socket.out.withValue { $0.append((frame, at)) }
                 },
-                close: { socket.close() })
+                close: {
+                    activity.note()
+                    socket.close()
+                })
         })
         values.autoInterfaceDriver = AutoInterfaceDriver(
             interfaces: { [nic] },
             run: { _ in
+                activity.note()
                 let session = AsyncStream<AutoSocketEvent>.makeStream()
                 lanSessions.withValue { $0.append(session.continuation) }
                 return session.stream
             },
-            rebind: { _ in }, unbind: { _ in },
+            rebind: { _ in activity.note() }, unbind: { _ in activity.note() },
             sendMulticast: { _, token, _ in
+                activity.note()
                 let at = epoch.duration(to: clock.now)
                 lanOut.withValue {
                     $0.append(.multicast(token: token))
@@ -577,6 +596,7 @@ struct Wiring: Sendable {
                 return .sent
             },
             sendUnicast: { addr, _, port, datagram in
+                activity.note()
                 let at = epoch.duration(to: clock.now)
                 lanOut.withValue {
                     $0.append(.unicast(addr: addr, port: port, datagram: datagram))
@@ -584,64 +604,109 @@ struct Wiring: Sendable {
                 }
                 return .sent
             },
-            stop: { lanSessions.value.last?.finish() })
+            stop: {
+                activity.note()
+                lanSessions.value.last?.finish()
+            })
         // Wall time follows the test clock, so timeouts and measured round trips are virtual time.
         let now = DateGenerator {
             let d = epoch.duration(to: clock.now).components
             return MessagingWorld.base.addingTimeInterval(Double(d.seconds) + Double(d.attoseconds) / 1e18)
         }
-        let at: @Sendable () -> Duration = { epoch.duration(to: clock.now) }
+        // When a driver call was made; every caller of it is a driver call, so it notes activity.
+        let at: @Sendable () -> Duration = {
+            activity.note()
+            return epoch.duration(to: clock.now)
+        }
         // Radios: the real interfaces pace and fragment on the world's clock; the drivers only carry.
         let mesh = mesh, core = core, rnode = rnode, ble = ble, listener = listener
         values.meshtasticDriver = MeshtasticDriver(
-            start: { _ in mesh.start() },
+            start: { _ in
+                activity.note()
+                return mesh.start()
+            },
             send: { frame in
                 mesh.record(frame, at: at())
                 return true
             },
-            stop: { mesh.stop() })
-        values.meshtasticClock = clock
+            stop: {
+                activity.note()
+                mesh.stop()
+            })
+        values.meshtasticClock = worldClock
         values.meshtasticDate = now
         let packetID = corePacketID
         values.meshCoreDriver = MeshCoreDriver(
-            start: { _ in core.start() },
+            start: { _ in
+                activity.note()
+                return core.start()
+            },
             send: { datagram in
                 core.record(datagram, at: at())
                 return true
             },
-            removeChannel: { true },
-            stop: { core.stop() })
-        values.meshCoreClock = clock
+            removeChannel: {
+                activity.note()
+                return true
+            },
+            stop: {
+                activity.note()
+                core.stop()
+            })
+        values.meshCoreClock = worldClock
         values.meshCoreDate = now
         values.meshCoreRandom = MeshCoreRandom(packetID: { packetID }, bindDelay: { .seconds(3) })
         // An RNode carries whole packets; its firmware holds each for its airtime, so the driver's
         // send returns (and the packet is heard) only once that time has passed.
         values.rnodeDriver = RNodeDriver(
-            start: { _ in rnode.start() },
+            start: { _ in
+                activity.note()
+                return rnode.start()
+            },
             send: { packet in
-                do { try await clock.sleep(for: WorldRadio.rnodeAirtime(packet.count)) } catch { return false }
+                do { try await worldClock.sleep(for: WorldRadio.rnodeAirtime(packet.count)) } catch { return false }
                 rnode.record(packet, at: at())
                 return true
             },
-            stop: { rnode.stop() })
+            stop: {
+                activity.note()
+                rnode.stop()
+            })
         values.bleDriver = BLEDriver(
-            start: { _ in ble.start() },
+            start: { _ in
+                activity.note()
+                return ble.start()
+            },
             readIdentity: { ble.record(.readIdentity($0), at: at()) },
             openChannel: { ble.record(.openChannel($0), at: at()) },
             openL2CAPChannel: { handle, _ in ble.record(.openChannel(handle), at: at()) },
             send: { channel, fragments in ble.record(.send(channel, fragments), at: at()) },
             closeChannel: { ble.record(.close($0), at: at()) },
-            disconnect: { _ in },
+            disconnect: { _ in activity.note() },
             stop: { ble.stop(at: at()) })
         values.bleDate = now
         values.tcpListener = TCPListener(
-            listen: { _ in listener.listen() },
+            listen: { _ in
+                activity.note()
+                return listener.listen()
+            },
             send: { conn, frame in listener.sends.withValue { $0.append((conn, frame, at())) } },
-            close: { conn in listener.closes.withValue { $0.append(conn) } },
-            stop: { listener.stop() })
-        values.continuousClock = clock
+            close: { conn in
+                activity.note()
+                listener.closes.withValue { $0.append(conn) }
+            },
+            stop: {
+                activity.note()
+                listener.stop()
+            })
+        values.continuousClock = worldClock
         values.date = now
         values.transportDate = now
+        // Stamp searches run in real time; the world waits for each to end before a step does
+        // (WorldQuiet.swift), so a search takes no virtual time.
+        values.lxmfStampGenerator = WorldActivity.counting(values.lxmfStampGenerator, activity)
+        values.pathRequestStampGenerator = WorldActivity.counting(values.pathRequestStampGenerator, activity)
+        values.destinationStampGenerator = WorldActivity.counting(values.destinationStampGenerator, activity)
         values.uuid = .incrementing
         values.withRandomNumberGenerator = WithRandomNumberGenerator(SystemRandomNumberGenerator())
         // The test default is a fixed ramp, which gives every path request the same tag, and a hub
@@ -701,9 +766,24 @@ final class MessagingWorld {
     /// (`carryRadios`).
     var radioTieOrder: RadioTieOrder
 
+    /// What the world sees its nodes do, and when that has stopped (WorldQuiet.swift).
+    let activity = WorldActivity()
+    /// The LXMF stamp searches of the messengers made from now on; nil, the real ones. Counted
+    /// like the real ones (`WorldActivity.counting`). `WorldDeterminismTests` makes one that takes
+    /// real time.
+    var stampGenerator: LXMFStampGenerator?
+    /// The recording on when the world was made (`WorldRecording`), if any.
+    private let recording = WorldRecording.sink
+    /// `clock` as the nodes sleep on it (see `WorldClock`).
+    let worldClock: WorldClock
+
     init(radioTieOrder: RadioTieOrder = .processDefault) {
         epoch = clock.now
+        worldClock = WorldClock(base: clock, activity: activity)
         self.radioTieOrder = radioTieOrder
+        // Before any store exists: each `TestStore` keeps the executor setting it found and puts it
+        // back when released, so every store of the world finds it on (WorldQuiet.swift).
+        MainSerial.keep()
     }
 
     /// Virtual time since the world began. Zero means no timer of any node has had to fire.
@@ -740,7 +820,7 @@ final class MessagingWorld {
         for case let .meshtastic(p) in media { preset = p }
         let wiring = Wiring(name: name, sockets: Dictionary(uniqueKeysWithValues: sockets.map { ($0.key, $0) }),
                             nic: AutoNIC(name: "en0", index: 4, linkLocals: [linkLocal]), preset: preset,
-                            clock: clock, epoch: epoch, reconnectOnDrop: reconnectOnDrop,
+                            clock: worldClock, epoch: epoch, reconnectOnDrop: reconnectOnDrop,
                             draws: draws)
         let port = NetworkPort(name: name, media: media, uplinkTo: uplinkTo, isRelay: relayClients != nil,
                                dialsListener: listener, wiring: wiring)
@@ -805,7 +885,13 @@ final class MessagingWorld {
         let journal = Messenger.Journal()
         let wiring = port.wiring
         let store = TestStore(initialState: state) {
-            Tapped(base: LXMFNode(), tap: { action in journal.record(action) },
+            Tapped(base: LXMFNode(), tap: { action in
+                       wiring.activity.note()
+                       journal.record(action)
+                       if MessagingWorld.tracing {
+                           print("TRACE \(wiring.epoch.duration(to: wiring.clock.now)) act \(name) \(String(describing: action).prefix(160))")
+                       }
+                   },
                    after: { state in
                        journal.sampleAttempts(state.router.pendingDeliveries)
                        journal.sampleLinkKeys(state.endpoint.linkPlane.links)
@@ -813,6 +899,9 @@ final class MessagingWorld {
                    })
         } withDependencies: {
             wiring.apply(&$0)
+            if let generator = stampGenerator {
+                $0.lxmfStampGenerator = WorldActivity.counting(generator, wiring.activity)
+            }
         }
         store.exhaustivity = .off
         let messenger = Messenger(name: name, identity: identity, store: store, port: port, journal: journal,
@@ -846,6 +935,7 @@ final class MessagingWorld {
         let wiring = port.wiring
         let store = TestStore(initialState: state) {
             Tapped(base: LXMFServiceNode()) { action in
+                wiring.activity.note()
                 switch action {
                 case let .delegate(.messagesStored(entries)): stored.withValue { $0 += entries.count }
                 case let .pn(.delegate(.deliverMessages(_, entries))): served.withValue { $0 += entries.count }
@@ -880,7 +970,8 @@ final class MessagingWorld {
                             uplinkTo: upstream ?? "relay", relayClients: clients)
         let wiring = port.wiring
         let store = TestStore(initialState: endpoint(port)) {
-            TransportEndpoint()
+            // Every action is activity the world sees (WorldQuiet.swift).
+            Tapped(base: TransportEndpoint()) { _ in wiring.activity.note() }
         } withDependencies: {
             wiring.apply(&$0)
         }
@@ -1087,7 +1178,7 @@ final class MessagingWorld {
                         if target.wiring.listener.deliver(.data(TCPConnID(current.conn), frame)) {
                             target.noteHeard(on: .tcpServer, from: sender.name)
                         }
-                        await Task.megaYield()
+                        await activity.quiet()
                         continue
                     }
                     if socket.role == .uplink, let deafUntil = sender.deafUntil, writtenAt < deafUntil { continue }
@@ -1110,7 +1201,8 @@ final class MessagingWorld {
                         destination.input.yield(.data(carriedFrame))
                         receiver.noteHeard(on: socket.medium, from: sender.name)
                     }
-                    await Task.megaYield()
+                    trace("tcp \(sender.name)>\(receivers.map(\.port.name)) \(carriedFrame.count)B")
+                    await activity.quiet()
                 }
             }
             let datagrams = sender.wiring.lanOut.value
@@ -1141,7 +1233,12 @@ final class MessagingWorld {
                         receiver.noteHeard(on: .lan, from: sender.name)
                     }
                 }
-                await Task.megaYield()
+                switch datagram {
+                case .multicast: trace("lan \(sender.name) multicast")
+                case let .unicast(addr, port, payload):
+                    trace("lan \(sender.name)>\(addr):\(port) \(payload.count)B")
+                }
+                await activity.quiet()
             }
             if await carryListener(of: sender) { moved = true }
             if await carryRadios(of: sender) { moved = true }
@@ -1199,48 +1296,55 @@ final class MessagingWorld {
         return announced
     }
 
-    /// Run the network until nothing has moved for a while. Virtual time does not pass. Work a node
-    /// does off the main actor (a stamp search) may still be going: wait for its result with
-    /// `run(until:)`.
+    /// Diagnosis: with `WORLD_TRACE` set, every frame, datagram and radio frame the world carries and
+    /// every action a messenger reduces is printed, with its virtual time (TRACE lines).
+    nonisolated static let tracing = ProcessInfo.processInfo.environment["WORLD_TRACE"] != nil
+
+    /// What the world carried, in order, with when: printed under `WORLD_TRACE`, recorded while a
+    /// `WorldRecording` is on (`WorldDeterminismTests` compares two runs' records).
+    func trace(_ line: @autoclosure () -> String) {
+        guard Self.tracing || recording != nil else { return }
+        let entry = "\(elapsed) \(line())"
+        recording?.withValue { $0.append(entry) }
+        if Self.tracing { print("TRACE \(entry)") }
+    }
+
+    /// Run the network until it is quiet (`WorldActivity.quiet()`, WorldQuiet.swift): nothing the
+    /// nodes are doing is still going, nothing written is left to carry, and no host has anything
+    /// left to do. Virtual time does not pass. A stamp search, work a node does in real time, is
+    /// waited for, so it takes no virtual time. Before Task 11e a step ended after four idle passes
+    /// 300 µs apart in real time, and what was still in flight then ran after the clock had moved
+    /// on (review F-1).
     ///
     /// With `stopWhen`, stops as soon as it holds after a pass of carrying, instead of running to
     /// quiet: the way to act in the middle of an exchange that would otherwise finish in one go.
     func settle(stopWhen: (() -> Bool)? = nil) async {
-        var idle = 0
-        while idle < 4 {
-            await Task.megaYield()
+        while true {
+            await activity.quiet()
             var moved = await carry()
             if await drain() { moved = true }
             if let stopWhen, stopWhen() { return }
-            if moved {
-                idle = 0
-            } else {
-                idle += 1
-                try? await Task.sleep(for: .microseconds(300))
-            }
+            if !moved { return }
         }
     }
 
-    /// Run the network, without virtual time passing, until `done` holds. False when it never did
-    /// within `timeout` of real time.
+    /// Run the network, without virtual time passing, until it is quiet; whether `done` then holds.
+    /// A quiet network does nothing more until time passes, so one settle decides it. `timeout` is
+    /// no longer used (it bounded a real-time wait before Task 11e).
     @discardableResult
     func run(until done: () -> Bool, timeout: Duration = .seconds(20), promptly: Bool = false) async -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while true {
-            if promptly {
-                await withoutActuallyEscaping(done) { await settle(stopWhen: $0) }
-            } else {
-                await settle()
-            }
+        if promptly {
+            await withoutActuallyEscaping(done) { await settle(stopWhen: $0) }
             if done() { return true }
-            if ContinuousClock.now >= deadline { return false }
-            try? await Task.sleep(for: .milliseconds(2))
         }
+        await settle()
+        return done()
     }
 
     /// Let virtual time pass, `step` seconds at a time, running the network after each step.
-    /// Timers still fire in order inside a step; only the carrying of what they send waits for its
-    /// end. Use a larger step for a long wait in which nothing has to arrive promptly (waiting out
+    /// Timers still fire in order inside a step, and all that one wakes runs to quiet before time
+    /// moves on to the next (`WorldClock.advance`); only the carrying of what they send waits for
+    /// the step's end. Use a larger step for a long wait in which nothing has to arrive promptly (waiting out
     /// the retries to an unreachable peer): each step costs real time, and under a loaded test run
     /// hundreds of them add up.
     ///
@@ -1258,7 +1362,7 @@ final class MessagingWorld {
         while left > 0 {
             var now = min(step, left)
             if let due = secondsToNextProbe(), due < now { now = due }
-            await clock.advance(by: .seconds(now))
+            await worldClock.advance(by: .seconds(now))
             await settle()
             left -= now
         }
@@ -1279,17 +1383,17 @@ final class MessagingWorld {
         return max(1, Int(due.timeIntervalSince(current).rounded(.up)))
     }
 
-    /// Let up to `seconds` of virtual time pass, stopping as soon as `done` holds. At each second
-    /// the nodes get a moment of real time to finish work they do off the main actor.
+    /// Let up to `seconds` of virtual time pass, 1 s at a time, stopping as soon as `done` holds.
+    /// After each second the network runs to quiet (`settle`), work done off the main actor included.
     ///
     /// With `promptly`, `done` is also checked between passes of carrying frames, so it can be
     /// caught part-way through an exchange that finishes within one second of virtual time.
     @discardableResult
     func advance(upTo seconds: Int, promptly: Bool = false, until done: () -> Bool) async -> Bool {
-        if await run(until: done, timeout: .milliseconds(50), promptly: promptly) { return true }
+        if await run(until: done, promptly: promptly) { return true }
         for _ in 0..<seconds {
-            await clock.advance(by: .seconds(1))
-            if await run(until: done, timeout: .milliseconds(50), promptly: promptly) { return true }
+            await worldClock.advance(by: .seconds(1))
+            if await run(until: done, promptly: promptly) { return true }
         }
         return false
     }
