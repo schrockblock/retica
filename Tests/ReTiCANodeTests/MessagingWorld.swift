@@ -790,6 +790,7 @@ final class MessagingWorld {
                    after: { state in
                        journal.sampleAttempts(state.router.pendingDeliveries)
                        journal.sampleLinkKeys(state.endpoint.linkPlane.links)
+                       journal.sampleSenderTransfers(state.endpoint.linkPlane.links)
                    })
         } withDependencies: {
             wiring.apply(&$0)
@@ -1406,9 +1407,36 @@ final class Messenger {
         let propagatedUploads = LockIsolated<[Bool]>([])
         /// Every link the router asked for (`.requestLink`), by destination, in order.
         let routerLinkAsks = LockIsolated<[Data]>([])
-        /// How many of this client's outbound Resources failed on their link without a rejection
-        /// (`.resourceFailedOnLink(rejected: false)`: the transfer timed out).
-        let resourceTimeouts = LockIsolated(0)
+        /// This client's outbound Resources that failed while still ADVERTISED with every
+        /// advertisement spent (the first and `ResourceTransfer.Const.maxAdvRetries` resends, reference
+        /// Resource.py:132, :590-600): the receiver never asked for a part. A Resource failing any
+        /// other way (a mid-transfer timeout, a lost proof, a rejection) is not counted.
+        let advertisementsExhausted = LockIsolated(0)
+        /// Each outbound transfer's last state seen while it was not failed: whether it was still
+        /// advertised with no advertisement left. Read when it fails or disappears.
+        let lastAdvertisedSpent = LockIsolated<[UUID: Bool]>([:])
+
+        func sampleSenderTransfers(_ links: IdentifiedArrayOf<LinkSession.State>) {
+            // Per outbound transfer: (failed, advertised with no advertisement left).
+            var seenNow: [UUID: (failed: Bool, spent: Bool)] = [:]
+            for link in links {
+                for transfer in link.transfers where transfer.role == .sender {
+                    seenNow[transfer.id] = (transfer.status == .failed,
+                                            transfer.status == .advertised && transfer.advRetriesLeft == 0)
+                }
+            }
+            let seen = seenNow
+            let exhausted = lastAdvertisedSpent.withValue { last -> Int in
+                var count = 0
+                for (id, spent) in last where seen[id] == nil || seen[id]?.failed == true {
+                    if spent { count += 1 }
+                    last[id] = nil
+                }
+                for (id, now) in seen where !now.failed { last[id] = now.spent }
+                return count
+            }
+            if exhausted > 0 { advertisementsExhausted.withValue { $0 += exhausted } }
+        }
 
         /// An announce (`fullAnnounceOf`: its destination, when not a path response) or a path request
         /// (`requested` and `tag`) handed to `interface`.
@@ -1496,8 +1524,6 @@ final class Messenger {
                 linkRequestsOut.withValue { $0.append(entry) }
             case let .router(.delegate(.requestLink(dest))):
                 routerLinkAsks.withValue { $0.append(dest) }
-            case .router(.resourceFailedOnLink(_, rejected: false)):
-                resourceTimeouts.withValue { $0 += 1 }
             case .router(.delegate(.sendPropagated)):
                 propagatedUploads.withValue { $0.append(true) }
             case .router(.delegate(.sendPropagatedPacket)):
@@ -1658,11 +1684,12 @@ final class Messenger {
         journal.controlOut.value.dropFirst(mark).filter { $0.requested == nil }.count
     }
 
+    /// How many of this client's outbound Resources have failed with every advertisement spent and
+    /// no part asked for (`Journal.advertisementsExhausted`).
+    var resourcesFailedUnanswered: Int { journal.advertisementsExhausted.value }
+
     /// Propagated copies the router started uploading to a node so far (`.resource` ones only when
     /// `resources`): a duplicate upload shows as a second.
-    /// How many of this client's outbound Resources have timed out on their link so far.
-    var resourceTransfersTimedOut: Int { journal.resourceTimeouts.value }
-
     func propagatedUploads(resources: Bool) -> Int {
         journal.propagatedUploads.value.filter { !resources || $0 }.count
     }

@@ -1203,8 +1203,8 @@ enum TransitionKnownIssues {
 
     /// IS-26, ACCEPTED: a Resource to a recipient flapping on LongFast, whose link can be left
     /// half-open (see `is26`). The cells where it can happen; the bound holds `is26Schedule` only
-    /// in a run where it did: alice's Resource failed on its link (after its five advertisements,
-    /// `halfOpenHappened`). Ruling S20: in the cells where it does not happen (the hub, the LAN or a
+    /// in a run where it did: alice's Resource failed with its five advertisements unanswered
+    /// (`halfOpenHappened`). Ruling S20: in the cells where it does not happen (the hub, the LAN or a
     /// TCP listener second confirm at about 32 s; since Task 11c MeshCore second at 88 s) the
     /// allowance would only loosen the bound.
     static func halfOpenAdvertisement(_ cell: TransitionCell) -> Bool {
@@ -1212,12 +1212,14 @@ enum TransitionKnownIssues {
             && cell.recipient == .online && cell.size == .resource
     }
 
-    /// Whether this run of an IS-26 cell met the half-open link: a Resource of alice's failed on its
-    /// link (`.resourceFailedOnLink`, not rejected: the transfer timed out, Resource.py:132, :387),
-    /// which on a half-open link happens only after its five advertisements went unanswered.
+    /// Whether this run of an IS-26 cell met the half-open link: a Resource of alice's failed while
+    /// still advertised, its five advertisements spent with no part asked for
+    /// (`Messenger.resourcesFailedUnanswered`; Resource.py:132, :387, :590-600). A Resource failing
+    /// any other way (a mid-transfer watchdog, a lost proof) is not IS-26 and gets no allowance
+    /// (fix round 1, I-2).
     @MainActor static func halfOpenHappened(_ cell: TransitionCell, _ alice: Messenger) -> Bool {
         guard halfOpenAdvertisement(cell) else { return false }
-        return alice.resourceTransfersTimedOut > 0
+        return alice.resourcesFailedUnanswered > 0
     }
 
     /// Reference's schedule of an advertisement into a half-open LongFast link: five sends (the
@@ -1512,7 +1514,10 @@ enum TransitionScenario {
     /// directly (:3133), gated only by `path_request_pending` (:2001-2005), so it may come as little
     /// as `pathWait` after an earlier request; requests after it are debounced from it (:3129). So
     /// ⌊took/debounce⌋ + 1 without a rediscovery, and 2 + ⌊(took − pathWait)/debounce⌋ with one
-    /// once took ≥ pathWait (never fewer: pathWait ≤ debounce). A link copy never rediscovers
+    /// once took ≥ pathWait. Where pathWait ≤ debounce (above about 148 bit/s) the second is never
+    /// fewer than the first. Below it (LongSlow, LongModerate: wait 80.8 s, 65.7 s) the wait exceeds
+    /// the 60 s debounce, every gap is at least the debounce, and the first bound holds, so `max`
+    /// takes it. A link copy never rediscovers
     /// (its DIRECT branch only calls `request_path`, :3190-3200, :3229).
     static func referenceRequests(took: Double, debounce: Double, pathWait: Double, rediscovers: Bool) -> Int {
         let debounced = Int(took / debounce) + 1
@@ -1769,7 +1774,7 @@ enum TransitionScenario {
             }
             let media = bob.arrivalMedia(since: mark)
             await onceWindow()
-            print("CELL \(cell.testDescription) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) full \(full) ups \(ups) window \(Int(window)) links \(spentAtConfirmation.links) frames \(spentAtConfirmation.frames) attempts \(alice.attemptsCounted(for: hash)) resourceTimeouts \(alice.resourceTransfersTimedOut)")
+            print("CELL \(cell.testDescription) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) outcomes \(alice.outcomes(of: hash).map(Self.name)) media \(media.map(\.testDescription).sorted()) inbox \(bob.inbox.count) requests \(requests) full \(full) ups \(ups) window \(Int(window)) links \(spentAtConfirmation.links) frames \(spentAtConfirmation.frames) attempts \(alice.attemptsCounted(for: hash)) unanswered \(alice.resourcesFailedUnanswered)")
             if TransitionKnownIssues.acceptedAsReference(cell) {
                 // IS-20, ACCEPTED: reference does the same (see `TransitionKnownIssues.is20`). The cell
                 // asserts that behaviour, so a change that departs from it is seen.
