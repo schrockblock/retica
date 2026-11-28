@@ -15,14 +15,24 @@ public struct AnnounceIngest: Equatable, Sendable {
     /// `state.enforceStamps`.
     public var enforceStamp: Bool
     public var receivedAt: Date
+    /// `state.interfaces` and `state.interfaceConnectedAt` at receipt: a stored route on a spawned
+    /// interface it was not learned on (`Transport.restoredRouteUsable`) is not compared against,
+    /// as a load would drop it. Empty (the default): every stored route on a spawned-interface id
+    /// is such a route.
+    public var interfaces: [InterfaceID: InterfaceProfile]
+    public var interfaceConnectedAt: [InterfaceID: Date]
 
     public init(raw: Data, interfaceID: InterfaceID, requiredStampValue: Double,
-                enforceStamp: Bool, receivedAt: Date) {
+                enforceStamp: Bool, receivedAt: Date,
+                interfaces: [InterfaceID: InterfaceProfile] = [:],
+                interfaceConnectedAt: [InterfaceID: Date] = [:]) {
         self.raw = raw
         self.interfaceID = interfaceID
         self.requiredStampValue = requiredStampValue
         self.enforceStamp = enforceStamp
         self.receivedAt = receivedAt
+        self.interfaces = interfaces
+        self.interfaceConnectedAt = interfaceConnectedAt
     }
 
     /// The parts to write for this announce given the stored record, or nil when it is rejected.
@@ -53,7 +63,13 @@ public struct AnnounceIngest: Equatable, Sendable {
             interfaceID: ingest.interfaceID, hops: packet.hops,
             nextHop: packet.transportId ?? packet.destinationHash,
             announceEmitted: Transport.announceEmitted(parsed.randomHash), learnedAt: receivedAt)
-        if Transport.shouldReplace(stored?.learned, with: candidate) {
+        // A stored route a load would drop (IS-30: a spawned interface of an earlier process, or an
+        // id issued again) is not a route, so it does not outrank this one.
+        let storedRoute = stored?.learned.flatMap {
+            Transport.restoredRouteUsable($0, interfaces: ingest.interfaces,
+                                          connectedAt: ingest.interfaceConnectedAt) ? $0 : nil
+        }
+        if Transport.shouldReplace(storedRoute, with: candidate) {
             record.learned = candidate
             if let ratchet = parsed.ratchet, known.ratchet != ratchet {
                 known.ratchet = ratchet

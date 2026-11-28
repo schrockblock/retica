@@ -12,7 +12,7 @@ import ReTiCATransport
 /// equivalent lowercase-hex conversion here rather than importing it across modules.
 public func bleInterfaceID(_ identity: Data) -> InterfaceID {
     let hex = identity.map { String(format: "%02x", $0) }.joined()
-    return InterfaceID("ble:" + hex)
+    return InterfaceID(InterfaceID.blePeerPrefix + hex)
 }
 
 /// A BLE DRIVER: the `BLEInterface` plus the per-peer `InterfaceID → identity`

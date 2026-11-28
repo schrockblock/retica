@@ -739,6 +739,12 @@ public struct Transport {
         /// `Date + TimeInterval` is Double arithmetic and saturates rather than trapping, so there
         /// is no crash to catch — the test is the only guard. A future date would look unexpired
         /// forever; a NaN fails open (`now <= nan` is true). Drop both.
+        ///
+        /// **A row on a spawned interface it was not learned on is dropped, and deleted from the
+        /// store** (`Transport.restoredRouteUsable`, IS-30): an AutoInterface peer, an accepted
+        /// TCP-server connection or a BLE peer session never exists at a launch, and `tcpserver:N`
+        /// is issued again to whoever connects first. Reference drops a path entry whose interface is
+        /// absent at load (RNS 1.6.0 Transport.py:555, :565). The destination's known row is kept.
         case rehydrateLearnedDestinations([Data: LearnedDestination])
         /// Restore `knownDestinations` from a previous session (reference
         /// `Identity.load_known_destinations`, RNS/Identity.py:216-233), so `recall` answers for
@@ -797,8 +803,9 @@ public struct Transport {
         case removeFromWorkingSet(Data)
         /// The store answered a load for `requested`: they join the working set and stop loading, and
         /// the known and learned parts of `records` are restored with the rules of
-        /// `.rehydrateKnownDestinations` and `.rehydrateLearnedDestinations`. In normal mode a record
-        /// for a hash outside the working set is ignored.
+        /// `.rehydrateKnownDestinations` and `.rehydrateLearnedDestinations` (so a route on a spawned
+        /// interface it was not learned on is dropped and deleted from the store). In normal mode a
+        /// record for a hash outside the working set is ignored.
         case destinationsLoaded(requested: Set<Data>, records: [DestinationStore.Record])
         case delegate(Delegate)
 
@@ -1441,6 +1448,19 @@ public struct Transport {
                     .run { [destinationStore] _ in await destinationStore.removePaths(removed) })
             }
 
+            // Rows a restore dropped for their interface (`restoredRouteUsable`) are deleted from the
+            // store, so the next launch does not read them again and an announce ingested meanwhile
+            // (`AnnounceIngest.rows`) is not judged against them. Reference writes its path table
+            // back whole from memory, so an entry it did not load is gone from the file at its next
+            // save (RNS 1.6.0 `save_path_table`, Transport.py:4291, walks the in-memory table at
+            // :4314 and writes the file at :4367; called from `persist_data` :4466 and `exit_handler`
+            // :4708).
+            // They were never in state, so nothing is reported.
+            func removeDroppedRoutes(_ dropped: [DestinationStore.Record]) -> Effect<Action> {
+                guard !dropped.isEmpty else { return .none }
+                return .run { [destinationStore] _ in await destinationStore.removePaths(dropped) }
+            }
+
             // The destinations whose route leaves on `id`: one scan of the path table.
             func routes(on id: InterfaceID, _ state: State) -> [Data] {
                 state.learned.rows(inPieces: 0, count: 256)
@@ -1605,9 +1625,11 @@ public struct Transport {
                 // minute at launch, with the main thread blocked throughout). The local copy is
                 // unique after its first mutation, so the loop is linear. Same pattern below.
                 var learned = state.learned
-                Transport.restoreLearned(destinations, into: &learned, now: date.now)
+                let dropped = Transport.restoreLearned(destinations, into: &learned, now: date.now,
+                                                       interfaces: state.interfaces,
+                                                       connectedAt: state.interfaceConnectedAt)
                 state.learned = learned
-                return .none
+                return removeDroppedRoutes(dropped)
 
             case let .rehydrateKnownDestinations(destinations):
                 // A local table for the same reason as `.rehydrateLearnedDestinations`.
@@ -1741,7 +1763,8 @@ public struct Transport {
                         let ingest = AnnounceIngest(
                             raw: plain, interfaceID: interfaceID,
                             requiredStampValue: state.resolvedDestinationCost(on: interfaceID),
-                            enforceStamp: state.enforceStamps, receivedAt: date.now)
+                            enforceStamp: state.enforceStamps, receivedAt: date.now,
+                            interfaces: state.interfaces, interfaceConnectedAt: state.interfaceConnectedAt)
                         return .run { [destinationStore] _ in await destinationStore.ingest(ingest) }
                     }
                     // Enforcing, an announce below the receiving interface's destination cost
@@ -2825,10 +2848,15 @@ public struct Transport {
                 // Through the restore rules: expired and future-dated rows are dropped, a fresher
                 // live row (an announce heard while the load ran) is never overwritten, and the
                 // ratchet is merged on its own terms.
+                // A route on a spawned interface it was not learned on is dropped, and deleted from
+                // the store (`restoredRouteUsable`, IS-30); the known row stays.
                 let now = date.now
+                var dropped: [DestinationStore.Record] = []
                 if !learnedRows.isEmpty {
                     var learned = state.learned
-                    Transport.restoreLearned(learnedRows, into: &learned, now: now)
+                    dropped = Transport.restoreLearned(learnedRows, into: &learned, now: now,
+                                                       interfaces: state.interfaces,
+                                                       connectedAt: state.interfaceConnectedAt)
                     state.learned = learned
                 }
                 if !knownRows.isEmpty {
@@ -2837,7 +2865,7 @@ public struct Transport {
                                            localDestinations: state.localDestinations, now: now)
                     state.knownDestinations = knownDestinations
                 }
-                return .none
+                return removeDroppedRoutes(dropped)
 
             case .delegate:
                 return .none
@@ -2846,11 +2874,18 @@ public struct Transport {
     }
 
     /// Restore learned rows into `learned`, the rules of `.rehydrateLearnedDestinations`: a row whose
-    /// `learnedAt` is non-finite, in the future or older than `pathExpiry` is dropped, and a restored
-    /// row never replaces a live one learned at least as recently. The caller passes a local copy of
-    /// the table and assigns it back once.
+    /// `learnedAt` is non-finite, in the future or older than `pathExpiry` is dropped, a row whose
+    /// interface is a spawned one it was not learned on (`restoredRouteUsable`) is dropped, and a
+    /// restored row never replaces a live one learned at least as recently. The caller passes a local
+    /// copy of the table and assigns it back once.
+    ///
+    /// Returns the rows dropped for their interface, for the caller to delete from the store
+    /// (`DestinationStore.removePaths`).
     static func restoreLearned(_ destinations: [Data: LearnedDestination],
-                               into learned: inout SplitDictionary<Data, LearnedDestination>, now: Date) {
+                               into learned: inout SplitDictionary<Data, LearnedDestination>, now: Date,
+                               interfaces: [InterfaceID: InterfaceProfile],
+                               connectedAt: [InterfaceID: Date]) -> [DestinationStore.Record] {
+        var dropped: [DestinationStore.Record] = []
         for (hash, candidate) in destinations {
             // Drop non-finite or future-dated timestamps — they would be unexpired forever
             // (future) or fail open (NaN: `now <= nan` evaluates to true). See the action
@@ -2859,10 +2894,49 @@ public struct Transport {
                   candidate.learnedAt <= now,
                   now <= candidate.learnedAt + Transport.pathExpiry
             else { continue }
+            guard restoredRouteUsable(candidate, interfaces: interfaces, connectedAt: connectedAt) else {
+                dropped.append(DestinationStore.Record(hash: hash, learned: candidate))
+                continue
+            }
             // Never overwrite a fresher live entry.
             if let live = learned[hash], live.learnedAt >= candidate.learnedAt { continue }
             learned[hash] = candidate
         }
+        return dropped
+    }
+
+    /// Whether a route read back from storage may be restored, judged by its interface (IS-30).
+    ///
+    /// A route on a SPAWNED interface (an AutoInterface peer, an accepted TCP-server connection, a BLE
+    /// peer session: `InterfaceProfile.spawned`) belongs to that interface's incarnation, and it is
+    /// kept only when that interface is registered now and the route was learned on it since it
+    /// connected (`connectedAt`). Otherwise it is dropped:
+    ///  - not registered (the common case at a launch, before any peer is spawned): the route would
+    ///    look like a path, so nothing asks for one, and a message sent on it goes nowhere;
+    ///  - registered, but the route is older than this connection: the id was issued again to
+    ///    another peer (`tcpserver:1` in a new process), so a message sent on it reaches the wrong
+    ///    peer, and the route, carrying the old peer's newest announce, outranks every copy a hub
+    ///    sends back in answer to a path request (`shouldReplace`).
+    /// A route on any other interface is kept, registered or not: a TCP client or a radio exists from
+    /// the start, even before it connects, and comes back under the same id.
+    ///
+    /// Reference: a transport node loads its path table at start and drops an entry whose receiving
+    /// interface is not in `Transport.interfaces` (RNS 1.6.0 Transport.py:534-581, the check :565 on
+    /// the lookup :555, logged at :581). Spawned interfaces are added only once a peer turns up
+    /// (`Transport.add_interface`, AutoInterface.py:598, TCPInterface.py:650), so at start the entry
+    /// is dropped; configured interfaces are added before. A client (transport disabled) loads no
+    /// path table at all (:534), so this keeps more than such a client does, never less.
+    /// The destination's identity, app data and ratchet are on `KnownDestination`, restored apart
+    /// (reference `Identity.known_destinations`), so dropping the route does not forget the peer.
+    static func restoredRouteUsable(_ route: LearnedDestination,
+                                    interfaces: [InterfaceID: InterfaceProfile],
+                                    connectedAt: [InterfaceID: Date]) -> Bool {
+        if let profile = interfaces[route.interfaceID] {
+            guard profile.spawned else { return true }
+            guard let since = connectedAt[route.interfaceID] else { return false }
+            return route.learnedAt >= since
+        }
+        return !route.interfaceID.namesSpawnedInterface
     }
 
     /// Restore known rows into `known`, the rules of `.rehydrateKnownDestinations` (see its
