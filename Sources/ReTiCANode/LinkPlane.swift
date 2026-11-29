@@ -231,7 +231,8 @@ public struct LinkPlane {
         /// Cancel our outbound Resource `hash` on `linkID` (see `LinkSession.Action.cancelResource`).
         case cancelResource(linkID: Data, hash: Data)
         case identifyOverLink(linkID: Data, identity: Identity)
-        case sendRequestOverLink(linkID: Data, path: String, data: Data)
+        /// `maxResponseSize`: see `LinkSession.Action.sendRequest`.
+        case sendRequestOverLink(linkID: Data, path: String, data: Data, maxResponseSize: Int? = nil)
         case sendResponseOverLink(linkID: Data, requestID: Data, data: Data)
         case sendWithReceiptOverLink(linkID: Data, data: Data, token: Data)
         /// Prove one inbound data packet on `linkID` (reference `RNS.Packet.prove()`).
@@ -622,9 +623,10 @@ public struct LinkPlane {
                 guard let element = state.links.first(where: { $0.linkID == linkID }) else { return .none }
                 return .send(.link(.element(id: element.id, action: .identify(identity))))
 
-            case let .sendRequestOverLink(linkID, path, data):
+            case let .sendRequestOverLink(linkID, path, data, maxResponseSize):
                 guard let element = state.links.first(where: { $0.linkID == linkID }) else { return .none }
-                return .send(.link(.element(id: element.id, action: .sendRequest(path: path, data: data))))
+                return .send(.link(.element(id: element.id, action: .sendRequest(path: path, data: data,
+                                                                                    maxResponseSize: maxResponseSize))))
 
             case let .sendResponseOverLink(linkID, requestID, data):
                 guard let element = state.links.first(where: { $0.linkID == linkID }) else { return .none }

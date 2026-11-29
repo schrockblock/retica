@@ -54,6 +54,45 @@ public struct LinkSession {
     static let requestMDU = 431
     public static let maxEfficientSize = 1_048_575
 
+    /// Reference's segments of `data` (RNS Resource.py:302-324): one while it is at most
+    /// MAX_EFFICIENT_SIZE, else ((count − 1) / MAX_EFFICIENT_SIZE) + 1 of MAX_EFFICIENT_SIZE bytes
+    /// each, the last holding the rest.
+    static func segments(of data: Data) -> [Data] {
+        guard data.count > maxEfficientSize else { return [data] }
+        var segments: [Data] = []
+        var off = data.startIndex
+        while off < data.endIndex {
+            let end = data.index(off, offsetBy: maxEfficientSize, limitedBy: data.endIndex) ?? data.endIndex
+            segments.append(Data(data[off ..< end]))
+            off = end
+        }
+        return segments
+    }
+
+    /// Whether a segment's advertisement could come from a reference sender, so that what a split
+    /// holds in memory is bounded by its `d`. Unsplit advertisements pass. A reference sender sets
+    /// `l` = ((d − 1) // MAX_EFFICIENT_SIZE) + 1 from the whole object's size `d`, which every
+    /// segment repeats (Resource.py:300, :310, :787-797), marks the split iff `l` > 1
+    /// (:207-208, :305, :312) and numbers the segments 1...l (:311). Every advertisement's `t` is at
+    /// most MAX_EFFICIENT_SIZE·3 there (`ResourceAdvertisement.unpack`, Resource.py:1407); for a
+    /// segment that is reference's own bound. Reference checks none of the rest, as it writes the
+    /// segments to a file (Resource.py:202, :725-727); ReTiCA holds them in memory, so a segment
+    /// count no `d` gives (`l` = 2^32 with `d` = 1) is refused instead of accumulated.
+    static func splitIsSound(_ adv: ResourceAdvertisement, _ held: State.SegmentAccumulator?) -> Bool {
+        guard adv.isSplit || adv.totalSegments > 1 else { return true }
+        let mes = UInt64(maxEfficientSize)
+        guard adv.isSplit, adv.totalSegments > 1, adv.dataSize > 0,
+              adv.totalSegments == (adv.dataSize - 1) / mes + 1,
+              adv.segmentIndex >= 1, adv.segmentIndex <= adv.totalSegments,
+              adv.transferSize <= mes * 3
+        else { return false }
+        if let held {
+            guard held.total == adv.totalSegments,
+                  held.dataSize == .max || held.dataSize == adv.dataSize else { return false }
+        }
+        return true
+    }
+
     @ObservableState
     public struct State: Equatable {
         public let id: UUID
@@ -99,8 +138,20 @@ public struct LinkSession {
             public var originalHash: Data
             public var totalDataSize: UInt64
             public var currentTransferID: UUID   // the hosted transfer for the segment in flight
+            /// A split request or response carries its request id into every segment, as
+            /// reference's `__prepare_next_segment` does (RNS Resource.py:787-797).
+            public var requestID: Data? = nil
+            public var isResponse: Bool = false
         }
         public var segmentedSend: SegmentedSend? = nil
+        /// Split requests and responses being sent, one entry per split (a plain split is
+        /// `segmentedSend`). Reference splits every Resource over MAX_EFFICIENT_SIZE, requests and
+        /// responses included (RNS Resource.py:278-312, reached from Link.py:592 and :939).
+        public var segmentedReplies: [SegmentedSend] = []
+        /// The largest response, in bytes of its advertised data size `d`, each pending request
+        /// accepts (reference `RequestReceipt.max_response_size`, RNS Link.py:559-596, checked at
+        /// :1135-1140). A request without one accepts any size.
+        public var responseLimits: [Data: Int] = [:]
         /// Transfers ended by `.cancelResource`. Their `.failed` is not surfaced as
         /// `resourceFailed`: the owner asked for the cancel, so it is not news, and a late report
         /// could otherwise be mistaken for the failure of whatever the owner sends next.
@@ -108,6 +159,11 @@ public struct LinkSession {
         public struct SegmentAccumulator: Equatable, Sendable {
             public var total: UInt64
             public var parts: [UInt64: Data]     // segmentIndex (1-based) -> segment data
+            /// The whole object's advertised size `d`, which every segment repeats (reference
+            /// `total_size`, RNS Resource.py:300). The segments held never add up to more.
+            public var dataSize: UInt64 = .max
+            /// Bytes held in `parts`.
+            public var bytes: Int = 0
         }
         public var incomingSegments: [Data: SegmentAccumulator] = [:]   // keyed by originalHash
         public var pendingDataReceipts: [Data: Data] = [:]              // sentPacketHash(32) → caller token
@@ -252,7 +308,10 @@ public struct LinkSession {
         case keepaliveDeadline
         case inactivityDeadline
         case sendResource(Data)
-        case sendRequest(path: String, data: Data)
+        /// `maxResponseSize`: the largest response accepted, in bytes of its data size (reference
+        /// `Link.request(max_response_size=)`, RNS Link.py:559-596). A larger one is refused at its
+        /// advertisement and the request fails (Link.py:1135-1140). nil: any size.
+        case sendRequest(path: String, data: Data, maxResponseSize: Int? = nil)
         case sendResponse(requestID: Data, data: Data)
         case requestDeadline(Data)
         case sendWithReceipt(data: Data, token: Data)
@@ -416,6 +475,44 @@ public struct LinkSession {
         return .send(.delegate(.transmit(state.interfaceID, raw)))
     }
 
+    /// Host the first segment of an outbound request or response Resource carrying `packed`, and,
+    /// when it is split, record the rest in `segmentedReplies`; returns the transfer to advertise.
+    /// Reference sends each next segment once the previous one is proven, with the request id and
+    /// the response flag carried over (Resource.py:529, :783-797, :807-820).
+    func startReplySend(_ state: inout State, _ packed: Data, requestID: Data, isResponse: Bool,
+                        advertisementTimeout: Duration?) -> UUID {
+        let segments = Self.segments(of: packed)
+        let newID = hostReplySegment(&state, segments[0], index: 1, total: UInt64(segments.count),
+                                     originalHash: nil, totalDataSize: UInt64(packed.count),
+                                     requestID: requestID, isResponse: isResponse,
+                                     advertisementTimeout: advertisementTimeout)
+        if segments.count > 1 {
+            state.segmentedReplies.append(State.SegmentedSend(
+                remaining: Array(segments.dropFirst()), nextIndex: 2, total: UInt64(segments.count),
+                originalHash: state.transfers[id: newID]?.resourceHash ?? Data(),
+                totalDataSize: UInt64(packed.count), currentTransferID: newID,
+                requestID: requestID, isResponse: isResponse))
+        }
+        return newID
+    }
+
+    func hostReplySegment(_ state: inout State, _ data: Data, index: UInt64, total: UInt64,
+                          originalHash: Data?, totalDataSize: UInt64, requestID: Data, isResponse: Bool,
+                          advertisementTimeout: Duration?) -> UUID {
+        let rnd = Data(randomBytes(8))
+        let prefix = Data(rnd[rnd.startIndex ..< rnd.startIndex + 4])
+        let randomHash = Data(rnd[rnd.startIndex + 4 ..< rnd.startIndex + 8])
+        let newID = uuid()
+        state.transfers.append(ResourceTransfer.State(
+            sending: data, linkID: state.linkID, sessionKey: state.sessionKey,
+            interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
+            sdu: Self.resourceSDU, requestID: requestID, isResponse: isResponse,
+            segmentIndex: index, totalSegments: total, originalHash: originalHash,
+            totalDataSize: totalDataSize, rtt: .seconds(state.timingRTT ?? 1),
+            advertisementTimeout: advertisementTimeout, id: newID))
+        return newID
+    }
+
     public var body: some ReducerOf<Self> {
         // LATE CHILD ACTIONS. A transfer can be removed (GC on `.received`/`.concluded`/`.failed`,
         // or reaped on close below) while actions for it are still queued: TCA drains effect
@@ -486,6 +583,7 @@ public struct LinkSession {
             func cancelPending(_ state: inout State) -> Effect<Action> {
                 let cancels = state.pendingRequests.map { Effect<Action>.cancel(id: CancelID.request($0)) }
                 state.pendingRequests.removeAll()
+                state.responseLimits.removeAll()
                 return .merge(cancels + [closeChannel(&state)])
             }
             func linkPacket(_ linkID: Data, _ context: PacketContext, _ payload: Data) -> Data? {
@@ -824,19 +922,43 @@ public struct LinkSession {
                     guard let plain = authDecryptAdvertisement(packet.payload, state.sessionKey),
                           let adv = ResourceAdvertisement.unpack(plain) else { return .none }
                     if state.transfers.contains(where: { $0.resourceHash == adv.hash }) { return .none }
-                    // Over this link's limit: refused, with the RCL reference's `Resource.reject`
-                    // sends (the resource hash, on the link, context RESOURCE_RCL). No transfer is
-                    // created, so a re-sent advertisement is refused again.
-                    if !adv.isRequest, !adv.isResponse, let limit = state.incomingResourceLimit,
-                       limit < 0 || adv.dataSize > UInt64(limit) {
-                        guard let rcl = linkPacket(state.linkID, .resourceReceiverCancel,
-                                                   Link.encrypt(adv.hash, sessionKey: state.sessionKey))
+                    // Refused with the RCL reference's `Resource.reject` sends (the resource hash, on
+                    // the link, context RESOURCE_RCL). No transfer is created, so a re-sent
+                    // advertisement is refused again.
+                    let (refuseOn, refuseKey, refuseVia) = (state.linkID, state.sessionKey, state.interfaceID)
+                    func refuse() -> Effect<Action> {
+                        guard let rcl = linkPacket(refuseOn, .resourceReceiverCancel,
+                                                   Link.encrypt(adv.hash, sessionKey: refuseKey))
                         else { return .none }
-                        return .send(.delegate(.transmit(state.interfaceID, rcl)))
+                        return .send(.delegate(.transmit(refuseVia, rcl)))
                     }
                     // A response-Resource is only ours if its request_id is currently pending.
                     if adv.isResponse {
                         guard let rid = adv.requestID, state.pendingRequests.contains(rid) else { return .none }
+                        // Over the size the request accepts, or an unsound split: refused, and the
+                        // request fails (`response_rejected`, RNS Link.py:1135-1140, :1494-1502).
+                        let overLimit = state.responseLimits[rid].map { $0 < 0 || adv.dataSize > UInt64($0) } ?? false
+                        if overLimit || !LinkSession.splitIsSound(adv, state.incomingSegments[adv.originalHash]) {
+                            state.pendingRequests.remove(rid)
+                            state.responseLimits[rid] = nil
+                            state.incomingSegments[adv.originalHash] = nil
+                            return .merge(refuse(), .cancel(id: CancelID.request(rid)),
+                                          .send(.delegate(.requestFailed(requestID: rid))))
+                        }
+                    } else if !LinkSession.splitIsSound(adv, state.incomingSegments[adv.originalHash]) {
+                        // A request or a plain Resource whose segments could not be a reference
+                        // sender's (`splitIsSound`): refused, and what was held of it dropped.
+                        let held = state.incomingSegments.removeValue(forKey: adv.originalHash) != nil
+                        if held, !adv.isRequest {
+                            return .merge(refuse(), .send(.delegate(.resourceFailed(adv.originalHash, rejected: false))))
+                        }
+                        return refuse()
+                    }
+                    // Over this link's limit: refused. The limit is on `d`, which for a split
+                    // Resource is the whole object's size, so every segment of a large one is.
+                    if !adv.isRequest, !adv.isResponse, let limit = state.incomingResourceLimit,
+                       limit < 0 || adv.dataSize > UInt64(limit) {
+                        return refuse()
                     }
                     let newID = uuid()
                     let transferRTT: Duration = .seconds(state.timingRTT ?? 1)
@@ -913,6 +1035,7 @@ public struct LinkSession {
                     else { return .none }
                     let data = MsgPack.encode(items[1])
                     state.pendingRequests.remove(requestID)
+                    state.responseLimits[requestID] = nil
                     return .merge(.cancel(id: CancelID.request(requestID)),
                                   .send(.delegate(.responseReceived(requestID: requestID, data: data))))
 
@@ -1095,7 +1218,7 @@ public struct LinkSession {
                 else { return .none }
                 return .send(.delegate(.transmit(state.interfaceID, raw)))
 
-            case let .sendRequest(path, data):
+            case let .sendRequest(path, data, maxResponseSize):
                 guard state.status == .active else { return .none }
                 let pathHash = Crypto.truncatedHash(Data(path.utf8))
                 let packed = MsgPack.encode(.array([.double(date.now.timeIntervalSince1970),
@@ -1111,6 +1234,7 @@ public struct LinkSession {
                     let requestID = packet.truncatedHash
                     guard let raw = try? packet.packed() else { return .none }
                     state.pendingRequests.insert(requestID)
+                    if let maxResponseSize { state.responseLimits[requestID] = maxResponseSize }
                     return .merge(
                         .concatenate(.send(.delegate(.requestSent(requestID: requestID, path: path))),
                                      .send(.delegate(.transmit(ifID, raw)))),
@@ -1121,17 +1245,11 @@ public struct LinkSession {
                     // Large request: send as a request-Resource; request_id = truncatedHash(packed blob).
                     let requestID = Crypto.truncatedHash(packed)
                     state.pendingRequests.insert(requestID)
-                    let rnd = Data(randomBytes(8))
-                    let prefix = Data(rnd[rnd.startIndex ..< rnd.startIndex + 4])
-                    let randomHash = Data(rnd[rnd.startIndex + 4 ..< rnd.startIndex + 8])
-                    let newID = uuid()
-                    state.transfers.append(ResourceTransfer.State(
-                        sending: packed, linkID: state.linkID, sessionKey: state.sessionKey,
-                        interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
-                        sdu: Self.resourceSDU, requestID: requestID, isResponse: false,
-                        rtt: .seconds(state.timingRTT ?? 1),
-                        // The request's timeout is the advertisement's too (Link.py:592, Resource.py:386).
-                        advertisementTimeout: .seconds(timeout), id: newID))
+                    if let maxResponseSize { state.responseLimits[requestID] = maxResponseSize }
+                    // The request's timeout is the advertisement's too (Link.py:592, Resource.py:386).
+                    // Over MAX_EFFICIENT_SIZE it goes in segments, as every reference Resource does.
+                    let newID = startReplySend(&state, packed, requestID: requestID, isResponse: false,
+                                               advertisementTimeout: .seconds(timeout))
                     return .merge(
                         .concatenate(.send(.delegate(.requestSent(requestID: requestID, path: path))),
                                      .send(.transfer(.element(id: newID, action: .advertise)))),
@@ -1149,15 +1267,12 @@ public struct LinkSession {
                     else { return .none }
                     return .send(.delegate(.transmit(state.interfaceID, raw)))
                 } else {
-                    let rnd = Data(randomBytes(8))
-                    let prefix = Data(rnd[rnd.startIndex ..< rnd.startIndex + 4])
-                    let randomHash = Data(rnd[rnd.startIndex + 4 ..< rnd.startIndex + 8])
-                    let newID = uuid()
-                    state.transfers.append(ResourceTransfer.State(
-                        sending: packed, linkID: state.linkID, sessionKey: state.sessionKey,
-                        interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
-                        sdu: Self.resourceSDU, requestID: requestID, isResponse: true,
-                        rtt: .seconds(state.timingRTT ?? 1), id: newID))
+                    // Over the link MDU a Resource (Link.py:936-939), in segments over
+                    // MAX_EFFICIENT_SIZE (Resource.py:278-312): a reference requester refuses an
+                    // unsplit advertisement whose `t` is over MAX_EFFICIENT_SIZE·3 (Resource.py:1407)
+                    // and tears the link down on it (Link.py:1164-1166).
+                    let newID = startReplySend(&state, packed, requestID: requestID, isResponse: true,
+                                               advertisementTimeout: nil)
                     return .send(.transfer(.element(id: newID, action: .advertise)))
                 }
 
@@ -1219,6 +1334,7 @@ public struct LinkSession {
             case let .requestDeadline(requestID):
                 guard state.pendingRequests.contains(requestID) else { return .none }
                 state.pendingRequests.remove(requestID)
+                state.responseLimits[requestID] = nil
                 return .send(.delegate(.requestFailed(requestID: requestID)))
 
             case let .sendWithReceipt(data, token):
@@ -1315,39 +1431,79 @@ public struct LinkSession {
                     state.lastResourceEIFR = done.eifr
                 }
                 state.transfers.remove(id: elementID)          // GC the completed receiver
+                // A split Resource is put back together BEFORE it is dispatched, whatever it is: a
+                // request or a response is split like any other (Resource.py:278-312, :787-797),
+                // and reference hands its callback the whole only after the last segment
+                // (Resource.py:742-757, the request and response callbacks at Link.py:972-999).
+                var whole = payload
+                if adv?.isSplit == true, let a = adv {
+                    var acc = state.incomingSegments[a.originalHash]
+                        ?? State.SegmentAccumulator(total: a.totalSegments, parts: [:], dataSize: a.dataSize)
+                    if acc.parts[a.segmentIndex] == nil {
+                        // A segment is at most MAX_EFFICIENT_SIZE, and the segments never add up to
+                        // more than the `d` they all advertised (`splitIsSound`).
+                        guard payload.count <= Self.maxEfficientSize,
+                              acc.dataSize == .max || UInt64(acc.bytes + payload.count) <= acc.dataSize
+                        else {
+                            state.incomingSegments[a.originalHash] = nil
+                            if a.isResponse, let rid = a.requestID, state.pendingRequests.remove(rid) != nil {
+                                state.responseLimits[rid] = nil
+                                return .merge(.cancel(id: CancelID.request(rid)),
+                                              .send(.delegate(.requestFailed(requestID: rid))))
+                            }
+                            if a.isRequest { return .none }
+                            return .send(.delegate(.resourceFailed(a.originalHash, rejected: false)))
+                        }
+                        acc.parts[a.segmentIndex] = payload
+                        acc.bytes += payload.count
+                    }
+                    guard UInt64(acc.parts.count) == acc.total else {
+                        state.incomingSegments[a.originalHash] = acc
+                        return .none    // wait for the next segment
+                    }
+                    // All segments in → concatenate in index order (1..total) → dispatch once.
+                    state.incomingSegments[a.originalHash] = nil
+                    whole = Data()
+                    for i in 1...acc.total { whole.append(acc.parts[i] ?? Data()) }
+                }
                 if adv?.isRequest == true {
-                    guard case let .array(items)? = MsgPack.decodeValue(payload), items.count == 3,
+                    guard case let .array(items)? = MsgPack.decodeValue(whole), items.count == 3,
                           case let .bin(pathHash) = items[1] else { return .none }
                     let data = MsgPack.encode(items[2])
-                    return .send(.delegate(.requestReceived(requestID: Crypto.truncatedHash(payload),
+                    return .send(.delegate(.requestReceived(requestID: Crypto.truncatedHash(whole),
                                                             pathHash: pathHash, data: data)))
                 } else if adv?.isResponse == true {
-                    guard case let .array(items)? = MsgPack.decodeValue(payload), items.count == 2,
+                    guard case let .array(items)? = MsgPack.decodeValue(whole), items.count == 2,
                           case let .bin(rid) = items[0],
                           state.pendingRequests.contains(rid) else { return .none }
                     let data = MsgPack.encode(items[1])
                     state.pendingRequests.remove(rid)
+                    state.responseLimits[rid] = nil
                     return .merge(.cancel(id: CancelID.request(rid)),
                                   .send(.delegate(.responseReceived(requestID: rid, data: data))))
                 }
-                if adv?.isSplit == true, let a = adv {
-                    var acc = state.incomingSegments[a.originalHash] ?? State.SegmentAccumulator(total: a.totalSegments, parts: [:])
-                    acc.parts[a.segmentIndex] = payload
-                    if UInt64(acc.parts.count) == acc.total {
-                        // All segments in → concatenate in index order (1..total) → surface once.
-                        state.incomingSegments[a.originalHash] = nil
-                        var whole = Data()
-                        for i in 1...acc.total { whole.append(acc.parts[i] ?? Data()) }
-                        return .send(.delegate(.resourceReceived(whole)))
-                    }
-                    state.incomingSegments[a.originalHash] = acc
-                    return .none    // wait for the next segment
-                }
-                return .send(.delegate(.resourceReceived(payload)))
+                return .send(.delegate(.resourceReceived(whole)))
             case let .transfer(.element(elementID, .delegate(.concluded))):
                 let adv = state.transfers[id: elementID]?.advertisement
                 let hash = state.transfers[id: elementID]?.resourceHash
                 state.transfers.remove(id: elementID)
+                // A split request or response: its next segment goes once this one is proven.
+                if let at = state.segmentedReplies.firstIndex(where: { $0.currentTransferID == elementID }) {
+                    var send = state.segmentedReplies[at]
+                    guard !send.remaining.isEmpty, let requestID = send.requestID else {
+                        state.segmentedReplies.remove(at: at)
+                        return .none
+                    }
+                    let nextData = send.remaining.removeFirst()
+                    let nextID = hostReplySegment(&state, nextData, index: send.nextIndex, total: send.total,
+                                                  originalHash: send.originalHash,
+                                                  totalDataSize: send.totalDataSize, requestID: requestID,
+                                                  isResponse: send.isResponse, advertisementTimeout: nil)
+                    send.nextIndex += 1
+                    send.currentTransferID = nextID
+                    state.segmentedReplies[at] = send
+                    return .send(.transfer(.element(id: nextID, action: .advertise)))
+                }
                 if adv?.isRequest == true || adv?.isResponse == true { return .none }   // internal req/resp delivery
                 // Segmented send in progress on this element?
                 if var send = state.segmentedSend, send.currentTransferID == elementID {
@@ -1380,8 +1536,15 @@ public struct LinkSession {
                 state.transfers.remove(id: elementID)
                 // Ended by `.cancelResource`: the owner asked for it.
                 if state.cancelledTransferIDs.remove(elementID) != nil { return .none }
+                // A split request or response stops with any segment's failure (reference's next
+                // segment is prepared only from a proven one, Resource.py:807-820).
+                state.segmentedReplies.removeAll { $0.currentTransferID == elementID }
+                if let a = t?.advertisement, a.isSplit, t?.role == .receiver {
+                    state.incomingSegments[a.originalHash] = nil
+                }
                 if let rid = t?.advertisement?.requestID, state.pendingRequests.contains(rid) {
                     state.pendingRequests.remove(rid)
+                    state.responseLimits[rid] = nil
                     return .merge(.cancel(id: CancelID.request(rid)),
                                   .send(.delegate(.requestFailed(requestID: rid))))
                 }
@@ -1416,6 +1579,7 @@ public struct LinkSession {
             else { return .none }
             state.transfers.removeAll()
             state.cancelledTransferIDs.removeAll()
+            state.segmentedReplies.removeAll()
             return .none
         }
     }

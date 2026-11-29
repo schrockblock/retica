@@ -213,7 +213,7 @@ import ComposableArchitecture
     identifyBeforeRequest = sawIdentify && !sawRequest
 
     await store.receive { action in
-        if case let .endpoint(.sendRequestOverLink(lid, path, _)) = action, lid == linkID, path == "/get" {
+        if case let .endpoint(.sendRequestOverLink(lid, path, _, _)) = action, lid == linkID, path == "/get" {
             sawRequest = true
             return true
         }
@@ -276,7 +276,7 @@ import ComposableArchitecture
     let expectedPurgeData = MsgPack.encode(.array([.null, .array([.bin(tid)])]))
     var gotPurge = false
     await store.receive { action in
-        if case let .endpoint(.sendRequestOverLink(lid, path, data)) = action,
+        if case let .endpoint(.sendRequestOverLink(lid, path, data, _)) = action,
            lid == linkID, path == "/get", data == expectedPurgeData {
             gotPurge = true
             return true
@@ -315,7 +315,7 @@ import ComposableArchitecture
                                           .uint(1000)]))
     var gotFetch = false
     await store.receive { action in
-        if case let .endpoint(.sendRequestOverLink(lid, path, data)) = action,
+        if case let .endpoint(.sendRequestOverLink(lid, path, data, _)) = action,
            lid == linkID, path == "/get", data == expected {
             gotFetch = true
             return true
@@ -327,7 +327,8 @@ import ComposableArchitecture
     #expect(LXMFNode.deliveryTransferLimitKB == 1000 && store.state.deliveryTransferLimitKB == 1000)
 }
 
-/// The phase-2 `/get` carries the node's configured delivery limit, not a constant.
+/// The phase-2 `/get` carries the node's configured delivery limit, not a constant, and accepts a
+/// response of at most that limit in bytes (a node's answer is never larger, LXMRouter.py:1750-1768).
 @MainActor @Test func syncPhase2FetchCarriesTheConfiguredDeliveryLimit() async {
     let linkID = Data(repeating: 0xCD, count: 16)
     var state = LXMFNode.State(identity: Identity(),
@@ -342,5 +343,6 @@ import ComposableArchitecture
     store.exhaustivity = .off
     await store.send(.router(.delegate(.requestMessages(linkID: linkID, wants: [], haves: []))))
     let expected = MsgPack.encode(.array([.array([]), .array([]), .uint(70)]))
-    await store.receive(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get", data: expected)))
+    await store.receive(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get", data: expected,
+                                                       maxResponseSize: 70_000)))
 }

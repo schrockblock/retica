@@ -84,7 +84,7 @@ private func offeredIds(cost: Double, flexibility: Double) async -> [Data] {
     await store.send(.endpoint(.delegate(.linkEstablished(linkID: peerLinkID, destinationHash: peerDest))))
     let got = LockIsolated<[Data]?>(nil)
     await store.receive({ action in
-        if case let .endpoint(.sendRequestOverLink(lid, path, data)) = action, lid == peerLinkID, path == "/offer",
+        if case let .endpoint(.sendRequestOverLink(lid, path, data, _)) = action, lid == peerLinkID, path == "/offer",
            case let .array(items)? = MsgPack.decodeValue(data), items.count >= 2 {
             got.setValue(PNNodeOfferTestSupport.ids(items[1]))
             return true

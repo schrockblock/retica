@@ -214,7 +214,8 @@ public struct TransportEndpoint {
         case sendResourceOverLink(linkID: Data, data: Data)
         case cancelResource(linkID: Data, hash: Data)
         case identifyOverLink(linkID: Data, identity: Identity)
-        case sendRequestOverLink(linkID: Data, path: String, data: Data)
+        /// `maxResponseSize`: see `LinkSession.Action.sendRequest`.
+        case sendRequestOverLink(linkID: Data, path: String, data: Data, maxResponseSize: Int? = nil)
         case sendResponseOverLink(linkID: Data, requestID: Data, data: Data)
         case sendWithReceiptOverLink(linkID: Data, data: Data, token: Data)
         case provePacketOverLink(linkID: Data, packetHash: Data)
@@ -1024,8 +1025,8 @@ extension TransportEndpoint.Action.AllCasePaths {
                     return .cancelResource(linkID: linkID, hash: hash)
                 case let .identifyOverLink(linkID, identity):
                     return .identifyOverLink(linkID: linkID, identity: identity)
-                case let .sendRequestOverLink(linkID, path, data):
-                    return .sendRequestOverLink(linkID: linkID, path: path, data: data)
+                case let .sendRequestOverLink(linkID, path, data, maxResponseSize):
+                    return .sendRequestOverLink(linkID: linkID, path: path, data: data, maxResponseSize: maxResponseSize)
                 case let .sendResponseOverLink(linkID, requestID, data):
                     return .sendResponseOverLink(linkID: linkID, requestID: requestID, data: data)
                 case let .sendWithReceiptOverLink(linkID, data, token):
@@ -1069,8 +1070,8 @@ extension TransportEndpoint.Action.AllCasePaths {
                     return .cancelResource(linkID: linkID, hash: hash)
                 case let .identifyOverLink(linkID, identity):
                     return .identifyOverLink(linkID: linkID, identity: identity)
-                case let .sendRequestOverLink(linkID, path, data):
-                    return .sendRequestOverLink(linkID: linkID, path: path, data: data)
+                case let .sendRequestOverLink(linkID, path, data, maxResponseSize):
+                    return .sendRequestOverLink(linkID: linkID, path: path, data: data, maxResponseSize: maxResponseSize)
                 case let .sendResponseOverLink(linkID, requestID, data):
                     return .sendResponseOverLink(linkID: linkID, requestID: requestID, data: data)
                 case let .sendWithReceiptOverLink(linkID, data, token):

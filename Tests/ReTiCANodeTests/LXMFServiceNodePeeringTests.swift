@@ -39,7 +39,7 @@ private struct Recorded: Reducer {
             case let .client(.endpoint(.openLink(dest))): out = .plainOpen(dest)
             case let .client(.endpoint(.requestPath(dest))): out = .requestPath(dest)
             case let .client(.endpoint(.identifyOverLink(link, _))): out = .identify(link)
-            case let .client(.endpoint(.sendRequestOverLink(link, path, data))): out = .request(link: link, path: path, data: data)
+            case let .client(.endpoint(.sendRequestOverLink(link, path, data, _))): out = .request(link: link, path: path, data: data)
             case let .client(.endpoint(.sendResourceOverLink(link, data))): out = .resource(link: link, data: data)
             case let .client(.endpoint(.closeLink(link))): out = .closeLink(link)
             case let .client(.endpoint(.announce(dest, _))): out = .announce(dest)

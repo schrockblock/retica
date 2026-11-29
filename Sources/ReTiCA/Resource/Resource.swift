@@ -14,15 +14,15 @@ public enum Resource {
     public static let autoCompressMaxSize = 64 * 1024 * 1024
     /// Ceiling on an advertisement's declared transfer size (`t`).
     ///
-    /// Reference rejects `t > MAX_EFFICIENT_SIZE*3` (RNS/Resource.py:1366). It can afford that
+    /// Reference rejects `t > MAX_EFFICIENT_SIZE*3` (RNS 1.6.0 Resource.py:1407). It can afford that
     /// tight a bound ONLY because `Resource.__init__` splits EVERY resource at MAX_EFFICIENT_SIZE
-    /// (RNS/Resource.py:274-310, reached from Link.py:506/846/852), so no reference advertisement
-    /// ever legitimately exceeds it. ReTiCA does not split requests or responses:
-    /// `LinkSession.sendRequest`/`sendResponse` hand the whole payload to ONE `ResourceTransfer`
-    /// (only `sendResource` segments). A propagation-node mailbox download is therefore served as a
-    /// single un-split resource whose `t` is the whole mailbox — up to
-    /// `LXMFServiceNode.State.defaultStorageLimitBytes` (32 MiB) — so importing reference's number
-    /// made our own receiver reject our own sender.
+    /// (Resource.py:278-312, reached from Link.py:592 and :939 for requests and responses), so no
+    /// reference advertisement ever legitimately exceeds it. ReTiCA's sender now splits requests and
+    /// responses too (`LinkSession.startReplySend`, IS-31), and a split segment is held to
+    /// reference's bound (`LinkSession.splitIsSound`). An UNSPLIT advertisement keeps this looser
+    /// bound, because a ReTiCA node from before IS-31 served a mailbox download as ONE un-split
+    /// resource whose `t` was the whole mailbox (up to the client's stated limit), and a client must
+    /// still collect from it.
     ///
     /// The base is corrected rather than the shape: reference bounds `t` at (largest legitimate
     /// single-resource payload) * 3, with the *3 covering encryption/compression expansion. For us
@@ -35,8 +35,7 @@ public enum Resource {
     /// `autoCompressMaxSize` on the non-split branch, and `Bzip2.decompress` carries its own
     /// `expectedSize` ceiling. This stays a sanity bound, not the load-bearing defence.
     ///
-    /// The reference-faithful fix is to split requests/responses like `sendResource` already does;
-    /// that is a planned task, and when it lands this can return to `maxEfficientSize * 3`.
+    /// It can return to `maxEfficientSize * 3` once no node from before IS-31 is left to serve.
     public static let maxAdvertisedTransferSize = autoCompressMaxSize * 3
 
     /// Resource hash: `full_hash(data ‖ r)` over the original (pre-encryption) data.

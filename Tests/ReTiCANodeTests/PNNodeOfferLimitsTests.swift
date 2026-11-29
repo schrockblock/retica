@@ -72,7 +72,7 @@ private func sync(_ store: TestStore<PNNode.State, PNNode.Action>, linkID: Data)
     let got = LockIsolated<[Data]?>(nil)
     if store.state.offerLinks[linkID] != nil {
         await store.receive({ action in
-            if case let .endpoint(.sendRequestOverLink(lid, path, data)) = action, lid == linkID, path == "/offer",
+            if case let .endpoint(.sendRequestOverLink(lid, path, data, _)) = action, lid == linkID, path == "/offer",
                case let .array(items)? = MsgPack.decodeValue(data), items.count >= 2 {
                 got.setValue(PNNodeOfferTestSupport.ids(items[1]))
                 return true
