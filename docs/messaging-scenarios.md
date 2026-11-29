@@ -156,7 +156,7 @@ The scenario suites above carry no `withKnownIssue`: every defect they found is 
 fixed in the library, and the library's interface switching suite carries no known issue either;
 the app's suite (other repository) dropped its 28 IS-1 wrappers in app `b3b8d17`, built against
 the library's fix (section "Interface switching" below). The findings of the two matrices (IS-10 to
-IS-30) are in "Findings IS-10 to IS-30" below. What is left in the suites above are documented limits, each asserted as it behaves by the test named, so a change in that
+IS-30) and of the final reviews (IS-31, IS-32) are in "Findings IS-10 to IS-32" below. What is left in the suites above are documented limits, each asserted as it behaves by the test named, so a change in that
 behaviour fails the test.
 
 | Documented limit | Test |
@@ -495,8 +495,9 @@ two matrices are the family (testing philosophy rule 4). Each matrix file's head
 table, one pointer per cell (`run`, `run:NODE` or `n/a:<reason>`), generated from the parameter
 lists and checked against them by `theHeaderTableIsTheMatrix`. The counts below are tallied from
 those tables at library `7f53e86` and app `aafdbf8`, and match each header's own totals line.
-The last full runs were green with no known issue: library `7193460` (28 of 28 suites; `7f53e86`
-changed only the quiet's header and its determinism test), app `13a5bf6` (s33-run1, against the
+The last full runs were green with no known issue: library `e57289b` (the final fix wave, IS-31 and
+IS-32 included: 28 of 28 suites in 33.4 min, 4706 CELL lines, 0 different from Task 11e's run A),
+app `13a5bf6` (s33-run1, against the
 library snapshot at `fe4386c`; the app's later commits add size cells, harness readers and a printed
 counter). Neither matrix has an open known issue: the library's generated table,
 `InterfaceTransitionKnownIssues.swift`, is empty since Task 11c (`e8e3d77`), and the app's IS-30
@@ -692,7 +693,8 @@ compressed hashmap + 25 off + 8 asleep + 19 radio; app 83 cells (Task 9 app fix 
 | reference delivery limit (IS-10) | a recipient refuses an advertisement whose uncompressed data size exceeds `deliveryTransferLimitKB × 1000` (LinkSession.swift:830-831; set at LXMFNode.swift:336 from LXMFNode.swift:767, 1000 KB); reference LXMRouter.py:2313-2320, sender REJECTED LXMessage.py:621-624 | 1,000,000 / 1,000,001; + stamp 999,966 / 999,967; at a configured 70 KB 70,000 / 70,001 (lib) | lib 3 online topologies; app: a reference app (a library `LXMFNode` at its defaults) on the hub; between ReTiCAMsgr phones both sides are delivered (S15) | compressible; incompressible at 70 KB | Resource / REJECTED at the first advertisement, 0 parts, never shown |
 | multi-segment | one segment while data ≤ `LinkSession.maxEfficientSize` 1,048,575 (LinkSession.swift:55) | 1,048,575 / 1,048,576; off 1,048,431 / 1,048,432 (containers 1,048,560 / 1,048,576) | lib 3 online (refused by bob's 1 MB limit, the advertisement asserted) and off; app hub, LAN, listener (delivered) and off | compressible | 1 / 2 segments |
 | PN per-transfer limit (IS-11) | `defaultPropagationTransferLimitKB` 256 (LXMFPropagation.swift:121); reference applies it only between peered nodes (LXMPeer.py:364-381) | lib packed 256,000 / 256,001 (+ stamp); app containers 256,000 / 256,016 (packed 255,871 / 255,872) | off | incompressible (lib), compressible (app) | both stored and collected (Resource 552 or 553 parts, 7 HMU) |
-| client pull cap (IS-12) | the node serves while 24 + Σ(stored + 16) ≤ the cap, the stored entry counted with its stamp (PropagationNode.swift:96-105); reference LXMRouter.py:1757-1768 | lib at bob's 70 KB: 69,839 / 69,840 (also 69,871 / 69,872); app at bob's 1000 KB: 999,839 / 999,840 | off, explicit (lib); off (app) | compressible | collected / kept by the node; with the app's own 65,536 KB both are collected |
+| client pull cap (IS-12) | the node serves while 24 + Σ(stored + 16) ≤ the cap, the stored entry counted with its stamp (PropagationNode.swift:96-105); reference LXMRouter.py:1757-1768 | lib at bob's 70 KB: 69,839 / 69,840 (also 69,871 / 69,872); app at bob's 1000 KB: 999,839 / 999,840 | off, explicit (lib); off (app) | compressible | collected / kept by the node; with the app's own 65,536 KB this single-message pair is collected. The cap counts EVERY message in one response, so several waiting messages reach it (n/a below) |
+| split response (IS-31) | a node answers a `/get` with every wanted message that fits the cap in ONE response (LXMRouter.py:1743-1768), sent as a Resource over the MDU and split over `MAX_EFFICIENT_SIZE` 1,048,575 B (Link.py:933-939; Resource.py:117, :278-312); the response's `d` = 20 + Σ(bin header + stored − 32) | `d` 1,048,575 / 1,048,576 exactly (one message of packed 1,047,776 or 1,047,728 and three small ones), and a bundle of 2 × 800 KB (`d` 1,600,222) | off, explicit, through the relay, bob at 65,536 KB (lib `SplitResponseScenarioTests`) | compressible | 1 / 2 / 2 response segments, all collected once; one link to the node, no part sent twice |
 | PN per-sync limit (IS-14) | a node refuses an upload over `effectivePropagationSyncLimitKB` (LXMFServiceNode.swift:144, :151; default 10,240 KB, LXMFPropagation.swift:134); refused at LinkSession.swift:830-831; reference LXMRouter.py:2555-2559 | at node limits 64 / 70 KB: 69,871 / 69,872 (containers 70,000 / 70,016); app also the default's refused side, 10,239,872 | off, explicit and fallback | compressible | stored and collected / refused at the advertisement, retried, failed (2-5 links and advertisements, 0 parts) |
 | app delivery limit (S15) | `AppDeliveryLimit.kilobytes` 65,536 (PendingAttachment.swift:62-63), set at AppFeature.swift:721 | 65,536,000 / 65,536,001 | app: hub, LAN, listener | compressible | Resource 63 parts, 63 segments / refused at the first advertisement |
 | push | one DATA packet can be pushed; a Resource needs a link | 399 / 400; + stamp 365 / 366 (lib) | asleep (lib `PushHubModel`; app the hub's dormant interface) | compressible / text | pushed and shown from the push / not pushed, from the node |
@@ -722,8 +724,13 @@ The n/a cells, each with its reason (the full lists are in the two headers):
 - The pull cap at its default 1000 KB (library): the same edge runs at 70 KB; the 1 MB cells took
   73-137 s each. The app runs it at 1000 KB.
 - The app's 64 MB limit and the reference delivery limit off: the node refuses anything over its
-  per-sync limit first. The pull cap at the app's 65,536 KB: unreachable through the node for the
-  same reason.
+  per-sync limit first. The pull cap at the app's 65,536 KB, by contrast, IS reachable: it counts
+  every message in one response (PropagationNode.swift:96-107; LXMRouter.py:1750-1768), so seven
+  waiting messages of 10,240 KB exceed it (an earlier version of this list called it unreachable,
+  wrongly; app final review F-7). Not run as a cell: one 10 MB upload alone takes about 17 minutes
+  in the library harness (the per-sync row above), so a 64 MB mailbox is n/a for time. The
+  cumulative count is the code the 70 KB pair runs, and a response over 1 MiB, which any mailbox
+  near the cap is, is IS-31's cells.
 - Stamped phone-to-phone rows (app): no ReTiCAMsgr recipient demands a stamp (AppFeature.swift:1984,
   :3563).
 - Push batching in the app: AppWorld hands every waiting push over at once; the library tier models
@@ -749,13 +756,14 @@ blocking; the message packs about 125 B more than the file, so a file of exactly
 note and is still refused by a reference app. A 64 MB transfer was never run on an iPhone's memory
 (see the gaps).
 
-## Findings IS-10 to IS-30
+## Findings IS-10 to IS-32
 
 Found by the two matrices (stale-route plan Tasks 8 and 9, both tiers) and fixed in Tasks 11a to
 11d. Reference is RNS 1.6.0 and LXMF 1.3.0 (`rns-latest`); "read" means its code was read, not run.
 Line numbers are at library `7f53e86` (files marked "app" at app `fec7394`) unless a commit is
-named. IS-15 to IS-19, IS-28 and IS-29 were never assigned; IS-31 was considered and not needed
-(ruling S31).
+named. IS-15 to IS-19, IS-28 and IS-29 were never assigned. Ruling S31 considered an IS-31 for the
+app's listener redial and found it not needed; the IS-31 and IS-32 below are the final reviews'
+findings (app F-1 and F-5, library F-1; rulings S37 and S38), fixed in the final fix wave.
 
 | ID | Mechanism | Reference | Status | Pinned by |
 |---|---|---|---|---|
@@ -773,6 +781,9 @@ named. IS-15 to IS-19, IS-28 and IS-29 were never assigned; IS-31 was considered
 | IS-26 | after flapping on LongFast, alice's link to bob is half-open: her LRRTT went out while he was off, so his side never activated; her advertisement is resent every 6·rtt + 1 = 49.5 s into it until the Resource fails after five sends, then LXMF tears the link down and a new link delivers (488 s) | the same, read: a responder link before its LRRTT stays ACCEPT_NONE (Link.py:250, :1152), and LongFast's stale time is 720 s there too | reference-equal, accepted; owner decision raised (below) | 4 cells `meshtastic(longFast) → {uplink, ble, rnode, meshCore} flapping online 2000`, bound with reference's schedule (`halfOpenAdvertisement`, `is26Schedule`, 247.4 s; confirmed at 488 s against 715 s); one is a tie cell (488 s or 88 s by order) |
 | IS-27 | candidate, never run: the rtt floor uses the FIRST hop's bitrate (`interfaceBitrate`), so a path whose radio is a later hop (TCP to a transport node that relays over LongFast) is not floored, and its timers sit near their minimums as IS-21 and IS-25 did | not checked: reference measures its rtt end to end (Link.py:504), so it would include the relay's radio delay (inferred, not read for this case) | candidate | none: no cell has a radio behind a relay (multi-hop gap) |
 | IS-30 | after a kill (the harness's stand-in for a crash or power loss) or ANY ordinary Mac quit (which never stops the endpoint, app AppDelegate.swift:143-149, AppFeature.swift:1843-1851), the relaunched app restored routes on spawned interfaces of the earlier process (`.destinationsLoaded`, Transport.swift:2804-2840 at `9fea132`, no interface check). The orphan resend used them: a tiny orphan was 15 to 23 s late against a 4 to 9 s bound; with `tcpserver:1` reissued to another peer, the orphan was handed to Carol; toward the hub the 431 B and 2000 B orphans with Carol first ended Not sent | loads the path table only with transport enabled and drops an entry whose interface is absent (Transport.py:534-581, :555, :565, :581); persisting skips inactive interfaces (:4332), read | fixed, `842a968` (`Transport.restoredRouteUsable`, Transport.swift:2940) and `9c2200c` (judged at the store's 1 ms precision, :2957); app wrappings removed `0ef68bd`. Reproduced in the harness only (AppWorld's kill and quit), not on a device | library `RestoredSpawnedRouteTests`, `RelaunchRestoredRouteScenarioTests`; app matrix rows `orphanKilled{Before,After}Flush`, `orphanKilledReusedConn`, `orphanKilledCarolFirst`, `orphanQuit{Before,After}Flush` (the S26 fix as a mutation of the old code left exactly the 83 wrappings unrecorded) |
+
+| IS-31 | a `/get` response over 1 MiB was dropped: `LinkSession` dispatched a request or response Resource BEFORE its split accumulator (LinkSession.swift:1324-1345 at `d895c65`), so each segment, a fragment of the msgpack array, failed to decode and was dropped; the request timer was already cancelled at the first advertisement, so nothing failed either, and the next sync asked again. Since the app pulls at 65,536 KB (S15), more than about 1 MB waiting on a REFERENCE node meant nothing arrived. ReTiCA's own sender never split a request or response, so ReTiCA to ReTiCA was unaffected and no cell saw it. Fixed: the sender splits requests and responses as reference (`LinkSession.startReplySend`), and the receiver reassembles a split Resource before it dispatches it as a request, a response or a plain Resource. A split advertisement is held to what a reference sender makes (`splitIsSound`: `l` = ((d − 1) // 1,048,575) + 1, 1 ≤ `i` ≤ `l`, the split flag iff `l` > 1, `t` ≤ 3 × 1,048,575, and later segments repeat the first's `d` and `l`), the held segments never exceed `d`, and a response over the size its request accepts (`maxResponseSize`, which LXMF's `/get` sets to its own limit) is refused at its advertisement and the request fails (app F-5: a peer could otherwise advertise `d` = 1, `l` = 2^32) | splits every Resource over MAX_EFFICIENT_SIZE, requests and responses included, carrying the request id and the response flag (Resource.py:117, :278-312, :787-797; Link.py:592, :939); hands the callback the whole after the last segment (Resource.py:742-757; Link.py:972-999); refuses an unsplit advertisement whose `t` is over 3,145,725 and tears the link down (Resource.py:1407, Link.py:1164-1166); refuses a response over `max_response_size` (Link.py:1135-1140), which its LXMF client does not set (LXMRouter.py:1808-1813); writes segments to a file, so it bounds none of `l`, `i` or their sum (Resource.py:202, :725-727). Read, not run against a live lxmd | fixed, `8a52ce6` (LinkSession.swift) | `SplitResponseScenarioTests` (`d` 1,048,575 / 1,048,576 / 1,600,222: before the fix "0 of 4" and "0 of 2" messages arrived, the unsplit side passed); unit `LinkSessionSplitRequestResponseTests` (two real sessions: responses at MAX and MAX + 1, the reviewer's 2 × 800 KB probe, a split request, the response limit at and over), `LinkSessionHostileSplitTests` (9 advertisements, a disagreeing later segment, segments over `d`, an unsound response) |
+| IS-32 | a direct message into a half-open delivery link (the recipient's app restarted, so no proof comes back) FAILED at about 50 s on every fast medium: `LXMFNode` tore the link down only on the LATEST send's lost proof (LXMFNode.swift:2539-2549 at `d895c65`), and the router's resend (10 s) always came before the receipt's timeout (6·rtt + 11.25 s), so the teardown never fired; all five sends went into the dead link. Also on RNode and Meshtastic ShortTurbo; MeshCore and LongFast were not affected (their stretched retry wait is longer than the receipt). Fixed: any send's lost proof tears down the link it went out on, while the message is unconfirmed | the receipt times out at max(rtt·6, 5 ms) (Packet.py:430, Link.py:81-82) and tears the link down (`__link_packet_timed_out`, LXMessage.py:638-643); the next pass opens a new link (LXMRouter.py:3190-3207, :3211-3226); it never has two sends of one message outstanding (:3177-3181) | fixed, `c874ce5` (LXMFNode.swift, `.packetDeliveryFailed`) | `HalfOpenDeliveryLinkScenarioTests` on 9 media (before: FAILED at 50 s after 5 sends on 7; after: confirmed at 20 to 33 s with one new link on those, 47 s and 100 s on MeshCore and LongFast as before); unit `LXMFNodeDirectReceiptTests.anEarlierSendsLostProofTearsDownTheLinkCarryingTheResend` |
 
 ## Harness determinism
 
@@ -953,6 +964,29 @@ change):
 28. `LXMFNodeTransferEndToEndTests.transferEndToEndThreeMegabytesConfirmWithMonotonicProgress`: over
     its time limit under load (CPU time 256 s against 244 s on base); its limit was raised to 20 min
     (`8c20f5c`).
+
+Added by the final fix wave (IS-31, IS-32):
+
+29. **Several split Resources at once on one link.** Each split is bounded by its `d` (and a plain
+    one by the link's limit), but the number of splits held at once on a link is not: a peer can
+    start many, each held to `d` once a full segment of real bytes has arrived. Reference writes them
+    to files and bounds none of it (Resource.py:202, :725-727).
+30. **The `/get` response limit is stricter than reference's client** (LXMRouter.py:1808-1813 sets
+    no `max_response_size`): a node that ignored the client's stated limit and answered with more
+    would be refused, the sync failing. Every node that reads `data[2]` (LXMRouter.py:1744-1748, and
+    `LXMFServiceNode`) answers within it. Not run against an older lxmd.
+31. **A request sent as a Resource is timed from its send**, where reference times it from the
+    request Resource's conclusion (Link.py:1454-1463). Pre-existing; a split request (over 1 MiB) on
+    a slow link could time out mid-upload. LXMF's requests are id lists, far below that.
+32. **More load-only failures in a plain `swift test`** (each passes alone): the two
+    `LXMFFallbackPhotoTests` (60 s limits on a stamp search) and, once,
+    `AutoInterfaceDriverLiveTests.aHeldDeliveryKeepsOnePendingTaskPerSocketAndCoalescesUpToTheLimit`.
+33. **The world gate was not proven deadlock-free under its own removal.** In the mutation run that
+    took the gate out, world cases twice stopped making progress (0% CPU, every task suspended) after
+    recording their expected failures; with the gate in place no run hung. Not investigated.
+34. **Split responses were never run against a live lxmd.** The reference behaviour is read, and
+    `ResourceAdvertisement.unpack` was run (rns-latest): it accepts an unsplit `t` up to 3,145,725
+    and refuses 3,145,726, and accepts a split advertisement with `d` = 1, `l` = 2^32.
 
 Not run anywhere: the fixes against a real device or a real hub. IS-30 in particular was reproduced
 in AppWorld only.
