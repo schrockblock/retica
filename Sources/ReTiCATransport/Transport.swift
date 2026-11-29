@@ -1630,7 +1630,8 @@ public struct Transport {
                 var learned = state.learned
                 let dropped = Transport.restoreLearned(destinations, into: &learned, now: date.now,
                                                        interfaces: state.interfaces,
-                                                       connectedAt: state.interfaceConnectedAt)
+                                                       connectedAt: state.interfaceConnectedAt,
+                                                       precision: destinationStore.effectiveDatePrecision)
                 state.learned = learned
                 return removeDroppedRoutes(dropped)
 
@@ -1767,7 +1768,8 @@ public struct Transport {
                             raw: plain, interfaceID: interfaceID,
                             requiredStampValue: state.resolvedDestinationCost(on: interfaceID),
                             enforceStamp: state.enforceStamps, receivedAt: date.now,
-                            interfaces: state.interfaces, interfaceConnectedAt: state.interfaceConnectedAt)
+                            interfaces: state.interfaces, interfaceConnectedAt: state.interfaceConnectedAt,
+                            storedDatePrecision: destinationStore.effectiveDatePrecision)
                         return .run { [destinationStore] _ in await destinationStore.ingest(ingest) }
                     }
                     // Enforcing, an announce below the receiving interface's destination cost
@@ -2859,7 +2861,8 @@ public struct Transport {
                     var learned = state.learned
                     dropped = Transport.restoreLearned(learnedRows, into: &learned, now: now,
                                                        interfaces: state.interfaces,
-                                                       connectedAt: state.interfaceConnectedAt)
+                                                       connectedAt: state.interfaceConnectedAt,
+                                                       precision: destinationStore.effectiveDatePrecision)
                     state.learned = learned
                 }
                 if !knownRows.isEmpty {
@@ -2887,7 +2890,8 @@ public struct Transport {
     static func restoreLearned(_ destinations: [Data: LearnedDestination],
                                into learned: inout SplitDictionary<Data, LearnedDestination>, now: Date,
                                interfaces: [InterfaceID: InterfaceProfile],
-                               connectedAt: [InterfaceID: Date]) -> [DestinationStore.Record] {
+                               connectedAt: [InterfaceID: Date],
+                               precision: TimeInterval) -> [DestinationStore.Record] {
         var dropped: [DestinationStore.Record] = []
         for (hash, candidate) in destinations {
             // Drop non-finite or future-dated timestamps — they would be unexpired forever
@@ -2897,7 +2901,8 @@ public struct Transport {
                   candidate.learnedAt <= now,
                   now <= candidate.learnedAt + Transport.pathExpiry
             else { continue }
-            guard restoredRouteUsable(candidate, interfaces: interfaces, connectedAt: connectedAt) else {
+            guard restoredRouteUsable(candidate, interfaces: interfaces, connectedAt: connectedAt,
+                                      precision: precision) else {
                 dropped.append(DestinationStore.Record(hash: hash, learned: candidate))
                 continue
             }
@@ -2913,7 +2918,7 @@ public struct Transport {
     /// A route on a SPAWNED interface (an AutoInterface peer, an accepted TCP-server connection, a BLE
     /// peer: `InterfaceProfile.spawned`) belongs to that interface's incarnation, and it is kept only
     /// when that interface is registered now and the route was learned on it since it connected
-    /// (`connectedAt`, compared at the store's precision, `storedDatePrecision`). Otherwise it is
+    /// (`connectedAt`, compared at the store's declared precision, `DestinationStore.datePrecision`). Otherwise it is
     /// dropped:
     ///  - not registered (the common case at a launch, before any peer is spawned): the route would
     ///    look like a path, so nothing asks for one, and a message sent on it goes nowhere;
@@ -2937,24 +2942,23 @@ public struct Transport {
     /// path table at all (:534), so this keeps more than such a client does, never less.
     /// The destination's identity, app data and ratchet are on `KnownDestination`, restored apart
     /// (reference `Identity.known_destinations`), so dropping the route does not forget the peer.
+    ///
+    /// `precision` is the store's (`DestinationStore.datePrecision`, a contract the host declares):
+    /// a date it reads back can be up to that much earlier than the one saved.
     static func restoredRouteUsable(_ route: LearnedDestination,
                                     interfaces: [InterfaceID: InterfaceProfile],
-                                    connectedAt: [InterfaceID: Date]) -> Bool {
+                                    connectedAt: [InterfaceID: Date],
+                                    precision: TimeInterval) -> Bool {
         if let profile = interfaces[route.interfaceID] {
             guard profile.spawned else { return true }
             guard let since = connectedAt[route.interfaceID] else { return false }
             // A route learned within the store's precision after the connect reads back truncated
-            // and so looks older than it is; it is kept. The slack is far below any relaunch gap, so
-            // a route of an earlier process on a reissued id is still dropped.
-            return route.learnedAt >= since.addingTimeInterval(-storedDatePrecision)
+            // and so looks older than it is; it is kept. A store's precision is far below any
+            // relaunch gap, so a route of an earlier process on a reissued id is still dropped.
+            return route.learnedAt >= since.addingTimeInterval(-precision)
         }
         return !route.interfaceID.namesSpawnedInterface
     }
-
-    /// The coarsest precision a `DestinationStore` may keep a date at: ReTiCAMsgr's GRDB columns hold
-    /// milliseconds (DestinationStoreDatabase.swift there), so a date read back can be up to this much
-    /// earlier than the one saved. `restoredRouteUsable` compares at this precision.
-    static let storedDatePrecision: TimeInterval = 0.001
 
     /// Restore known rows into `known`, the rules of `.rehydrateKnownDestinations` (see its
     /// declaration): expired, non-finite or future rows are dropped, a row keyed by a local

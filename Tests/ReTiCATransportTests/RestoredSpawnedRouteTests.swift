@@ -173,7 +173,7 @@ async -> (transport: TestStoreOf<Transport>, destinations: DestinationStore) {
     ///  - learned at C exactly (frozen clocks): kept (`>=`, not `>`);
     ///  - learned 0.3 ms after C and read back from a millisecond store as T0 + 100.000, 0.4 ms
     ///    "before" C: kept (review of 842a968, finding 1: the app's GRDB columns hold milliseconds);
-    ///  - learned exactly `storedDatePrecision` before C, the threshold itself: kept;
+    ///  - learned exactly the default store precision (1 ms) before C, the threshold itself: kept;
     ///  - learned 1 s before C (an earlier incarnation): dropped.
     @Test(arguments: RestorePath.allCases)
     func aRouteLearnedAtTheConnectOrReadBackTruncatedToTheMillisecondIsRestored(_ path: RestorePath) async {
@@ -183,7 +183,7 @@ async -> (transport: TestStoreOf<Transport>, destinations: DestinationStore) {
         let truncated = [record(on: listenerConn, learnedAt: wsT0 + 100), record(on: autoPeer, learnedAt: wsT0 + 100),
                          record(on: blePeer, learnedAt: wsT0 + 100)]
         // Exactly one store-precision step before the connect: the threshold itself, kept (`>=`).
-        let edge = connectedAt.addingTimeInterval(-Transport.storedDatePrecision)
+        let edge = connectedAt.addingTimeInterval(-DestinationStore.defaultDatePrecision)
         let atEdge = [record(on: listenerConn, learnedAt: edge), record(on: autoPeer, learnedAt: edge),
                       record(on: blePeer, learnedAt: edge)]
         let older = [record(on: listenerConn, learnedAt: connectedAt - 1), record(on: autoPeer, learnedAt: connectedAt - 1),
@@ -224,6 +224,71 @@ async -> (transport: TestStoreOf<Transport>, destinations: DestinationStore) {
         for (r, _) in older {
             #expect(transport.state.learned[r.hash] == nil,
                     "route 1 s older than the connect on \(r.learned!.interfaceID.rawValue) restored")
+        }
+    }
+
+    /// The precision is the store's own declaration (`DestinationStore.datePrecision`, lib F-3), not a
+    /// library constant. A host whose store keeps whole seconds: a peer connects at C = T0 + 100.7 and
+    /// announces at T0 + 100.9, which reads back as T0 + 100, 0.7 s "before" C. An in-process reload
+    /// keeps that live route (reference never reloads in-process, so it never loses it). A route of an
+    /// earlier connection, 2 s before C, is still dropped. The ingest of an announce outside the
+    /// working set judges the stored route at the same precision.
+    @Test(arguments: RestorePath.allCases)
+    func aStoreKeepingWholeSecondsKeepsALiveRouteOnAReload(_ path: RestorePath) async {
+        let connectedAt = wsT0 + 100.7
+        let live = [record(on: listenerConn, learnedAt: wsT0 + 100), record(on: autoPeer, learnedAt: wsT0 + 100),
+                    record(on: blePeer, learnedAt: wsT0 + 100)]
+        let older = [record(on: listenerConn, learnedAt: connectedAt - 2), record(on: autoPeer, learnedAt: connectedAt - 2),
+                     record(on: blePeer, learnedAt: connectedAt - 2)]
+        let all = live + older
+        var destinations = DestinationStore.inMemory()
+        destinations.datePrecision = 1
+        await destinations.save(all.map(\.record))
+        let clock = LockIsolated(connectedAt)
+        let transport = await wsTransport(destinations, now: clock)
+        for id in [listenerConn, autoPeer, blePeer] { await transport.send(.interfaceConnected(id, .auto)) }
+        clock.setValue(wsT0 + 200)
+        switch path {
+        case .rehydrate:
+            var learned: [Data: LearnedDestination] = [:]
+            for (r, _) in all { learned[r.hash] = r.learned }
+            await transport.send(.rehydrateLearnedDestinations(learned))
+        case .keyedLoad:
+            await transport.send(.addToWorkingSet(Set(all.map(\.record.hash))))
+            await transport.receive(\.destinationsLoaded)
+        case .fullTableLoad:
+            await transport.send(.setTableMode(.full))
+            await transport.receive(\.fullTableLoadFinished)
+        }
+        await transport.finish()
+        for (r, _) in live {
+            #expect(transport.state.learned[r.hash] == r.learned,
+                    "live route read back to the whole second on \(r.learned!.interfaceID.rawValue) not restored")
+        }
+        for (r, _) in older {
+            #expect(transport.state.learned[r.hash] == nil,
+                    "route 2 s older than the connect on \(r.learned!.interfaceID.rawValue) restored")
+        }
+    }
+
+    @Test func anIngestJudgesTheStoredRouteAtTheStoresPrecision() {
+        let bob = Identity()
+        let older = wsAnnounce(identity: bob, emitted: 100)
+        let connectedAt = wsT0 + 100.7
+        let stored = DestinationStore.Record(
+            hash: older.hash,
+            known: KnownDestination(identity: bob, appData: Data("meta".utf8), lastHeard: wsT0 + 100),
+            learned: LearnedDestination(identity: bob, appData: Data("meta".utf8), interfaceID: listenerConn,
+                                        hops: 0, nextHop: older.hash, announceEmitted: 200, learnedAt: wsT0 + 100))
+        for (precision, usable) in [(1.0, true), (DestinationStore.defaultDatePrecision, false)] {
+            let ingest = AnnounceIngest(raw: older.raw, interfaceID: hub, requiredStampValue: 0,
+                                        enforceStamp: false, receivedAt: wsT0 + 150,
+                                        interfaces: [hub: .tcp, listenerConn: .auto],
+                                        interfaceConnectedAt: [hub: wsT0, listenerConn: connectedAt],
+                                        storedDatePrecision: precision)
+            let rows = AnnounceIngest.rows(for: ingest, stored: stored)
+            // A usable stored route (emitted 200) outranks the older emission; an unusable one does not.
+            #expect((rows?.learned == nil) == usable, "precision \(precision): \(String(describing: rows?.learned))")
         }
     }
 

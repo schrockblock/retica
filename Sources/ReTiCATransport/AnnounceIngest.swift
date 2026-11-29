@@ -21,11 +21,15 @@ public struct AnnounceIngest: Equatable, Sendable {
     /// is such a route.
     public var interfaces: [InterfaceID: InterfaceProfile]
     public var interfaceConnectedAt: [InterfaceID: Date]
+    /// The store's `DestinationStore.datePrecision`, which `Transport` fills in: the stored route is
+    /// judged against its interface's connect time at it.
+    public var storedDatePrecision: TimeInterval
 
     public init(raw: Data, interfaceID: InterfaceID, requiredStampValue: Double,
                 enforceStamp: Bool, receivedAt: Date,
                 interfaces: [InterfaceID: InterfaceProfile] = [:],
-                interfaceConnectedAt: [InterfaceID: Date] = [:]) {
+                interfaceConnectedAt: [InterfaceID: Date] = [:],
+                storedDatePrecision: TimeInterval = DestinationStore.defaultDatePrecision) {
         self.raw = raw
         self.interfaceID = interfaceID
         self.requiredStampValue = requiredStampValue
@@ -33,6 +37,7 @@ public struct AnnounceIngest: Equatable, Sendable {
         self.receivedAt = receivedAt
         self.interfaces = interfaces
         self.interfaceConnectedAt = interfaceConnectedAt
+        self.storedDatePrecision = storedDatePrecision
     }
 
     /// The parts to write for this announce given the stored record, or nil when it is rejected.
@@ -67,7 +72,8 @@ public struct AnnounceIngest: Equatable, Sendable {
         // id issued again) is not a route, so it does not outrank this one.
         let storedRoute = stored?.learned.flatMap {
             Transport.restoredRouteUsable($0, interfaces: ingest.interfaces,
-                                          connectedAt: ingest.interfaceConnectedAt) ? $0 : nil
+                                          connectedAt: ingest.interfaceConnectedAt,
+                                          precision: ingest.storedDatePrecision) ? $0 : nil
         }
         if Transport.shouldReplace(storedRoute, with: candidate) {
             record.learned = candidate
