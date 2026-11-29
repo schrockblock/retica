@@ -1,4 +1,5 @@
 import Testing
+import ConcurrencyExtras
 
 // One world at a time in a process (lib F-4, ruling S38).
 //
@@ -26,35 +27,76 @@ struct WorldExclusive: SuiteTrait, TestTrait, TestScoping {
     /// gate: in a plain `swift test` the 5-minute suites ran out of time queueing behind other worlds
     /// (measured). On running out the case is cancelled and an Issue recorded, as `.timeLimit` does.
     var limit: Duration? = nil
+    /// How long past `limit` a case may keep the gate after it was cancelled (lib re-review N-2). A
+    /// task group waits for every child, and a world's `quiet()` does not check for cancellation, so
+    /// a hung case (a stamp search that never ends) would keep the gate for ever and every later world
+    /// case would wait at it, its own limit not yet started: the run stalled with no report. Past
+    /// `limit + margin` an Issue names the holding test and the gate is released, so the waiting
+    /// cases run; the hung case itself is left running. 60 s: a cancelled world case that is not hung
+    /// ends within a few quiet passes, far below that.
+    var margin: Duration = .seconds(60)
     var isRecursive: Bool { true }
 
     func provideScope(for test: Test, testCase: Test.Case?,
                       performing function: @Sendable () async throws -> Void) async throws {
         guard testCase != nil else { try await function(); return }
         await gate.acquire()
+        let gate = gate
+        let released = LockIsolated(false)
+        let releaseOnce: @Sendable () async -> Void = {
+            let first = released.withValue { was -> Bool in defer { was = true }; return !was }
+            if first { await gate.release() }
+        }
         do {
             // The task group below awaits every child before it returns, so the body never
             // outlives this call.
-            try await withoutActuallyEscaping(function) { try await run($0) }
+            try await withoutActuallyEscaping(function) { try await run($0, test: test, release: releaseOnce) }
         } catch {
-            await gate.release()
+            await releaseOnce()
             throw error
         }
-        await gate.release()
+        await releaseOnce()
     }
 
-    private func run(_ function: @Sendable @escaping () async throws -> Void) async throws {
+    private enum Outcome: Sendable { case finished(Error?), limit, cancelled }
+
+    private func run(_ function: @Sendable @escaping () async throws -> Void, test: Test,
+                     release: @escaping @Sendable () async -> Void) async throws {
         guard let limit else { try await function(); return }
-        let finished = try await withThrowingTaskGroup(of: Bool.self) { group in
-            group.addTask { try await function(); return true }
-            group.addTask { try await Task.sleep(for: limit); return false }
-            let first = try await group.next() ?? true
+        let margin = margin
+        let done = LockIsolated(false)
+        var watchdog: Task<Void, Never>?
+        let error: Error? = await withTaskGroup(of: Outcome.self) { group in
+            group.addTask {
+                do { try await function(); return .finished(nil) } catch { return .finished(error) }
+            }
+            group.addTask {
+                do { try await Task.sleep(for: limit); return .limit } catch { return .cancelled }
+            }
+            var error: Error?
+            let first = await group.next()
+            if case let .finished(e)? = first { error = e }
+            if case .limit? = first {
+                Issue.record("Time limit was exceeded: \(limit), counted from when the case held the world gate (WorldExclusive)")
+                // Unstructured, so it runs while the group below waits for a body that may never end.
+                watchdog = Task {
+                    do { try await Task.sleep(for: margin) } catch { return }
+                    guard !done.value else { return }
+                    Issue.record("""
+                        \(test.name) (\(test.sourceLocation.fileID):\(test.sourceLocation.line)) held the world \
+                        gate \(margin) past its time limit (\(limit)) after it was cancelled: the gate is released \
+                        so the waiting cases run; this case is still running (WorldExclusive)
+                        """)
+                    await release()
+                }
+            }
             group.cancelAll()
-            return first
+            for await outcome in group { if case let .finished(e) = outcome { error = e } }
+            return error
         }
-        if !finished {
-            Issue.record("Time limit was exceeded: \(limit), counted from when the case held the world gate (WorldExclusive)")
-        }
+        done.setValue(true)
+        watchdog?.cancel()
+        if let error { throw error }
     }
 }
 
