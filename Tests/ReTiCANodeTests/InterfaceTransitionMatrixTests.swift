@@ -1698,7 +1698,7 @@ enum TransitionScenario {
         let faultAt = world.elapsed
         let wallStart = ContinuousClock.now
         defer {
-            print("WALL \(fault ? "" : "baseline ")\(cell.testDescription) \(ContinuousClock.now - wallStart) serialFoundOff \(MainSerial.timesFoundOff)")
+            print("WALL \(fault ? "" : "baseline ")\(cell.testDescription) \(ContinuousClock.now - wallStart) serialFoundOff \(MainSerial.timesFoundOff) longestUnseen \(world.activity.longestUnseen)")
         }
         /// Let `seconds` pass in steps of 5 s while within 240 s of the premise announce (the plan's step
         /// rule), `coarse` after it (the world never steps across a pending announce probe).

@@ -1432,12 +1432,14 @@ final class MessagingWorld {
         return count
     }
 
-    /// Stop every node.
+    /// Stop every node, then check how close a chain of work came to being cut by a quiet
+    /// (`WorldActivity.reportLongChain`, WorldQuiet.swift).
     func shutDown() async {
         for node in messengers where node.port.online { await node.store.send(.endpoint(.stop)) }
         for host in propagationHosts where host.port.online { await host.store.send(.client(.endpoint(.stop))) }
         for relay in relays where relay.port.online { await relay.store.send(.stop) }
         await settle()
+        activity.reportLongChain()
     }
 
     /// What the host app does on a push wake, before its hub socket is up: ratchets, interfaces,

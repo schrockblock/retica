@@ -19,7 +19,12 @@ import ReTiCA
 //    world's own passes and the nodes' work take turns in one FIFO order, and how fast the machine
 //    is cannot change that order. `TestStore` turns it on, but each store puts back the setting it
 //    found when it is released, and a store made while it was off turns it off again mid-run; so
-//    the world turns it on before it makes a store and before every pass (`MainSerial.keep`).
+//    the world turns it on before it makes a store, and `quiet()` checks it on every turn
+//    (`MainSerial.keep`). A turn that finds it off restarts the idle count (the turns before it
+//    may have run work off the main queue, so they show nothing) and records an Issue, so a
+//    non-serial window is loud in every process, not only on matrix WALL lines. Once the first
+//    world is made the setting stays on for the rest of the process: nothing turns it back off
+//    except a store made before that world, when it is released.
 //
 // 2. Quiet is judged by what the world sees, never by elapsed real time. `WorldActivity.quiet()`
 //    yields its turn on the main actor's queue (each yield lets every job queued before it run)
@@ -39,11 +44,48 @@ import ReTiCA
 // And the clock moves from one pending deadline to the next (`WorldClock.advance`), with quiet at
 // each, so what one deadline's sleepers start ends before the clock reaches the next one.
 //
-// What this does not cover: work that is not a Swift job on the main serial executor (a
-// `DispatchQueue` block, a thread, a real `Task.sleep`, whose wake runs on a dispatch thread). The
-// library's reducers use none in a world. A link stamp search (`LinkPlane`, link cost > 0) calls
-// `NetworkStamp.generateKey` directly, not through a dependency, so it is not counted; no world
-// scenario sets a link cost.
+// Repeatability alone does not show that the quiet is complete. Under the one serial FIFO order,
+// any fixed turn count repeats exactly, including a count that cuts work short: the determinism
+// test `theCellThatVariedRunsTheSameWayEveryTime` passed even at `idleTurns = 1` (review of
+// fe4386c, F-1). Two guards stand for completeness:
+// (a) `WorldActivity` keeps the longest chain that stayed unseen for some turns and then acted
+//     again (`longestUnseen`), and `MessagingWorld.shutDown` records an Issue when it reaches
+//     `idleTurns / 2` (`reportLongChain`): today's margin is guarded, not assumed. Measured: 4
+//     turns at most (review of fe4386c at 8 turns; the sensitive cell at 16 and at 128 turns);
+//     `idleTurns` is 16, so the Issue is at 8. `aChainUnseenForHalfTheQuietIsReported` shows the
+//     tripwire fires.
+// (b) `aLongerQuietChangesNothing` runs the sensitive cell at `idleTurns` and at 8 × `idleTurns`
+//     and requires identical records: a quiet that cut work would differ from one eight times as
+//     long. Measured limit: at `idleTurns = 1` the records at 1 and 8 turns were still identical
+//     (`settle` re-runs its pass until nothing is carried, so cut work usually lands in the next
+//     pass of the same instant). That mutation is caught by (a), in the 8-turn run of (b), where
+//     the 4-turn chain is half the quiet. So (b) on this cell detects only a cut that changes what
+//     is carried, and (a) is the guard that bounds the count.
+//
+// What this does not cover:
+// - Work that is not a Swift job on the main serial executor (a `DispatchQueue` block, a thread, a
+//   real `Task.sleep`, whose wake runs on a dispatch thread). The library's reducers use none in a
+//   world.
+// - Two stamp searches call their generator directly, not through a dependency, so the world does
+//   not count them: a link stamp search (`LinkPlane.swift:464`, `NetworkStamp.generateKey`, link
+//   cost > 0) and a propagation node's peering key (`PNNode.swift:300`,
+//   `LXStamper.generatePeeringKey`). No world scenario sets a link cost, and no world uses PNNode.
+// - No timer fires during a stamp search. A search takes no virtual time in a world, so a cancel
+//   or re-stamp during the search, a path expiring, a retry or a link timeout can never land
+//   mid-search. On a device a search at production cost takes seconds and timers run meanwhile.
+//   The held-generator unit tests (`LXMFStampQueueTests` and others) cover that, not the worlds.
+// - Ordering races between tasks. Every job runs in one serial FIFO order, so a race that depends
+//   on which of two tasks runs first cannot happen in a world: for example the TCA
+//   `cancelInFlight` registration race, where an older effect cancels a newer one because its
+//   cancel id registers when its task starts. Under FIFO the older effect always registers first.
+// - `quiet()` has no bound: a stamp search that never ends hangs the suite. A real-time watchdog
+//   (`WorldActivity.watchdog`, 120 s of wall time for a single `quiet()`) records an Issue so the
+//   hang is named, but it never ends the step, so the order of work is the same with or without
+//   it. Why 120 s: a single `quiet()` is a few thousand main-queue turns at most, and a whole
+//   matrix cell, hundreds of quiets, takes seconds of wall time even under load 380; the slowest
+//   wait a world starts on purpose is the 300 ms search in `aStepDoesNotEndWhileAStampSearchRuns`.
+//   120 s is far above any of that and below the point where a hung run is mistaken for a slow
+//   one.
 
 /// Where a run's record goes (`WorldDeterminismTests`): bound around a run, every world made inside
 /// it records what it carries (`MessagingWorld.trace`), and every matrix CELL line (`cellLine`).
@@ -61,11 +103,13 @@ func cellLine(_ line: String) {
 enum MainSerial {
     private static let restores = LockIsolated(0)
 
-    /// Turn it on if something turned it off, and count the times it was off.
-    static func keep() {
-        guard !uncheckedUseMainSerialExecutor else { return }
+    /// Turn it on if something turned it off, and count the times it was off. True if it was off.
+    @discardableResult
+    static func keep() -> Bool {
+        guard !uncheckedUseMainSerialExecutor else { return false }
         uncheckedUseMainSerialExecutor = true
         restores.withValue { $0 += 1 }
+        return true
     }
 
     /// Times `keep()` found it off: work in the gap before ran concurrently, off the main queue.
@@ -75,10 +119,41 @@ enum MainSerial {
 /// What a world's nodes did, as the world can see it, and the stamp searches they are running.
 final class WorldActivity: Sendable {
     /// Turns of the main actor's queue in a row with no activity before `quiet()` returns.
-    static let idleTurns = 8
+    static let idleTurns = 16
+    /// The count in force: `idleTurns`, or what a test binds around a run (`aLongerQuietChangesNothing`).
+    @TaskLocal static var turns = idleTurns
+    /// Wall time one `quiet()` may take before it records an Issue (the header says why). It never
+    /// ends the step.
+    static let watchdog: Duration = .seconds(120)
 
     private let events = LockIsolated<UInt64>(0)
     private let searches = LockIsolated(0)
+    private let longest = LockIsolated(0)
+    private let reported = LockIsolated(false)
+    /// Test seam: called at the end of each turn of `quiet()` with the turn's number (from 1),
+    /// before the next turn checks anything (`aStoreReleasedMidQuietIsCaught`).
+    let afterTurn = LockIsolated<(@MainActor @Sendable (Int) -> Void)?>(nil)
+
+    /// The longest chain of work this world's `quiet()` saw stay unseen for some turns and then act
+    /// again: how close a chain came to being cut.
+    var longestUnseen: Int { longest.value }
+
+    /// Record an Issue, once, if a chain stayed unseen for half the quiet or more: a chain a few
+    /// awaits longer would be cut, the same way on every run (the header's guard (a)).
+    func reportLongChain() {
+        let chain = longest.value, turns = Self.turns
+        guard chain * 2 >= turns, chain > 0 else { return }
+        let first = reported.withValue { done -> Bool in
+            defer { done = true }
+            return !done
+        }
+        guard first else { return }
+        Issue.record("""
+            WorldActivity: a chain of work stayed unseen for \(chain) turns and then acted again; a quiet waits \
+            \(turns), so it is within \(turns - chain) turns of being cut. Raise idleTurns or make the chain \
+            visible (WorldQuiet.swift).
+            """)
+    }
 
     /// Something happened: an action, a driver call, a sleep begun or ended.
     func note() { events.withValue { $0 &+= 1 } }
@@ -98,14 +173,45 @@ final class WorldActivity: Sendable {
 
     /// Returns once no stamp search is running and `idleTurns` turns of the main actor's queue in a
     /// row have passed with nothing noted.
+    /// Every turn checks the main serial executor first (`MainSerial.keep`): found off, the idle
+    /// count restarts and an Issue is recorded. Past `watchdog` of wall time it records an Issue,
+    /// once, and goes on waiting.
     @MainActor
     func quiet() async {
-        MainSerial.keep()
+        let turns = Self.turns
+        let started = ContinuousClock.now
+        var watched = false
         var idle = 0
-        while idle < Self.idleTurns {
+        var turn = 0
+        while idle < turns {
+            if MainSerial.keep() {
+                Issue.record("""
+                    MainSerial: the main serial executor was off during a world's quiet (a TestStore made before \
+                    the world was released?); work in the turns before ran off the main queue, so the idle count \
+                    restarts (WorldQuiet.swift).
+                    """)
+                idle = 0
+            }
             let mark = events.value
             await Task.yield()
-            if searches.value == 0, events.value == mark { idle += 1 } else { idle = 0 }
+            if searches.value == 0, events.value == mark {
+                idle += 1
+            } else {
+                if idle > 0, events.value != mark {
+                    let chain = idle
+                    longest.withValue { $0 = max($0, chain) }
+                }
+                idle = 0
+            }
+            if !watched, ContinuousClock.now - started > Self.watchdog {
+                watched = true
+                Issue.record("""
+                    WorldActivity: one quiet() has run \(Self.watchdog) of wall time (searches running: \
+                    \(searches.value)); a stamp search that never ends? The step goes on waiting.
+                    """)
+            }
+            turn += 1
+            if let hook = afterTurn.value { hook(turn) }
         }
     }
 
