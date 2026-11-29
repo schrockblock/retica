@@ -834,7 +834,9 @@ Their stated limits:
   that began with the gate closed is now printed as `gateClosed N of M` on each `QUIET
   longestUnseen` line (app `fec7394`, print only): 1.79% in `AppWorldDeterminismTests` (4,433 of
   247,873 turns, worst world 22.3%) and 1.17% in `AppTransitionsWakesMidSend` (21,445 of 1,835,784,
-  worst world 6.0%). The full-run share is recorded at landing.
+  worst world 6.0%). Over the final full app run (app final fix wave, 45 suites, 9 at a time,
+  1,343 worlds): 1.68% (699,092 of 41,570,808 quiet turns), worst world 24.7% (350 of 1,416, in
+  `AppWorldMediaTests`), worst suite `AppAnnounceRate` 10.69%.
 - **The uncounted observation re-fetch.** A GRDB observation's re-fetch is no counted access; a
   marker posted behind each turn's statements stands for it, and a chain that the marker's latency
   or an uncounted re-fetch overlaps is under-measured.
@@ -930,7 +932,7 @@ Harness determinism:
     average about 100, one `quiet()` ran 120 s with one search running; a clean rerun did not fire.
     Cause not found; it records an Issue only.
 18. **The app N-1 database gate** (above): the chain measure reads lower than the truth while another
-    phone's database is busy; the share is printed, not bounded.
+    phone's database is busy; the share is printed, not bounded (1.68% over the final full run).
 
 Product and library items, parked:
 
