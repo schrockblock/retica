@@ -208,6 +208,8 @@ extension MessagingWorld {
 struct AiredPacket {
     let raw: Data
     let fragments: Int
+    /// When its last fragment went on the air.
+    var at: Duration = .zero
     var packet: Packet? { Packet(raw: raw) }
 }
 
@@ -227,7 +229,7 @@ extension MessagingWorld {
                 body.append(frame.dropFirst(2))
                 count += 1
                 if Int8(bitPattern: frame[frame.startIndex + 1]) < 0 {
-                    out.append(AiredPacket(raw: body, fragments: count))
+                    out.append(AiredPacket(raw: body, fragments: count, at: at))
                     body = Data()
                     count = 0
                 }
@@ -240,7 +242,7 @@ extension MessagingWorld {
                 body.append(f.dropFirst(ScotMeshRawCodec.headerSize))
                 count += 1
                 if Int(f[12]) == Int(f[13]) - 1 {
-                    out.append(AiredPacket(raw: body, fragments: count))
+                    out.append(AiredPacket(raw: body, fragments: count, at: at))
                     body = Data()
                     count = 0
                 }
@@ -249,11 +251,11 @@ extension MessagingWorld {
             for (call, at) in wiring.ble.calls.value where at >= since {
                 guard case let .send(_, fragments) = call else { continue }
                 let raw = fragments.reduce(into: Data()) { $0.append(Data($1).dropFirst(BLEFragmenter.headerLength)) }
-                out.append(AiredPacket(raw: raw, fragments: fragments.count))
+                out.append(AiredPacket(raw: raw, fragments: fragments.count, at: at))
             }
         case .rnode:
             for (frame, at) in wiring.rnode.out.value where at >= since {
-                out.append(AiredPacket(raw: frame, fragments: 1))
+                out.append(AiredPacket(raw: frame, fragments: 1, at: at))
             }
         case .hub, .uplink, .lan, .tcpServer:
             break
