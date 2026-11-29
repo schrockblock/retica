@@ -179,13 +179,15 @@ extension MessagingWorld {
     ///
     /// `nodeLimitsKB`: the node's per-transfer and per-sync limits (default 256 / 10,240 KB).
     func sizeProduction(recipientStampCost: Double?, recipientDeliveryLimitKB: UInt64? = nil,
-                        nodeLimitsKB: NodeLimits? = nil) async -> ProductionNetwork {
+                        nodeLimitsKB: NodeLimits? = nil,
+                        nodeIgnoresClientLimit: Bool = false) async -> ProductionNetwork {
         let alice = messenger("alice", on: [.uplink], ratchets: true)
         let bob = messenger("bob", on: [.uplink], ratchets: true, configure: { state in
             if let recipientStampCost { state.deliveryStampCost = recipientStampCost }
             if let recipientDeliveryLimitKB { state.deliveryTransferLimitKB = recipientDeliveryLimitKB }
         })
-        let node = propagationHost("node", on: [.uplink], configure: { state in
+        let node = propagationHost("node", on: [.uplink], ignoresClientLimit: nodeIgnoresClientLimit,
+                                   configure: { state in
             if let nodeLimitsKB {
                 state.propagationTransferLimitKB = nodeLimitsKB.transfer
                 state.propagationSyncLimitKB = nodeLimitsKB.sync

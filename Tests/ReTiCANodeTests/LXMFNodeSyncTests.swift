@@ -327,8 +327,9 @@ import ComposableArchitecture
     #expect(LXMFNode.deliveryTransferLimitKB == 1000 && store.state.deliveryTransferLimitKB == 1000)
 }
 
-/// The phase-2 `/get` carries the node's configured delivery limit, not a constant, and accepts a
-/// response of at most that limit in bytes (a node's answer is never larger, LXMRouter.py:1750-1768).
+/// The phase-2 `/get` carries the node's configured delivery limit, not a constant, and sets no
+/// response size limit: reference's client sets no `max_response_size` (LXMRouter.py:1808-1813), so
+/// an answer from a node that ignores the stated limit is still taken (ruling S40).
 @MainActor @Test func syncPhase2FetchCarriesTheConfiguredDeliveryLimit() async {
     let linkID = Data(repeating: 0xCD, count: 16)
     var state = LXMFNode.State(identity: Identity(),
@@ -344,5 +345,5 @@ import ComposableArchitecture
     await store.send(.router(.delegate(.requestMessages(linkID: linkID, wants: [], haves: []))))
     let expected = MsgPack.encode(.array([.array([]), .array([]), .uint(70)]))
     await store.receive(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get", data: expected,
-                                                       maxResponseSize: 70_000)))
+                                                       maxResponseSize: nil)))
 }

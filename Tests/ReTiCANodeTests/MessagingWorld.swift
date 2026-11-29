@@ -262,6 +262,23 @@ struct SavedSession {
     var lastFullAnnounceContent: [InterfaceID: Data] = [:]
 }
 
+/// A propagation node that, when `ignoresClientLimit`, serves a `/get` as if the client had stated
+/// no transfer limit: it drops the limit `LXMFServiceNode` parsed from the request's third element
+/// before the propagation store applies it (an LXMF node from before that element, or one that does
+/// not read it). Everything else is the real node.
+private struct NodeIgnoringClientLimit: Reducer {
+    let ignoresClientLimit: Bool
+    typealias State = LXMFServiceNode.State
+    typealias Action = LXMFServiceNode.Action
+    func reduce(into state: inout State, action: Action) -> Effect<Action> {
+        if ignoresClientLimit, case let .pn(.messagesRequested(dest, wants, haves, .some)) = action {
+            return .send(.pn(.messagesRequested(destinationHash: dest, wants: wants, haves: haves,
+                                                transferLimitBytes: nil)))
+        }
+        return LXMFServiceNode().reduce(into: &state, action: action)
+    }
+}
+
 /// Runs `tap` on every action before `base` reduces it.
 private struct Tapped<Base: Reducer>: Reducer {
     let base: Base
@@ -924,6 +941,7 @@ final class MessagingWorld {
     func propagationHost(_ name: String, on media: Set<Medium> = [.hub],
                          reconnectingUplinks: Bool = false,
                          reenablesNodeModeOnReconnect: Bool = false,
+                         ignoresClientLimit: Bool = false,
                          configure: (inout LXMFServiceNode.State) -> Void = { _ in }) -> PropagationHost {
         let port = makePort(name, media, linkLocal: newLinkLocal(), reconnectOnDrop: reconnectingUplinks)
         let identity = Identity()
@@ -934,7 +952,7 @@ final class MessagingWorld {
         let connected = LockIsolated<[InterfaceID]>([])
         let wiring = port.wiring
         let store = TestStore(initialState: state) {
-            Tapped(base: LXMFServiceNode()) { action in
+            Tapped(base: NodeIgnoringClientLimit(ignoresClientLimit: ignoresClientLimit)) { action in
                 wiring.activity.note()
                 switch action {
                 case let .delegate(.messagesStored(entries)): stored.withValue { $0 += entries.count }

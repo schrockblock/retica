@@ -1844,16 +1844,11 @@ public struct LXMFNode {
                 let payload = MsgPack.encode(.array([.array(wants.map { .bin($0) }),
                                                      .array(haves.map { .bin($0) }),
                                                      .uint(state.deliveryTransferLimitKB)]))
-                // The answer is at most the limit this asks for: a node serves while 24 + Σ(stored
-                // + 16) ≤ limit × 1000 (LXMRouter.py:1750-1768), and the response it packs,
-                // `[request_id, [message, ...]]`, is smaller than that sum (each message has its stamp
-                // stripped, :1767, and a header of at most 5 B; the array and id take at most 24 B).
-                // So a response over it cannot be a node's answer; it is refused at its
-                // advertisement, before anything is held (F-5). Reference's client sets no
-                // `max_response_size` here (LXMRouter.py:1808-1813), so this is stricter only for a
-                // node that ignores the limit it was sent.
-                return .send(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get", data: payload,
-                                                            maxResponseSize: LXMFNode.bytes(kilobytes: state.deliveryTransferLimitKB))))
+                // No `maxResponseSize`: reference's client sets no `max_response_size` on any of its
+                // `/get` requests (LXMRouter.py:591, :1808-1813, :1850-1856), so it accepts an answer
+                // of any size, a node that ignores the stated limit included (ruling S40). What a
+                // split answer may hold is bounded by `LinkSession.splitIsSound` (F-5).
+                return .send(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get", data: payload)))
 
             // --- Propagation sync: dispatch on responseReceived based on phase ---
             case let .endpoint(.delegate(.requestSent(linkID, requestID, path))):

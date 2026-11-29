@@ -33,7 +33,8 @@ import ComposableArchitecture
     @Test(arguments: SplitEdge.all)
     func aMailboxAroundTheSplitArrivesOnceAndWhole(_ edge: SplitEdge) async {
         let world = MessagingWorld()
-        let net = await world.sizeProduction(recipientStampCost: nil, recipientDeliveryLimitKB: 65_536)
+        let net = await world.sizeProduction(recipientStampCost: nil, recipientDeliveryLimitKB: edge.clientLimitKB,
+                                             nodeIgnoresClientLimit: edge.nodeIgnoresClientLimit)
         let (alice, bob, node) = (net.alice, net.bob, net.node)
 
         world.unplug(bob.port)
@@ -94,8 +95,15 @@ struct SplitEdge: Sendable, CustomTestStringConvertible {
     let messages: [Int]
     let dataSize: Int
     let segments: Int
+    /// bob's delivery limit, the one his `/get` states.
+    var clientLimitKB: UInt64 = 65_536
+    /// The node serves as if no limit were stated (`MessagingWorld.propagationHost(ignoresClientLimit:)`).
+    var nodeIgnoresClientLimit = false
 
-    var testDescription: String { "\(name): d \(dataSize), \(segments) segment(s)" }
+    var testDescription: String {
+        "\(name): d \(dataSize), \(segments) segment(s)"
+            + (nodeIgnoresClientLimit ? ", node ignores bob's \(clientLimitKB) KB" : "")
+    }
 
     /// A message's bytes in the response: stored − 32 (the stamp stripped, LXMRouter.py:1767),
     /// stored = 144 + 16·⌊(packed − 16)/16⌋, behind its msgpack bin header.
@@ -107,7 +115,10 @@ struct SplitEdge: Sendable, CustomTestStringConvertible {
     /// `[bin(16) request_id, [entries]]`: 1 + 18 + 1 B (fixarrays, up to 15 messages) + the entries.
     static func dataSize(_ messages: [Int]) -> Int { 20 + messages.reduce(0) { $0 + entry($1) } }
 
-    init(_ name: String, _ messages: [Int], segments: Int) {
+    init(_ name: String, _ messages: [Int], segments: Int, clientLimitKB: UInt64 = 65_536,
+         nodeIgnoresClientLimit: Bool = false) {
+        self.clientLimitKB = clientLimitKB
+        self.nodeIgnoresClientLimit = nodeIgnoresClientLimit
         self.name = name
         self.messages = messages
         self.dataSize = SplitEdge.dataSize(messages)
@@ -121,5 +132,11 @@ struct SplitEdge: Sendable, CustomTestStringConvertible {
         .init("one over the split", [1_047_728, 130, 130, 176], segments: 2),
         // Two 800 KB messages: 20 + 2·(5 + 112 + 16·49,999) = 1,600,222 B, two segments.
         .init("2 × 800 KB", [800_000, 800_000], segments: 2),
+        // Ruling S40: a node that ignores the client's stated limit (bob's 1000 KB) answers with both
+        // 750 KB messages, 20 + 2·(5 + 112 + 16·46,874) = 1,500,222 B, two segments. Reference's
+        // client sets no `max_response_size` (LXMRouter.py:591, :1808-1813, :1850-1856) and takes it;
+        // so must ReTiCA. With the /get bounded by bob's limit it was refused and nothing arrived.
+        .init("over the client's limit, from a node that ignores it", [750_000, 750_000], segments: 2,
+              clientLimitKB: 1000, nodeIgnoresClientLimit: true),
     ]
 }
