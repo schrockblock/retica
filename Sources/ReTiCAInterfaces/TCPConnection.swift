@@ -71,13 +71,45 @@ extension DependencyValues {
 /// dial over Wi-Fi fails before connecting, the next dial keeps off Wi-Fi, which on a phone means
 /// cellular; the dial after that may use Wi-Fi again, so a network that comes good is used again.
 /// iOS's own Wi-Fi Assist does not cover this: it reacts to a weak signal, not a blocked port.
+///
+/// Except toward a LAN address (a private, link-local or loopback literal, `isLocalAddress`): a
+/// cellular path cannot reach one, so avoiding Wi-Fi there only waits out the connect timeout
+/// (15 s) before the next Wi-Fi dial, where reference redials the same route after 5 s (RNS
+/// TCPInterface.py:80). A refused dial of a phone's LAN listener whose app had quit cost an iPhone
+/// 25 s instead of 5 (IS-33, ruling S42). A hostname that is not a literal address, and a public
+/// address, keep the avoidance: the blocked-port case above is a public hub's.
 public enum DialRoute: Sendable, Equatable {
     case any
     case avoidWiFi
 
-    /// The route for the next dial, given how the last one (on `route`) ended.
-    static func next(after route: DialRoute, connected: Bool, overWiFi: Bool) -> DialRoute {
-        route == .any && !connected && overWiFi ? .avoidWiFi : .any
+    /// The route for the next dial, given how the last one (on `route`, to `host`) ended. `host`
+    /// nil: not known, treated as a hostname.
+    static func next(after route: DialRoute, connected: Bool, overWiFi: Bool, host: String? = nil) -> DialRoute {
+        guard route == .any, !connected, overWiFi else { return .any }
+        if let host, isLocalAddress(host) { return .any }
+        return .avoidWiFi
+    }
+
+    /// `host` is a literal IP address only a local network reaches: IPv4 10/8, 172.16/12, 192.168/16,
+    /// 169.254/16 (link-local) and 127/8 (loopback); IPv6 fe80::/10 (link-local), fc00::/7 (unique
+    /// local) and ::1. Brackets and an IPv6 zone (`%en0`) are ignored. A hostname is not one.
+    static func isLocalAddress(_ host: String) -> Bool {
+        var text = host
+        if text.hasPrefix("["), text.hasSuffix("]") { text = String(text.dropFirst().dropLast()) }
+        if let zone = text.firstIndex(of: "%") { text = String(text[..<zone]) }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, text, &v4) == 1 {
+            let b = withUnsafeBytes(of: v4.s_addr) { Array($0) }   // network byte order
+            return b[0] == 10 || (b[0] == 172 && (b[1] & 0xF0) == 16) || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 169 && b[1] == 254) || b[0] == 127
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, text, &v6) == 1 {
+            let b = withUnsafeBytes(of: v6) { Array($0) }
+            let loopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
+            return (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) || (b[0] & 0xFE) == 0xFC || loopback
+        }
+        return false
     }
 }
 
@@ -152,10 +184,13 @@ private actor NWConnectionActor {
     private var route: DialRoute = .any
     private var nextRoute: DialRoute = .any
     private var connected = false
+    /// The host the current dial is to: a LAN address never makes the next dial avoid Wi-Fi.
+    private var host: String?
 
     func start(host: String, port: UInt16, continuation: AsyncStream<TCPEvent>.Continuation) {
         generation &+= 1
         let gen = generation
+        self.host = host
         route = nextRoute
         nextRoute = .any
         connected = false
@@ -212,7 +247,7 @@ private actor NWConnectionActor {
     /// the app's dial history records.
     private func endOfDial(_ reason: String) -> String {
         let overWiFi = connection?.currentPath?.usesInterfaceType(.wifi) ?? false
-        nextRoute = DialRoute.next(after: route, connected: connected, overWiFi: overWiFi)
+        nextRoute = DialRoute.next(after: route, connected: connected, overWiFi: overWiFi, host: host)
         var text = route == .avoidWiFi ? "\(reason) (off Wi-Fi)" : reason
         if nextRoute == .avoidWiFi { text += "; next dial avoids Wi-Fi" }
         return text
