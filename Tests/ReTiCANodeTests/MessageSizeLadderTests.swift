@@ -11,7 +11,7 @@ import ComposableArchitecture
 // Resource. Each goes between two clients on a shared segment, through a relay and over a LAN, and
 // the sender's app is told it arrived, once, with no retry.
 
-@Suite(.timeLimit(.minutes(10))) @MainActor struct MessageSizeLadderTests {
+@Suite(.worldExclusive(minutes: 10)) @MainActor struct MessageSizeLadderTests {
 
     @Test(arguments: MessageSize.allCases, Topology.allCases)
     func aMessageOfThisSizeArrivesOnceAndIsConfirmed(size: MessageSize, topology: Topology) async {

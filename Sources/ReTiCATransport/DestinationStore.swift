@@ -125,6 +125,23 @@ public struct DestinationStore: Sendable {
     ///    A stays).
     /// A store that does not implement it keeps the row until its expiry.
     public var removePaths: @Sendable (_ removed: [Record]) async -> Void
+    /// The coarsest precision, in seconds, at which this store keeps a date: a date it reads back may
+    /// be up to this much earlier than the one saved (a store keeping milliseconds truncates up to
+    /// 1 ms; one keeping whole seconds up to 1 s). `Transport` compares a restored route's
+    /// `learnedAt` with its interface's connect time at this precision (`restoredRouteUsable`), so a
+    /// route learned just after the connect is not taken for one of an earlier connection. Declare
+    /// it no finer than the store keeps: too fine drops live routes on a reload; coarser keeps, for
+    /// that long after a connect, a route of an earlier incarnation of the same id. Default 1 ms
+    /// (`defaultDatePrecision`, ReTiCAMsgr's GRDB columns). A negative or non-finite value is taken
+    /// as the default.
+    public var datePrecision: TimeInterval = DestinationStore.defaultDatePrecision
+    public static let defaultDatePrecision: TimeInterval = 0.001
+
+    /// `datePrecision` as `Transport` uses it: the declared value, or the default when it is not a
+    /// finite non-negative number.
+    public var effectiveDatePrecision: TimeInterval {
+        datePrecision.isFinite && datePrecision >= 0 ? datePrecision : DestinationStore.defaultDatePrecision
+    }
 
     public init(save: @escaping @Sendable (_ records: [Record]) async -> Void,
                 load: @escaping @Sendable (_ hashes: [Data]) async -> [Record],
@@ -132,7 +149,8 @@ public struct DestinationStore: Sendable {
                 flush: @escaping @Sendable () async -> Void,
                 ingest: @escaping @Sendable (_ announce: AnnounceIngest) async -> Void,
                 loadPage: @escaping @Sendable (_ after: Data?, _ limit: Int) async -> [Record],
-                removePaths: @escaping @Sendable (_ removed: [Record]) async -> Void = { _ in }) {
+                removePaths: @escaping @Sendable (_ removed: [Record]) async -> Void = { _ in },
+                datePrecision: TimeInterval = DestinationStore.defaultDatePrecision) {
         self.save = save
         self.load = load
         self.expire = expire
@@ -140,6 +158,7 @@ public struct DestinationStore: Sendable {
         self.ingest = ingest
         self.loadPage = loadPage
         self.removePaths = removePaths
+        self.datePrecision = datePrecision
     }
 
     /// A store without the ingest and page closures: `ingest` drops the announce and `loadPage`
@@ -147,9 +166,10 @@ public struct DestinationStore: Sendable {
     public init(save: @escaping @Sendable (_ records: [Record]) async -> Void,
                 load: @escaping @Sendable (_ hashes: [Data]) async -> [Record],
                 expire: @escaping @Sendable (_ cutoffs: Cutoffs) async -> Void,
-                flush: @escaping @Sendable () async -> Void) {
+                flush: @escaping @Sendable () async -> Void,
+                datePrecision: TimeInterval = DestinationStore.defaultDatePrecision) {
         self.init(save: save, load: load, expire: expire, flush: flush,
-                  ingest: { _ in }, loadPage: { _, _ in [] })
+                  ingest: { _ in }, loadPage: { _, _ in [] }, datePrecision: datePrecision)
     }
 
     /// A store that holds the rows in memory only. Guarded by a lock, not an actor, so `save`

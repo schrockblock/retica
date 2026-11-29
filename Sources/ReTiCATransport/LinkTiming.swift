@@ -51,6 +51,36 @@ public enum LinkTiming {
                    2 * firstHopLatency(bitrate: bitrate) + establishmentTimeoutPerHop)
     }
 
+    /// The floor of the rtt a link's timers use: its handshake's bytes (reference
+    /// `link.establishment_cost`, the LINKREQUEST and the LRPROOF, Link.py:215, :401, :459, :496) at
+    /// the first hop's `bitrate`. 0 when the bitrate is unknown.
+    ///
+    /// It is NOT a lower bound on a real round trip. A paced interface's declared bitrate is its
+    /// pacing (one fragment per delay), not its air rate, and a real LoRa handshake can complete
+    /// faster than this. The floor models what reference MEASURES on such a link, an rtt inflated
+    /// by the write loop's delay (below), so ReTiCA's timers come out where reference's do.
+    ///
+    /// Why a floor. Reference measures rtt from the LINKREQUEST to its proof (Link.py:504) and feeds
+    /// it to every link timer: the packet receipt (`max(rtt·6, 5 ms)`, Packet.py:430), the request
+    /// deadline (`rtt·6 + RESPONSE_MAX_GRACE_TIME·1.125`, Link.py:577), the keepalive (Link.py:883),
+    /// a Resource's first expected rate (`establishment_cost·8 / rtt`, Resource.py:572). On a paced
+    /// radio that measurement carries the pacing: landandair's write loop sleeps a preset delay after
+    /// every fragment, also when its queue was empty (landandair_Meshtastic_Interface.py:281-304),
+    /// so a handshake on LongFast measures about one 8 s delay. ReTiCA's Meshtastic and MeshCore
+    /// interfaces send the first fragment of an idle queue at once, and the harness models no LoRa
+    /// airtime, so the same handshake measured ≈0 s and every timer above came out near its floor
+    /// while the packets it guarded took one paced fragment per delay (IS-21, IS-25). The declared
+    /// bitrate of a paced interface IS its pacing (one fragment per delay: MeshtasticModemPreset,
+    /// MeshCoreLinkPacing), so this floor restores about one delay, what reference measures, without
+    /// slowing anything down. A measurement above the floor (a real radio's airtime, an RNode's
+    /// driver) is kept. On TCP, the LAN and BLE the floor is under 25 ms. `LinkSession.State.timingRTT`
+    /// applies it to every timer the rtt drives: the traffic timers, the keepalive and stale time
+    /// (360 s and 720 s on LongFast), the channel, the rtt handed to Resources and the LRRTT.
+    public static func handshakeAirtime(bytes: Int, bitrate: Int?) -> TimeInterval {
+        guard let bitrate, bitrate > 0, bytes > 0 else { return 0 }
+        return Double(bytes * 8) / Double(bitrate)
+    }
+
     /// Extra allowance on a RELAY's link-table proof deadline: one MTU of airtime on the interface
     /// the LINKREQUEST ARRIVED on — reference `extra_link_proof_timeout(packet.receiving_interface)`
     /// (`RNS/Transport.py:2794-2796`, applied at :1643). Unknown → 0.

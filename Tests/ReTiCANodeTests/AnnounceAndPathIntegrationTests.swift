@@ -21,7 +21,7 @@ private func named(_ name: String) -> (inout LXMFNode.State) -> Void {
 
 // MARK: - Through a relay
 
-@Suite(.timeLimit(.minutes(5))) @MainActor struct AnnounceAndPathIntegrationTests {
+@Suite(.worldExclusive(minutes: 5)) @MainActor struct AnnounceAndPathIntegrationTests {
 
     /// Two clients that only share a relay learn of each other from its rebroadcast.
     @Test func anAnnounceCrossesTheRelayAndMakesItsSenderReachable() async {
@@ -169,7 +169,7 @@ private func named(_ name: String) -> (inout LXMFNode.State) -> Void {
 
 // The limit is generous on purpose: the propagation test takes about 15 s alone and several minutes
 // when the whole package's tests run beside it.
-@Suite(.timeLimit(.minutes(15))) @MainActor struct RestartIntegrationTests {
+@Suite(.worldExclusive(minutes: 15)) @MainActor struct RestartIntegrationTests {
 
     /// Alice heard Bob, quit, and came back with what she had saved. Bob says nothing new. Her send
     /// goes out at once, stamped at the cost Bob announced before she quit.

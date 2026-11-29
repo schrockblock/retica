@@ -8,10 +8,14 @@ private let resKey = Data(repeating: 0x01, count: 64)
 private let resLinkID = Data(repeating: 0xAB, count: 16)
 
 @MainActor
-private func activeLinkStore(_ clock: TestClock<Duration>) -> TestStore<LinkSession.State, LinkSession.Action> {
+private func activeLinkStore(_ clock: TestClock<Duration>,
+                             incomingResourceLimit: Int? = nil,
+                             pendingRequests: Set<Data> = []) -> TestStore<LinkSession.State, LinkSession.Action> {
     var s = LinkSession.State(responderFor: Identity(),
                               destinationHash: Data(repeating: 0x02, count: 16),
                               interfaceID: InterfaceID("i"))
+    s.incomingResourceLimit = incomingResourceLimit
+    s.pendingRequests = pendingRequests
     s.status = .active
     s.sessionKey = resKey
     s.linkID = resLinkID
@@ -65,6 +69,57 @@ private func partPacket(_ chunk: Data) -> Data {
     await store.send(.transfer(.element(id: tid, action: .cancel)))
 }
 
+/// The limit is for plain Resources only. A request or a response Resource over it is accepted, as
+/// reference handles those before the ACCEPT_APP callback, against their own limits
+/// (`max_request_size`, `max_response_size`, both None by default; RNS Link.py:1123-1151).
+@Test @MainActor func aRequestOrResponseOverTheLinksLimitIsAccepted() async {
+    let requestID = Data(repeating: 0x5E, count: 16)
+    for (flag, name) in [(UInt8(0x08), "request"), (UInt8(0x10), "response")] {
+        let clock = TestClock<Duration>()
+        let store = activeLinkStore(clock, incomingResourceLimit: 100,
+                                    pendingRequests: name == "response" ? [requestID] : [])
+        let sender = senderFor(Data(repeating: 0x33, count: 101))
+        var adv = sender.advertisement!
+        adv.flags |= flag
+        adv.requestID = requestID
+        #expect(name == "request" ? adv.isRequest : adv.isResponse)
+        let p = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
+                       destinationType: .link, context: .resourceAdvertisement, contextFlag: false, hops: 0,
+                       destinationHash: resLinkID, transportId: nil,
+                       payload: Link.encrypt(adv.pack(), sessionKey: resKey))
+        await store.send(.received(try! p.packed()))
+        #expect(store.state.transfers.count == 1, "a \(name) over the limit is accepted")
+        if let id = store.state.transfers.first?.id {
+            await store.send(.transfer(.element(id: id, action: .cancel)))
+        }
+    }
+}
+
+/// A link with an incoming Resource limit refuses a plain Resource whose advertised data size is
+/// over it, as reference's ACCEPT_APP callback refusing it does (RNS Link.py:1153-1159): no transfer,
+/// and a RESOURCE_RCL carrying the resource hash, encrypted on the link (`Resource.reject`,
+/// Resource.py:157-162). One AT the limit is accepted (reference refuses `size > limit`).
+@Test @MainActor func anAdvertisementOverTheLinksLimitIsRefusedWithAnRCL() async {
+    for (size, refused) in [(101, true), (100, false)] {
+        let clock = TestClock<Duration>()
+        let store = activeLinkStore(clock, incomingResourceLimit: 100)
+        let sender = senderFor(Data(repeating: 0x33, count: size))
+        #expect(sender.advertisement?.dataSize == UInt64(size))
+        await store.send(.received(advPacket(sender)))
+        if refused {
+            #expect(store.state.transfers.isEmpty, "\(size) B: no transfer")
+            await store.receive { action in
+                guard case let .delegate(.transmit(_, raw)) = action, let p = Packet(raw: raw) else { return false }
+                return p.context == .resourceReceiverCancel
+                    && Link.decrypt(p.payload, sessionKey: resKey) == sender.resourceHash
+            }
+        } else {
+            #expect(store.state.transfers.count == 1, "\(size) B: accepted")
+            await store.send(.transfer(.element(id: store.state.transfers[0].id, action: .cancel)))
+        }
+    }
+}
+
 @Test @MainActor func duplicateAdvertisementDoesNotSpawnSecondTransfer() async {
     let clock = TestClock<Duration>()
     let store = activeLinkStore(clock)
@@ -99,6 +154,47 @@ private func partPacket(_ chunk: Data) -> Data {
     }
     #expect(got.value == data)
     #expect(store.state.transfers.filter { $0.role == .receiver }.isEmpty)  // receiver GC'd on .received
+}
+
+/// Reference `Link.resource_concluded` keeps an incoming resource's last window and expected rate
+/// (Link.py:1344-1348), and the next incoming resource starts from them and from the link's
+/// handshake cost (`Resource.accept`, Resource.py:219-224; `update_eifr`, :572).
+@Test @MainActor func theNextIncomingResourceStartsFromTheLastOnesWindowAndRate() async throws {
+    let clock = TestClock<Duration>()
+    // A link whose handshake cost 300 B.
+    var seeded = activeLinkStore(clock).state
+    seeded.establishmentCost = 300
+    let linkStore = TestStore(initialState: seeded) { LinkSession() } withDependencies: {
+        $0.date = .constant(Date(timeIntervalSince1970: 0)); $0.continuousClock = clock; $0.uuid = .incrementing
+    }
+    linkStore.exhaustivity = .off
+    let first = senderFor(Data((0..<200).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) }))
+    await linkStore.send(.received(advPacket(first)))
+    await linkStore.skipReceivedActions(strict: false)
+    #expect(linkStore.state.transfers.first?.establishmentCost == 300)
+    // rtt 1 s, 300 B: the first expected rate is 2400 bit/s.
+    #expect(linkStore.state.transfers.first?.eifr == 2400)
+    for chunk in first.parts { await linkStore.send(.received(partPacket(chunk))) }
+    await linkStore.skipReceivedActions(strict: false)
+    #expect(linkStore.state.transfers.isEmpty)
+    let window = try #require(linkStore.state.lastResourceWindow)
+    #expect(window > ResourceWindow.initialWindow)                       // it grew over the rounds
+    // At least 2400 bit/s: each later round's first part came 0 s after its request (frozen date),
+    // so the receiver's rtt fell 5% a round (Resource.py:862-863) and the rate rose with it.
+    let eifr = try #require(linkStore.state.lastResourceEIFR)
+    #expect(eifr >= 2400)
+    // The next one starts there.
+    let second = ResourceTransfer.State(sending: Data("a second resource on the same link".utf8), linkID: resLinkID,
+                                    sessionKey: resKey, interfaceID: InterfaceID("i"),
+                                    prefix: Data([9, 9, 9, 9]), randomHash: Data([8, 8, 8, 8]), sdu: 24)
+    await linkStore.send(.received(advPacket(second)))
+    await linkStore.skipReceivedActions(strict: false)
+    let next = try #require(linkStore.state.transfers.first)
+    #expect(next.previousWindow == window)
+    #expect(next.previousEIFR == eifr)
+    #expect(next.eifr == eifr)                                           // used before any rate is measured
+    #expect(next.window.window == window)
+    await linkStore.send(.transfer(.element(id: next.id, action: .cancel)))
 }
 
 @Test @MainActor func sendResourceSpawnsSenderAndEmitsEncryptedAdvertisement() async {

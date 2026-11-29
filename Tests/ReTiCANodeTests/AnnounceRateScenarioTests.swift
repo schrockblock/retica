@@ -40,7 +40,7 @@ private func rateNetwork(_ world: MessagingWorld, ratchets: Bool = true) async -
     return RateNetwork(alice: alice, bob: bob, observer: observer, node: node, relay: relay, outer: outer)
 }
 
-@Suite @MainActor struct AnnounceRateScenarioTests {
+@Suite(.worldExclusive) @MainActor struct AnnounceRateScenarioTests {
 
     /// A phone whose socket drops every 30 s for ten minutes. Each time, its host announces on the new
     /// connection: quiet, so the hub re-points its path there (the path is refreshed by the announce

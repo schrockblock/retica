@@ -277,7 +277,7 @@ private func makeStore(_ pnIdentity: Identity, peeringCost: Double = 0, targetSt
     let gotKey = LockIsolated<Data?>(nil)
     let gotIds = LockIsolated<[Data]>([])
     await store.receive { action in                              // driven by the async offerKeyReady effect
-        if case let .endpoint(.sendRequestOverLink(lid, path, data)) = action, lid == linkID, path == "/offer" {
+        if case let .endpoint(.sendRequestOverLink(lid, path, data, _)) = action, lid == linkID, path == "/offer" {
             if case let .array(items)? = MsgPack.decodeValue(data), case let .bin(k) = items[0] { gotKey.setValue(k) }
             if case let .array(items)? = MsgPack.decodeValue(data) { gotIds.setValue(PNNodeOfferTestSupport.ids(items[1])) }
             return true

@@ -8,7 +8,7 @@ import ReTiCATransport
 /// `TCPConnID`. Node-local: each server derives IDs from the connections IT accepts, so no
 /// cross-node coordination is needed — Transport only requires locally-distinct interface IDs.
 public func tcpServerInterfaceID(_ conn: TCPConnID) -> InterfaceID {
-    InterfaceID("tcpserver:" + String(conn.rawValue))
+    InterfaceID(InterfaceID.tcpServerConnectionPrefix + String(conn.rawValue))
 }
 
 /// A TCP-SERVER DRIVER: a listening `TCPServerInterface` plus the per-connection

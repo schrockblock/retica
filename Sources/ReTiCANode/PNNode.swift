@@ -55,6 +55,12 @@ public struct PNNode {
             self.peeringCost = PropagationStore.sanitizedNonNegative(peeringCost, otherwise: 0)
             self.node = PropagationNode.State(storageLimitBytes: storageLimitBytes, targetStampCost: targetStampCost,
                                               stampCostFlexibility: stampCostFlexibility)
+            // The per-sync limit it announces is the one it applies to an incoming propagation
+            // Resource, as reference (LXMRouter.py:2555-2559); see `LXMFServiceNode.State`.
+            let propagation = Destination.hash(identityHash: identity.hash, appName: LXMessage.appName,
+                                               aspects: ["propagation"])
+            self.endpoint.linkPlane.incomingResourceLimits[propagation] =
+                LXMFNode.bytes(kilobytes: UInt64(LXMFPropagation.defaultPropagationSyncLimitKB))
         }
 
         /// Convenience: run this propagation node over a single TCP-client driver. Mirrors

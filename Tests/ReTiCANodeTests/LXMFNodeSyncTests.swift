@@ -213,7 +213,7 @@ import ComposableArchitecture
     identifyBeforeRequest = sawIdentify && !sawRequest
 
     await store.receive { action in
-        if case let .endpoint(.sendRequestOverLink(lid, path, _)) = action, lid == linkID, path == "/get" {
+        if case let .endpoint(.sendRequestOverLink(lid, path, _, _)) = action, lid == linkID, path == "/get" {
             sawRequest = true
             return true
         }
@@ -276,7 +276,7 @@ import ComposableArchitecture
     let expectedPurgeData = MsgPack.encode(.array([.null, .array([.bin(tid)])]))
     var gotPurge = false
     await store.receive { action in
-        if case let .endpoint(.sendRequestOverLink(lid, path, data)) = action,
+        if case let .endpoint(.sendRequestOverLink(lid, path, data, _)) = action,
            lid == linkID, path == "/get", data == expectedPurgeData {
             gotPurge = true
             return true
@@ -312,10 +312,10 @@ import ComposableArchitecture
     // The emitted phase-2 /get payload must be [[want], [have], .uint(positive)] — never .uint(0).
     let expected = MsgPack.encode(.array([.array([.bin(want)]),
                                           .array([.bin(have)]),
-                                          .uint(LXMFNode.propagationTransferLimitKB)]))
+                                          .uint(1000)]))
     var gotFetch = false
     await store.receive { action in
-        if case let .endpoint(.sendRequestOverLink(lid, path, data)) = action,
+        if case let .endpoint(.sendRequestOverLink(lid, path, data, _)) = action,
            lid == linkID, path == "/get", data == expected {
             gotFetch = true
             return true
@@ -323,5 +323,27 @@ import ComposableArchitecture
         return false
     }
     #expect(gotFetch, "phase-2 /get must carry [wants, haves, .uint(limit)]")
-    #expect(LXMFNode.propagationTransferLimitKB > 0, "transfer limit must be positive (0 = lxmd serves nothing)")
+    // Reference sends `delivery_per_transfer_limit`, 1000 KB by default (LXMRouter.py:174, :1810).
+    #expect(LXMFNode.deliveryTransferLimitKB == 1000 && store.state.deliveryTransferLimitKB == 1000)
+}
+
+/// The phase-2 `/get` carries the node's configured delivery limit, not a constant, and sets no
+/// response size limit: reference's client sets no `max_response_size` (LXMRouter.py:1808-1813), so
+/// an answer from a node that ignores the stated limit is still taken (ruling S40).
+@MainActor @Test func syncPhase2FetchCarriesTheConfiguredDeliveryLimit() async {
+    let linkID = Data(repeating: 0xCD, count: 16)
+    var state = LXMFNode.State(identity: Identity(),
+                               endpoint: tcpDriverEndpoint(host: "h", port: 4242, reconnectOnDrop: false))
+    state.deliveryTransferLimitKB = 70
+    let store = TestStore(initialState: state) { LXMFNode() } withDependencies: {
+        $0.continuousClock = TestClock()
+        $0.date = .constant(Date(timeIntervalSince1970: 1700000000))
+        $0.uuid = .incrementing
+        $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+    }
+    store.exhaustivity = .off
+    await store.send(.router(.delegate(.requestMessages(linkID: linkID, wants: [], haves: []))))
+    let expected = MsgPack.encode(.array([.array([]), .array([]), .uint(70)]))
+    await store.receive(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get", data: expected,
+                                                       maxResponseSize: nil)))
 }

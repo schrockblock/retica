@@ -10,7 +10,7 @@ import ComposableArchitecture
 // everything the phone writes for a while (its transport identity has not loaded), or it restarts
 // and forgets every route it held.
 
-@Suite(.timeLimit(.minutes(10))) @MainActor struct HubFaultTests {
+@Suite(.worldExclusive(minutes: 10)) @MainActor struct HubFaultTests {
 
     /// Both phones online behind the hub; the hub ignored everything alice wrote for her first
     /// minute, so it never heard her launch announce. Bob announced normally. Seventy seconds in:

@@ -26,6 +26,7 @@ private enum Seen: Equatable, Sendable {
     case failed(Data)
     case retryDue(Data, LXMFRouter.Leg)
     case fallbackDue(Data)
+    case linkClosedByUs(Data)
 }
 
 private struct Recorded: Reducer {
@@ -43,6 +44,7 @@ private struct Recorded: Reducer {
             case let .delegate(.deliveryFailed(hash)): seen = .failed(hash)
             case let .router(.retryDue(hash, leg)): seen = .retryDue(hash, leg)
             case let .router(.delegate(.propagationFallbackDue(hash))): seen = .fallbackDue(hash)
+            case let .endpoint(.closeLink(link)): seen = .linkClosedByUs(link)
             default: seen = nil
             }
             if let seen { log.withValue { $0.append(seen) } }
@@ -216,6 +218,67 @@ private func advance(_ store: TestStoreOf<Recorded>, _ clock: TestClock<Duration
         #expect(count(log, .confirmed(m.hash)) == 1)
     }
 
+    /// A lost proof tears the delivery link down, as reference's `__link_packet_timed_out` does
+    /// (LXMessage.py:638-643). It is the sender's only sign that the peer dropped the link; on a paced
+    /// radio the link's stale time is 720 s. A timeout after the confirmation closes nothing.
+    @Test func aLostProofTearsTheDeliveryLinkDown() async throws {
+        let log = LockIsolated<[Seen]>([])
+        let store = directStore(log: log)
+        let m = message("lost proof")
+        let token = try #require(await sendDirect(store, log, m))
+        await timeOut(store, token: token)
+        #expect(count(log, .linkClosedByUs(bobLink)) == 1)
+        #expect(count(log, .linkClosedByUs(pnLink)) == 0)
+        #expect(store.state.directPacketReceipts[LXMFNode.directReceiptToken(m.hash)] == nil)
+
+        let confirmed = message("confirmed first")
+        let confirmedToken = try #require(await sendDirect(store, log, confirmed))
+        await deliver(store, token: confirmedToken)
+        await timeOut(store, token: confirmedToken)
+        #expect(count(log, .linkClosedByUs(bobLink)) == 1, "a timeout after the proof closes nothing")
+    }
+
+    /// IS-32, in clock order. The router resends on its own retry timer (10 s), sooner than the first
+    /// send's receipt times out (11.25 s on a fast link), so the first send's lost proof is reported
+    /// while the resend is in flight on the same link. That timeout tears the link down: reference
+    /// would already have, at max(rtt·6, 5 ms) (Packet.py:430, LXMessage.py:638-643), and it never
+    /// has a resend outstanding to wait for. Before IS-32 only the LATEST send's timeout did, and on a
+    /// fast link that one never comes first, so every send went into a half-open link and the message
+    /// failed. The resend's own timeout, after it, closes nothing more.
+    @Test func anEarlierSendsLostProofTearsDownTheLinkCarryingTheResend() async throws {
+        let log = LockIsolated<[Seen]>([])
+        let clock = TestClock()
+        let store = directStore(log: log, clock: clock)
+        let m = message("resent before the first receipt ran out")
+        let first = try #require(await sendDirect(store, log, m))
+        await advance(store, clock, retries: 1)                             // the resend, at 10 s
+        #expect(directSends(log, m) == 2)
+        let second = try #require(token(log, m))
+        #expect(second != first, "each send has its own receipt token")
+
+        await timeOut(store, token: first)                                  // the first's receipt, at 11.25 s
+        #expect(count(log, .linkClosedByUs(bobLink)) == 1, "the first send's lost proof tears the link down")
+        #expect(store.state.directPacketReceipts[LXMFNode.directReceiptToken(m.hash)] == nil)
+
+        await timeOut(store, token: second)                                 // the resend's, at 21.25 s
+        #expect(count(log, .linkClosedByUs(bobLink)) == 1, "nothing more is closed")
+        #expect(count(log, .failed(m.hash)) == 0, "the lost proofs fail nothing: the router's attempts do")
+    }
+
+    /// The proof of an earlier send still confirms the message after a resend.
+    @Test func anEarlierSendsProofConfirmsAfterAResend() async throws {
+        let log = LockIsolated<[Seen]>([])
+        let clock = TestClock()
+        let store = directStore(log: log, clock: clock)
+        let m = message("the first proof was late")
+        let first = try #require(await sendDirect(store, log, m))
+        await advance(store, clock, retries: 1)
+        #expect(directSends(log, m) == 2)
+        await deliver(store, token: first)
+        #expect(count(log, .confirmed(m.hash)) == 1)
+        #expect(store.state.directPacketReceipts.isEmpty)
+    }
+
     /// (d) The link closes before the receipt: the message is left to the router's retry path
     /// (no confirmation, no outcome), and nothing from the closed link's receipt is taken for it.
     /// Its retry finds the link being re-established: nothing can be sent, so it counts nothing and
@@ -317,13 +380,14 @@ private func advance(_ store: TestStoreOf<Recorded>, _ clock: TestClock<Duration
         }
 
         let m = message("fresh")
-        let token = try #require(await sendDirect(seededStore, log, m))
+        _ = try #require(await sendDirect(seededStore, log, m))
         #expect(seededStore.state.directPacketReceipts[staleToken] == nil, "an entry with no pending copy was pruned")
         #expect(seededStore.state.directPacketReceipts.count == 1)
 
-        await advance(seededStore, clock, retries: 1)                       // the resend: same token, one entry
+        await advance(seededStore, clock, retries: 1)                       // the resend: same key, one entry
         #expect(directSends(log, m) == 2)
-        #expect(seededStore.state.directPacketReceipts.keys.sorted { $0.lexicographicallyPrecedes($1) } == [token])
+        #expect(seededStore.state.directPacketReceipts.keys.sorted { $0.lexicographicallyPrecedes($1) }
+                == [LXMFNode.directReceiptToken(m.hash)])
     }
 
     /// The table is emptied for a message on its confirmation, its failure and its cancel, and for a

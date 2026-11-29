@@ -114,6 +114,43 @@ public struct LXMFServiceNode {
         /// 32 MB — a mobile-appropriate cap for the store-and-forward backlog.
         public static let defaultStorageLimitBytes: Int = 32 * 1024 * 1024
 
+        /// The per-transfer limit in KB announced in field [3] (reference
+        /// `propagation_per_transfer_limit`, default `LXMFPropagation.defaultPropagationTransferLimitKB`
+        /// 256). A request to peers, applied by them when they offer to us (LXMPeer.py:375), never
+        /// to a client's upload.
+        ///
+        /// Never below 1 KB (a value under 1 is stored as 1), and the same for
+        /// `propagationSyncLimitKB`: announcing 0 makes a reference peer mark every message handled
+        /// and drop it for good (see `pnAnnounceAppData`), and a 0 sync limit would refuse every
+        /// upload.
+        public var propagationTransferLimitKB: Int = LXMFPropagation.defaultPropagationTransferLimitKB {
+            didSet {
+                if propagationTransferLimitKB < 1 { propagationTransferLimitKB = 1 }
+                applyPropagationLimit()
+            }
+        }
+        /// The per-sync limit in KB (reference `propagation_per_sync_limit`, default
+        /// `LXMFPropagation.defaultPropagationSyncLimitKB` 10,240). Never below the per-transfer
+        /// limit: `effectivePropagationSyncLimitKB` raises it as reference does (LXMRouter.py:
+        /// 185-186). The effective value is announced in field [4] and is the one limit this node
+        /// applies to an incoming propagation Resource: one whose data size is over it × 1000 bytes
+        /// is refused at its advertisement (LXMRouter.py:2555-2559), and its sender retries.
+        public var propagationSyncLimitKB: Int = LXMFPropagation.defaultPropagationSyncLimitKB {
+            didSet {
+                if propagationSyncLimitKB < 1 { propagationSyncLimitKB = 1 }
+                applyPropagationLimit()
+            }
+        }
+        public var effectivePropagationSyncLimitKB: Int { max(propagationSyncLimitKB, propagationTransferLimitKB) }
+
+        /// Write the effective per-sync limit into the link plane for our propagation destination.
+        mutating func applyPropagationLimit() {
+            let hash = Destination.hash(identityHash: client.identity.hash, appName: LXMessage.appName,
+                                        aspects: ["propagation"])
+            let kb = UInt64(max(0, effectivePropagationSyncLimitKB))
+            client.endpoint.linkPlane.incomingResourceLimits[hash] = LXMFNode.bytes(kilobytes: kb)
+        }
+
         public init(identity: Identity, endpoint: TransportEndpoint.State,
                     storageLimitBytes: Int? = State.defaultStorageLimitBytes,
                     targetStampCost: Double = LXMFPropagation.defaultPropagationStampCost,
@@ -123,6 +160,7 @@ public struct LXMFServiceNode {
             self.pn = PropagationNode.State(storageLimitBytes: storageLimitBytes, targetStampCost: targetStampCost,
                                             stampCostFlexibility: stampCostFlexibility)
             self.peering = PNPeerTable(config: peering)
+            applyPropagationLimit()
         }
 
         /// Convenience: run this node over TCP.
@@ -378,8 +416,8 @@ public struct LXMFServiceNode {
             func pnAnnounceAppData(_ state: State, nodeState: Bool) -> Data {
                 PNAnnounce(timebase: Int(date.now.timeIntervalSince1970),
                            nodeState: nodeState,
-                           perTransferLimit: LXMFPropagation.defaultPropagationTransferLimitKB,
-                           perSyncLimit: LXMFPropagation.defaultPropagationSyncLimitKB,
+                           perTransferLimit: state.propagationTransferLimitKB,
+                           perSyncLimit: state.effectivePropagationSyncLimitKB,
                            // The values `PropagationStore.ingest` actually enforces: it accepts
                            // at max(0, cost - flex).
                            targetStampCost: state.pn.store.targetStampCost,

@@ -77,7 +77,7 @@ public struct AutoEndpoint {
     /// The Transport `InterfaceID` of a peer: `auto:<nic>/<addr>`, mirroring the reference's
     /// `AutoInterfacePeer[ifname/addr]` (`AutoInterface.py:649-650`) so logs line up (spec §5.2).
     public static func autoInterfaceID(nic: String, addr: String) -> InterfaceID {
-        InterfaceID("auto:\(nic)/\(addr)")
+        InterfaceID(InterfaceID.autoPeerPrefix + "\(nic)/\(addr)")
     }
 
     public init() {}

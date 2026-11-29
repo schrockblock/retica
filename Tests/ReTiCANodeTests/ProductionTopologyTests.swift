@@ -9,7 +9,7 @@ import ComposableArchitecture
 // What ships: two phones and a propagation node, all connected only to one relay. A phone that is
 // off gets its mail from the node when it comes back, and a phone that is on gets it directly.
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct ProductionTopologyTests {
+@Suite(.worldExclusive(minutes: 15)) @MainActor struct ProductionTopologyTests {
 
     @Test(arguments: MessageSize.allCases)
     func aMessageToAPhoneThatIsOffIsLeftWithTheNodeAndCollected(size: MessageSize) async {

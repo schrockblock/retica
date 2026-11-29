@@ -82,7 +82,29 @@ import ComposableArchitecture
 // signal reports (RSSI/SNR nil), REQ retransmission (nothing is lost, so none is asked for),
 // MeshCore BIND (one channel, never rebound), and the radio's own LoRa airtime on Meshtastic and
 // MeshCore (their pacing is the interface's, which covers it). The RNode airtime is bitrate-only
-// (no preamble or header symbols).
+// (no preamble or header symbols). A node's frames on all its radios are carried in the order they
+// went on the air; two written at the same virtual instant on two radios are a tie the real world
+// leaves open, broken by the world's `radioTieOrder` (`RadioTieOrder`, a fixed, named order; a
+// scenario whose result depends on it asserts each order). Across the KINDS of medium a pass carries
+// in a fixed code order (TCP, the LAN, the listener, the radios, BLE), not by write time.
+//
+// Determinism: wherever the world walks a Set or a Dictionary and the walk decides what a node is
+// told first (sockets, accepted connections, BLE channels, radios), it walks a sorted order, so the
+// process's hash seed never decides a run (fix round 2 of Task 11c, ruling S25). Production's own
+// Dictionary orders are left to vary. A step ends only on quiet (WorldQuiet.swift, Task 11e): every
+// job on the main serial executor, judged by what the world sees and not by real time, with stamp
+// searches waited for and the clock moved from one pending deadline to the next. So a run repeats:
+// the same frames at the same virtual times (`WorldDeterminismTests`). `WORLD_TRACE` set prints
+// what the world carries and every action of every messenger.
+//
+// Push: what the relay wrote for a client it could not reach is what the push hub would push
+// (`pushedPackets`). `extensionProves` stands for the phone's notification service extension, which
+// proves a pushed DATA packet before the app runs; the proof reaches the relay on its slot for the
+// client and is forwarded by the relay's own Transport. Not modelled: the extension's time budget
+// and key access, a proof lost on the way to the hub, a packet the extension cannot decrypt. A test
+// that hands pushed packets to the app without calling it models a phone with no extension (and
+// `foreground(injecting:)` hands them in while the hub slot is still connecting, so a proof the
+// app makes then is dropped).
 //
 // Restarts: `relaunch(_:restoring:)` ends a client's process and starts a new one with the same
 // identity, handing back whatever the test chooses of what the host had saved. A relaunched node
@@ -238,6 +260,23 @@ struct SavedSession {
     /// The announce governor's memory (`LXMFNode.State.lastFullAnnounce`, `.lastFullAnnounceContent`).
     var lastFullAnnounce: [InterfaceID: Date] = [:]
     var lastFullAnnounceContent: [InterfaceID: Data] = [:]
+}
+
+/// A propagation node that, when `ignoresClientLimit`, serves a `/get` as if the client had stated
+/// no transfer limit: it drops the limit `LXMFServiceNode` parsed from the request's third element
+/// before the propagation store applies it (an LXMF node from before that element, or one that does
+/// not read it). Everything else is the real node.
+private struct NodeIgnoringClientLimit: Reducer {
+    let ignoresClientLimit: Bool
+    typealias State = LXMFServiceNode.State
+    typealias Action = LXMFServiceNode.Action
+    func reduce(into state: inout State, action: Action) -> Effect<Action> {
+        if ignoresClientLimit, case let .pn(.messagesRequested(dest, wants, haves, .some)) = action {
+            return .send(.pn(.messagesRequested(destinationHash: dest, wants: wants, haves: haves,
+                                                transferLimitBytes: nil)))
+        }
+        return LXMFServiceNode().reduce(into: &state, action: action)
+    }
 }
 
 /// Runs `tap` on every action before `base` reduces it.
@@ -462,7 +501,11 @@ struct Wiring: Sendable {
     /// The virtual time (since the world began) each datagram in `lanOut` was written, same index.
     let lanOutAt = LockIsolated<[Duration]>([])
     let lanSessions = LockIsolated<[AsyncStream<AutoSocketEvent>.Continuation]>([])
-    let clock: TestClock<Duration>
+    /// The world's clock, which the nodes sleep on (`WorldClock`: it keeps every pending deadline).
+    let worldClock: WorldClock
+    var clock: TestClock<Duration> { worldClock.base }
+    /// What the world sees the node do (WorldQuiet.swift): every driver call is noted.
+    var activity: WorldActivity { worldClock.activity }
     let epoch: TestClock<Duration>.Instant
     /// Whether the client's sockets redial after a drop.
     let reconnectOnDrop: Bool
@@ -486,11 +529,11 @@ struct Wiring: Sendable {
 
     /// Ids, keys and tokens for the node named `name`, derived from the name so a relaunched node
     /// (same device) keeps them.
-    init(name: String, sockets: [String: Socket], nic: AutoNIC, preset: MeshtasticPreset?, clock: TestClock<Duration>,
+    init(name: String, sockets: [String: Socket], nic: AutoNIC, preset: MeshtasticPreset?, clock: WorldClock,
          epoch: TestClock<Duration>.Instant, reconnectOnDrop: Bool, draws: LockIsolated<UInt64>) {
         self.sockets = sockets
         self.nic = nic
-        self.clock = clock
+        self.worldClock = clock
         self.epoch = epoch
         self.reconnectOnDrop = reconnectOnDrop
         self.draws = draws
@@ -517,36 +560,51 @@ struct Wiring: Sendable {
                           offline: .disconnected(reason: "radio link lost"))
     }
 
+    /// The sockets by key: the order the world walks them in wherever the order can decide what a
+    /// node is told first (a Dictionary's own order follows the process's hash seed).
+    var socketsInOrder: [Socket] { sockets.values.sorted { $0.key < $1.key } }
+
     /// One TCP-client slot per socket.
     var tcpClients: IdentifiedArrayOf<TCPEndpoint.State> {
-        IdentifiedArray(uniqueElements: sockets.values.sorted { $0.key < $1.key }.map {
+        IdentifiedArray(uniqueElements: socketsInOrder.map {
             TCPEndpoint.State(host: $0.host, port: Socket.port, reconnectOnDrop: reconnectOnDrop,
                               interfaceID: InterfaceID("tcp:\($0.host)"))
         })
     }
 
     func apply(_ values: inout DependencyValues) {
+        // Every driver call below is activity the world sees (`WorldActivity.note`).
+        let activity = activity
         values.tcpConnectionPool = TCPConnectionPool(connection: { key in
             guard let socket = sockets[key] else {
                 return TCPConnection(open: { _, _ in AsyncStream { $0.finish() } }, send: { _ in }, close: { })
             }
             return TCPConnection(
-                open: { _, _ in socket.open() },
+                open: { _, _ in
+                    activity.note()
+                    return socket.open()
+                },
                 send: { frame in
+                    activity.note()
                     let at = epoch.duration(to: clock.now)
                     socket.out.withValue { $0.append((frame, at)) }
                 },
-                close: { socket.close() })
+                close: {
+                    activity.note()
+                    socket.close()
+                })
         })
         values.autoInterfaceDriver = AutoInterfaceDriver(
             interfaces: { [nic] },
             run: { _ in
+                activity.note()
                 let session = AsyncStream<AutoSocketEvent>.makeStream()
                 lanSessions.withValue { $0.append(session.continuation) }
                 return session.stream
             },
-            rebind: { _ in }, unbind: { _ in },
+            rebind: { _ in activity.note() }, unbind: { _ in activity.note() },
             sendMulticast: { _, token, _ in
+                activity.note()
                 let at = epoch.duration(to: clock.now)
                 lanOut.withValue {
                     $0.append(.multicast(token: token))
@@ -555,6 +613,7 @@ struct Wiring: Sendable {
                 return .sent
             },
             sendUnicast: { addr, _, port, datagram in
+                activity.note()
                 let at = epoch.duration(to: clock.now)
                 lanOut.withValue {
                     $0.append(.unicast(addr: addr, port: port, datagram: datagram))
@@ -562,64 +621,109 @@ struct Wiring: Sendable {
                 }
                 return .sent
             },
-            stop: { lanSessions.value.last?.finish() })
+            stop: {
+                activity.note()
+                lanSessions.value.last?.finish()
+            })
         // Wall time follows the test clock, so timeouts and measured round trips are virtual time.
         let now = DateGenerator {
             let d = epoch.duration(to: clock.now).components
             return MessagingWorld.base.addingTimeInterval(Double(d.seconds) + Double(d.attoseconds) / 1e18)
         }
-        let at: @Sendable () -> Duration = { epoch.duration(to: clock.now) }
+        // When a driver call was made; every caller of it is a driver call, so it notes activity.
+        let at: @Sendable () -> Duration = {
+            activity.note()
+            return epoch.duration(to: clock.now)
+        }
         // Radios: the real interfaces pace and fragment on the world's clock; the drivers only carry.
         let mesh = mesh, core = core, rnode = rnode, ble = ble, listener = listener
         values.meshtasticDriver = MeshtasticDriver(
-            start: { _ in mesh.start() },
+            start: { _ in
+                activity.note()
+                return mesh.start()
+            },
             send: { frame in
                 mesh.record(frame, at: at())
                 return true
             },
-            stop: { mesh.stop() })
-        values.meshtasticClock = clock
+            stop: {
+                activity.note()
+                mesh.stop()
+            })
+        values.meshtasticClock = worldClock
         values.meshtasticDate = now
         let packetID = corePacketID
         values.meshCoreDriver = MeshCoreDriver(
-            start: { _ in core.start() },
+            start: { _ in
+                activity.note()
+                return core.start()
+            },
             send: { datagram in
                 core.record(datagram, at: at())
                 return true
             },
-            removeChannel: { true },
-            stop: { core.stop() })
-        values.meshCoreClock = clock
+            removeChannel: {
+                activity.note()
+                return true
+            },
+            stop: {
+                activity.note()
+                core.stop()
+            })
+        values.meshCoreClock = worldClock
         values.meshCoreDate = now
         values.meshCoreRandom = MeshCoreRandom(packetID: { packetID }, bindDelay: { .seconds(3) })
         // An RNode carries whole packets; its firmware holds each for its airtime, so the driver's
         // send returns (and the packet is heard) only once that time has passed.
         values.rnodeDriver = RNodeDriver(
-            start: { _ in rnode.start() },
+            start: { _ in
+                activity.note()
+                return rnode.start()
+            },
             send: { packet in
-                do { try await clock.sleep(for: WorldRadio.rnodeAirtime(packet.count)) } catch { return false }
+                do { try await worldClock.sleep(for: WorldRadio.rnodeAirtime(packet.count)) } catch { return false }
                 rnode.record(packet, at: at())
                 return true
             },
-            stop: { rnode.stop() })
+            stop: {
+                activity.note()
+                rnode.stop()
+            })
         values.bleDriver = BLEDriver(
-            start: { _ in ble.start() },
+            start: { _ in
+                activity.note()
+                return ble.start()
+            },
             readIdentity: { ble.record(.readIdentity($0), at: at()) },
             openChannel: { ble.record(.openChannel($0), at: at()) },
             openL2CAPChannel: { handle, _ in ble.record(.openChannel(handle), at: at()) },
             send: { channel, fragments in ble.record(.send(channel, fragments), at: at()) },
             closeChannel: { ble.record(.close($0), at: at()) },
-            disconnect: { _ in },
+            disconnect: { _ in activity.note() },
             stop: { ble.stop(at: at()) })
         values.bleDate = now
         values.tcpListener = TCPListener(
-            listen: { _ in listener.listen() },
+            listen: { _ in
+                activity.note()
+                return listener.listen()
+            },
             send: { conn, frame in listener.sends.withValue { $0.append((conn, frame, at())) } },
-            close: { conn in listener.closes.withValue { $0.append(conn) } },
-            stop: { listener.stop() })
-        values.continuousClock = clock
+            close: { conn in
+                activity.note()
+                listener.closes.withValue { $0.append(conn) }
+            },
+            stop: {
+                activity.note()
+                listener.stop()
+            })
+        values.continuousClock = worldClock
         values.date = now
         values.transportDate = now
+        // Stamp searches run in real time; the world waits for each to end before a step does
+        // (WorldQuiet.swift), so a search takes no virtual time.
+        values.lxmfStampGenerator = WorldActivity.counting(values.lxmfStampGenerator, activity)
+        values.pathRequestStampGenerator = WorldActivity.counting(values.pathRequestStampGenerator, activity)
+        values.destinationStampGenerator = WorldActivity.counting(values.destinationStampGenerator, activity)
         values.uuid = .incrementing
         values.withRandomNumberGenerator = WithRandomNumberGenerator(SystemRandomNumberGenerator())
         // The test default is a fixed ramp, which gives every path request the same tag, and a hub
@@ -675,8 +779,29 @@ final class MessagingWorld {
     /// Dials waiting out the connect timeout: the socket, its node, which of its dials it is, when
     /// it was made.
     var pendingDials: [(socket: Socket, node: NetworkPort, dial: Int, dialedAt: Duration)] = []
+    /// How a tie between two radio frames one node wrote at the same instant is carried
+    /// (`carryRadios`).
+    var radioTieOrder: RadioTieOrder
 
-    init() { epoch = clock.now }
+    /// What the world sees its nodes do, and when that has stopped (WorldQuiet.swift).
+    let activity = WorldActivity()
+    /// The LXMF stamp searches of the messengers made from now on; nil, the real ones. Counted
+    /// like the real ones (`WorldActivity.counting`). `WorldDeterminismTests` makes one that takes
+    /// real time.
+    var stampGenerator: LXMFStampGenerator?
+    /// The recording on when the world was made (`WorldRecording`), if any.
+    private let recording = WorldRecording.sink
+    /// `clock` as the nodes sleep on it (see `WorldClock`).
+    let worldClock: WorldClock
+
+    init(radioTieOrder: RadioTieOrder = .processDefault) {
+        epoch = clock.now
+        worldClock = WorldClock(base: clock, activity: activity)
+        self.radioTieOrder = radioTieOrder
+        // Before any store exists: each `TestStore` keeps the executor setting it found and puts it
+        // back when released, so every store of the world finds it on (WorldQuiet.swift).
+        MainSerial.keep()
+    }
 
     /// Virtual time since the world began. Zero means no timer of any node has had to fire.
     var elapsed: Duration { epoch.duration(to: clock.now) }
@@ -712,7 +837,7 @@ final class MessagingWorld {
         for case let .meshtastic(p) in media { preset = p }
         let wiring = Wiring(name: name, sockets: Dictionary(uniqueKeysWithValues: sockets.map { ($0.key, $0) }),
                             nic: AutoNIC(name: "en0", index: 4, linkLocals: [linkLocal]), preset: preset,
-                            clock: clock, epoch: epoch, reconnectOnDrop: reconnectOnDrop,
+                            clock: worldClock, epoch: epoch, reconnectOnDrop: reconnectOnDrop,
                             draws: draws)
         let port = NetworkPort(name: name, media: media, uplinkTo: uplinkTo, isRelay: relayClients != nil,
                                dialsListener: listener, wiring: wiring)
@@ -777,10 +902,23 @@ final class MessagingWorld {
         let journal = Messenger.Journal()
         let wiring = port.wiring
         let store = TestStore(initialState: state) {
-            Tapped(base: LXMFNode(), tap: { action in journal.record(action) },
-                   after: { state in journal.sampleAttempts(state.router.pendingDeliveries) })
+            Tapped(base: LXMFNode(), tap: { action in
+                       wiring.activity.note()
+                       journal.record(action)
+                       if MessagingWorld.tracing {
+                           print("TRACE \(wiring.epoch.duration(to: wiring.clock.now)) act \(name) \(String(describing: action).prefix(160))")
+                       }
+                   },
+                   after: { state in
+                       journal.sampleAttempts(state.router.pendingDeliveries)
+                       journal.sampleLinkKeys(state.endpoint.linkPlane.links)
+                       journal.sampleSenderTransfers(state.endpoint.linkPlane.links)
+                   })
         } withDependencies: {
             wiring.apply(&$0)
+            if let generator = stampGenerator {
+                $0.lxmfStampGenerator = WorldActivity.counting(generator, wiring.activity)
+            }
         }
         store.exhaustivity = .off
         let messenger = Messenger(name: name, identity: identity, store: store, port: port, journal: journal,
@@ -798,18 +936,24 @@ final class MessagingWorld {
     ///
     /// With `reenablesNodeModeOnReconnect`, the host sends `setNodeMode(true)` on every interface
     /// that comes up after the first enable, as ReTiCAMsgr does for its own node mode.
+    ///
+    /// `configure` edits the node's state before its store is made (its limits, for one).
     func propagationHost(_ name: String, on media: Set<Medium> = [.hub],
                          reconnectingUplinks: Bool = false,
-                         reenablesNodeModeOnReconnect: Bool = false) -> PropagationHost {
+                         reenablesNodeModeOnReconnect: Bool = false,
+                         ignoresClientLimit: Bool = false,
+                         configure: (inout LXMFServiceNode.State) -> Void = { _ in }) -> PropagationHost {
         let port = makePort(name, media, linkLocal: newLinkLocal(), reconnectOnDrop: reconnectingUplinks)
         let identity = Identity()
-        let state = LXMFServiceNode.State(identity: identity, endpoint: endpoint(port), targetStampCost: 1)
+        var state = LXMFServiceNode.State(identity: identity, endpoint: endpoint(port), targetStampCost: 1)
+        configure(&state)
         let stored = LockIsolated(0)
         let served = LockIsolated(0)
         let connected = LockIsolated<[InterfaceID]>([])
         let wiring = port.wiring
         let store = TestStore(initialState: state) {
-            Tapped(base: LXMFServiceNode()) { action in
+            Tapped(base: NodeIgnoringClientLimit(ignoresClientLimit: ignoresClientLimit)) { action in
+                wiring.activity.note()
                 switch action {
                 case let .delegate(.messagesStored(entries)): stored.withValue { $0 += entries.count }
                 case let .pn(.delegate(.deliverMessages(_, entries))): served.withValue { $0 += entries.count }
@@ -844,7 +988,8 @@ final class MessagingWorld {
                             uplinkTo: upstream ?? "relay", relayClients: clients)
         let wiring = port.wiring
         let store = TestStore(initialState: endpoint(port)) {
-            TransportEndpoint()
+            // Every action is activity the world sees (WorldQuiet.swift).
+            Tapped(base: TransportEndpoint()) { _ in wiring.activity.note() }
         } withDependencies: {
             wiring.apply(&$0)
         }
@@ -954,7 +1099,7 @@ final class MessagingWorld {
     /// never told about the drop, so the relay's link and path state survive it (a real server would
     /// tear down the spawned interface).
     func dropSocket(of port: NetworkPort) {
-        for socket in port.wiring.sockets.values where socket.role == .uplink {
+        for socket in port.wiring.socketsInOrder where socket.role == .uplink {
             socket.down.setValue(true)
             socket.up.setValue(false)
             socket.input.yield(.disconnected(reason: "dropped"))
@@ -1019,7 +1164,7 @@ final class MessagingWorld {
         for sender in ports where !sender.outputHeld {
             if carryDeaths(of: sender) { moved = true }
             if carryDials(of: sender) { moved = true }
-            for socket in sender.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
+            for socket in sender.wiring.socketsInOrder {
                 let frames = socket.out.value
                 while sender.carried[socket.key, default: 0] < frames.count {
                     let (frame, writtenAt) = frames[sender.carried[socket.key, default: 0]]
@@ -1051,7 +1196,7 @@ final class MessagingWorld {
                         if target.wiring.listener.deliver(.data(TCPConnID(current.conn), frame)) {
                             target.noteHeard(on: .tcpServer, from: sender.name)
                         }
-                        await Task.megaYield()
+                        await activity.quiet()
                         continue
                     }
                     if socket.role == .uplink, let deafUntil = sender.deafUntil, writtenAt < deafUntil { continue }
@@ -1074,7 +1219,8 @@ final class MessagingWorld {
                         destination.input.yield(.data(carriedFrame))
                         receiver.noteHeard(on: socket.medium, from: sender.name)
                     }
-                    await Task.megaYield()
+                    trace("tcp \(sender.name)>\(receivers.map(\.port.name)) \(carriedFrame.count)B")
+                    await activity.quiet()
                 }
             }
             let datagrams = sender.wiring.lanOut.value
@@ -1105,7 +1251,12 @@ final class MessagingWorld {
                         receiver.noteHeard(on: .lan, from: sender.name)
                     }
                 }
-                await Task.megaYield()
+                switch datagram {
+                case .multicast: trace("lan \(sender.name) multicast")
+                case let .unicast(addr, port, payload):
+                    trace("lan \(sender.name)>\(addr):\(port) \(payload.count)B")
+                }
+                await activity.quiet()
             }
             if await carryListener(of: sender) { moved = true }
             if await carryRadios(of: sender) { moved = true }
@@ -1136,8 +1287,11 @@ final class MessagingWorld {
             }
             // The host's reaction to an interface coming up (AppFeature `.interfaceConnected`). The
             // first connect, before delivery is registered, registers instead (`comeOnline`).
+            // `T8_SILENT_HOST` set (harness mutation) makes every host silent, as
+            // `announcesOnReconnect: false` does for one.
             let connected = node.takeConnectedInterfaces()
-            guard node.announcesOnReconnect, node.port.online,
+            guard node.announcesOnReconnect, ProcessInfo.processInfo.environment["T8_SILENT_HOST"] == nil,
+                  node.port.online,
                   node.store.state.deliveryDestinationHash != nil else { continue }
             for id in connected {
                 await node.store.send(.announceDeliveryOnInterface(id))
@@ -1160,48 +1314,55 @@ final class MessagingWorld {
         return announced
     }
 
-    /// Run the network until nothing has moved for a while. Virtual time does not pass. Work a node
-    /// does off the main actor (a stamp search) may still be going: wait for its result with
-    /// `run(until:)`.
+    /// Diagnosis: with `WORLD_TRACE` set, every frame, datagram and radio frame the world carries and
+    /// every action a messenger reduces is printed, with its virtual time (TRACE lines).
+    nonisolated static let tracing = ProcessInfo.processInfo.environment["WORLD_TRACE"] != nil
+
+    /// What the world carried, in order, with when: printed under `WORLD_TRACE`, recorded while a
+    /// `WorldRecording` is on (`WorldDeterminismTests` compares two runs' records).
+    func trace(_ line: @autoclosure () -> String) {
+        guard Self.tracing || recording != nil else { return }
+        let entry = "\(elapsed) \(line())"
+        recording?.withValue { $0.append(entry) }
+        if Self.tracing { print("TRACE \(entry)") }
+    }
+
+    /// Run the network until it is quiet (`WorldActivity.quiet()`, WorldQuiet.swift): nothing the
+    /// nodes are doing is still going, nothing written is left to carry, and no host has anything
+    /// left to do. Virtual time does not pass. A stamp search, work a node does in real time, is
+    /// waited for, so it takes no virtual time. Before Task 11e a step ended after four idle passes
+    /// 300 µs apart in real time, and what was still in flight then ran after the clock had moved
+    /// on (review F-1).
     ///
     /// With `stopWhen`, stops as soon as it holds after a pass of carrying, instead of running to
     /// quiet: the way to act in the middle of an exchange that would otherwise finish in one go.
     func settle(stopWhen: (() -> Bool)? = nil) async {
-        var idle = 0
-        while idle < 4 {
-            await Task.megaYield()
+        while true {
+            await activity.quiet()
             var moved = await carry()
             if await drain() { moved = true }
             if let stopWhen, stopWhen() { return }
-            if moved {
-                idle = 0
-            } else {
-                idle += 1
-                try? await Task.sleep(for: .microseconds(300))
-            }
+            if !moved { return }
         }
     }
 
-    /// Run the network, without virtual time passing, until `done` holds. False when it never did
-    /// within `timeout` of real time.
+    /// Run the network, without virtual time passing, until it is quiet; whether `done` then holds.
+    /// A quiet network does nothing more until time passes, so one settle decides it. `timeout` is
+    /// no longer used (it bounded a real-time wait before Task 11e).
     @discardableResult
     func run(until done: () -> Bool, timeout: Duration = .seconds(20), promptly: Bool = false) async -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while true {
-            if promptly {
-                await withoutActuallyEscaping(done) { await settle(stopWhen: $0) }
-            } else {
-                await settle()
-            }
+        if promptly {
+            await withoutActuallyEscaping(done) { await settle(stopWhen: $0) }
             if done() { return true }
-            if ContinuousClock.now >= deadline { return false }
-            try? await Task.sleep(for: .milliseconds(2))
         }
+        await settle()
+        return done()
     }
 
     /// Let virtual time pass, `step` seconds at a time, running the network after each step.
-    /// Timers still fire in order inside a step; only the carrying of what they send waits for its
-    /// end. Use a larger step for a long wait in which nothing has to arrive promptly (waiting out
+    /// Timers still fire in order inside a step, and all that one wakes runs to quiet before time
+    /// moves on to the next (`WorldClock.advance`); only the carrying of what they send waits for
+    /// the step's end. Use a larger step for a long wait in which nothing has to arrive promptly (waiting out
     /// the retries to an unreachable peer): each step costs real time, and under a loaded test run
     /// hundreds of them add up.
     ///
@@ -1219,7 +1380,7 @@ final class MessagingWorld {
         while left > 0 {
             var now = min(step, left)
             if let due = secondsToNextProbe(), due < now { now = due }
-            await clock.advance(by: .seconds(now))
+            await worldClock.advance(by: .seconds(now))
             await settle()
             left -= now
         }
@@ -1240,17 +1401,17 @@ final class MessagingWorld {
         return max(1, Int(due.timeIntervalSince(current).rounded(.up)))
     }
 
-    /// Let up to `seconds` of virtual time pass, stopping as soon as `done` holds. At each second
-    /// the nodes get a moment of real time to finish work they do off the main actor.
+    /// Let up to `seconds` of virtual time pass, 1 s at a time, stopping as soon as `done` holds.
+    /// After each second the network runs to quiet (`settle`), work done off the main actor included.
     ///
     /// With `promptly`, `done` is also checked between passes of carrying frames, so it can be
     /// caught part-way through an exchange that finishes within one second of virtual time.
     @discardableResult
     func advance(upTo seconds: Int, promptly: Bool = false, until done: () -> Bool) async -> Bool {
-        if await run(until: done, timeout: .milliseconds(50), promptly: promptly) { return true }
+        if await run(until: done, promptly: promptly) { return true }
         for _ in 0..<seconds {
-            await clock.advance(by: .seconds(1))
-            if await run(until: done, timeout: .milliseconds(50), promptly: promptly) { return true }
+            await worldClock.advance(by: .seconds(1))
+            if await run(until: done, promptly: promptly) { return true }
         }
         return false
     }
@@ -1289,12 +1450,14 @@ final class MessagingWorld {
         return count
     }
 
-    /// Stop every node.
+    /// Stop every node, then check how close a chain of work came to being cut by a quiet
+    /// (`WorldActivity.reportLongChain`, WorldQuiet.swift).
     func shutDown() async {
         for node in messengers where node.port.online { await node.store.send(.endpoint(.stop)) }
         for host in propagationHosts where host.port.online { await host.store.send(.client(.endpoint(.stop))) }
         for relay in relays where relay.port.online { await relay.store.send(.stop) }
         await settle()
+        activity.reportLongChain()
     }
 
     /// What the host app does on a push wake, before its hub socket is up: ratchets, interfaces,
@@ -1321,7 +1484,7 @@ final class MessagingWorld {
     func connect(_ port: NetworkPort) {
         port.online = true
         // A dial to a listener is answered when the world carries it (`carryDials`).
-        for socket in port.wiring.sockets.values {
+        for socket in port.wiring.socketsInOrder {
             if case .listener = socket.role { continue }
             socket.up.setValue(true)
             socket.input.yield(.connected)
@@ -1350,8 +1513,9 @@ private extension MessagingEvent {
 /// A messaging client, driven the way the host app drives it.
 @MainActor
 final class Messenger {
-    /// What the host app was told, and what it would have written to disk as it went.
-    fileprivate final class Journal: Sendable {
+    /// What the host app was told, and what it would have written to disk as it went. Internal (not
+    /// fileprivate) so MessengerJournalTests can feed its samplers synthetic states.
+    final class Journal: Sendable {
         let events = LockIsolated<[MessagingEvent]>([])
         let receivedHashes = LockIsolated<[Data]>([])
         let lookedFor = LockIsolated<[Data]>([])
@@ -1374,6 +1538,65 @@ final class Messenger {
         /// Every interface that came up, and went down, with how many times.
         let ups = LockIsolated<[InterfaceID: Int]>([:])
         let downs = LockIsolated<[InterfaceID: Int]>([:])
+        /// Every announce and path request this client's Transport handed an interface, in order,
+        /// one entry per interface (`Messenger.controlMark`).
+        let controlOut = LockIsolated<[ControlPacket]>([])
+        /// Every PROOF packet that reached this client's Transport (context, destination, interface).
+        let proofsIn = LockIsolated<[String]>([])
+        /// Every LINKREQUEST this client's Transport handed an interface: its destination and packet
+        /// hash (one request on three interfaces is one hash), in order (`Messenger.linkRequestMark`).
+        let linkRequestsOut = LockIsolated<[(destination: Data, hash: Data)]>([])
+        /// Propagated copies the router started uploading to a node (as a Resource or a packet), in order.
+        /// (true: as a Resource.)
+        let propagatedUploads = LockIsolated<[Bool]>([])
+        /// Every link the router asked for (`.requestLink`), by destination, in order.
+        let routerLinkAsks = LockIsolated<[Data]>([])
+        /// This client's outbound Resources that failed while still ADVERTISED with every
+        /// advertisement spent (the first and `ResourceTransfer.Const.maxAdvRetries` resends, reference
+        /// Resource.py:132, :590-600): the receiver never asked for a part. A Resource failing any
+        /// other way (a mid-transfer timeout, a lost proof, a rejection) is not counted.
+        let advertisementsExhausted = LockIsolated(0)
+        /// Each outbound transfer's last state seen while it was not failed: whether it was still
+        /// advertised with no advertisement left. Read when it fails or disappears.
+        let lastAdvertisedSpent = LockIsolated<[UUID: Bool]>([:])
+
+        func sampleSenderTransfers(_ links: IdentifiedArrayOf<LinkSession.State>) {
+            // Per outbound transfer: (failed, advertised with no advertisement left).
+            var seenNow: [UUID: (failed: Bool, spent: Bool)] = [:]
+            for link in links {
+                for transfer in link.transfers where transfer.role == .sender {
+                    seenNow[transfer.id] = (transfer.status == .failed,
+                                            transfer.status == .advertised && transfer.advRetriesLeft == 0)
+                }
+            }
+            let seen = seenNow
+            let exhausted = lastAdvertisedSpent.withValue { last -> Int in
+                var count = 0
+                for (id, spent) in last where seen[id] == nil || seen[id]?.failed == true {
+                    if spent { count += 1 }
+                    last[id] = nil
+                }
+                for (id, now) in seen where !now.failed { last[id] = now.spent }
+                return count
+            }
+            if exhausted > 0 { advertisementsExhausted.withValue { $0 += exhausted } }
+        }
+
+        /// An announce (`fullAnnounceOf`: its destination, when not a path response) or a path request
+        /// (`requested` and `tag`) handed to `interface`.
+        struct ControlPacket: Sendable {
+            var interface: InterfaceID
+            var fullAnnounceOf: Data?
+            var requested: Data?
+            var tag: Data?
+            /// A path request the router asked for as a rediscovery (`.rediscoverPath`: reference's
+            /// direct `RNS.Transport.request_path`, LXMRouter.py:3133), not through its debounced
+            /// `request_path`.
+            var rediscovery = false
+        }
+        /// Whether the router's most recent path delegate was a rediscovery: the Transport request
+        /// it leads to is reduced right after it (`LXMFNode`, `.rediscoverPath` / `.requestPath`).
+        let lastPathAskWasRediscovery = LockIsolated(false)
 
         func sampleAttempts(_ pending: [LXMFRouter.DeliveryKey: LXMFRouter.PendingDelivery]) {
             var seen: [Data: Int] = [:]
@@ -1385,9 +1608,25 @@ final class Messenger {
             }
         }
 
+        /// Every link's destination and session key, by link id, sampled after every action, so a
+        /// link that opens and closes inside one step of the world is still known (`LinkKeys`).
+        let linkKeys = LockIsolated<[Data: (destination: Data, key: Data)]>([:])
+
+        func sampleLinkKeys(_ links: IdentifiedArrayOf<LinkSession.State>) {
+            let fresh = links.filter { !$0.sessionKey.isEmpty }.map { ($0.linkID, $0.destinationHash, $0.sessionKey) }
+            guard !fresh.isEmpty else { return }
+            linkKeys.withValue { keys in
+                for (id, destination, key) in fresh where keys[id] == nil { keys[id] = (destination, key) }
+            }
+        }
+
         func record(_ action: LXMFNode.Action) {
             switch action {
             case let .endpoint(.transport(.received(id, raw))):
+                if let packet = Packet(raw: raw), packet.packetType == .proof {
+                    let line = "\(packet.context) \(packet.destinationHash.prefix(4).hexString) on \(id.rawValue)"
+                    proofsIn.withValue { $0.append(line) }
+                }
                 if let packet = Packet(raw: raw), packet.packetType == .data || packet.packetType == .linkRequest {
                     let destination = packet.destinationHash
                     arrivals.withValue { $0.append((destination, id)) }
@@ -1416,8 +1655,42 @@ final class Messenger {
             case let .endpoint(.transport(.interfaceDisconnected(id))):
                 interfaceChanges.withValue { $0.append((id, false)) }
                 downs.withValue { $0[id, default: 0] += 1 }
+            case .router(.delegate(.rediscoverPath)):
+                lastPathAskWasRediscovery.setValue(true)
+            case .router(.delegate(.requestPath)):
+                lastPathAskWasRediscovery.setValue(false)
             case let .endpoint(.delegate(.ratchetsChanged(_, ring))):
                 ratchetRing.setValue(ring)
+            case let .endpoint(.linkPlane(.delegate(.transmit(_, raw)))):
+                // Link packets leave through the link plane, not Transport's transmit.
+                guard let packet = Packet(raw: raw), packet.packetType == .linkRequest else { break }
+                let entry = (destination: packet.destinationHash, hash: packet.packetHash)
+                linkRequestsOut.withValue { $0.append(entry) }
+            case let .router(.delegate(.requestLink(dest))):
+                routerLinkAsks.withValue { $0.append(dest) }
+            case .router(.delegate(.sendPropagated)):
+                propagatedUploads.withValue { $0.append(true) }
+            case .router(.delegate(.sendPropagatedPacket)):
+                propagatedUploads.withValue { $0.append(false) }
+            case let .endpoint(.transport(.delegate(.transmit(id, raw)))):
+                guard let packet = Packet(raw: raw) else { break }
+                if packet.packetType == .linkRequest {
+                    let entry = (destination: packet.destinationHash, hash: packet.packetHash)
+                    linkRequestsOut.withValue { $0.append(entry) }
+                }
+                if packet.packetType == .announce {
+                    let full = packet.context != .pathResponse ? packet.destinationHash : nil
+                    controlOut.withValue { $0.append(ControlPacket(interface: id, fullAnnounceOf: full)) }
+                } else if packet.destinationHash == Transport.pathRequestDestinationHash {
+                    let payload = packet.payload
+                    let tag = payload.count == Transport.pathRequestLegacyLength
+                        ? Data(payload.dropFirst(16).prefix(16)) : Data(payload.dropFirst(32).prefix(16))
+                    let rediscovery = lastPathAskWasRediscovery.value
+                    controlOut.withValue {
+                        $0.append(ControlPacket(interface: id, requested: Data(payload.prefix(16)), tag: tag,
+                                                rediscovery: rediscovery))
+                    }
+                }
             default:
                 break
             }
@@ -1492,6 +1765,82 @@ final class Messenger {
         return nil
     }
 
+    /// How many announces and path requests this client's Transport has handed an interface so far:
+    /// a mark for `fullAnnouncesSent(since:)` and `pathRequestsSent(for:since:)`.
+    var controlMark: Int { journal.controlOut.value.count }
+
+    /// Full announces (context NONE) of this client's delivery destination its Transport handed an
+    /// interface after `mark`, one per interface it went on (whatever the medium).
+    func fullAnnouncesSent(since mark: Int) -> Int {
+        journal.controlOut.value.dropFirst(mark).filter { $0.fullAnnounceOf == address }.count
+    }
+
+    /// Distinct path requests (by their tag) for `destination` this client's Transport sent after
+    /// `mark`: one request on three interfaces counts once (reference debounces requests, not copies).
+    func pathRequestsSent(for destination: Data, since mark: Int) -> Int {
+        Set(journal.controlOut.value.dropFirst(mark).filter { $0.requested == destination }.compactMap(\.tag)).count
+    }
+
+    /// The distinct path requests (by tag) for `destination` after `mark`, in the order first sent,
+    /// each with whether the router asked for it as a rediscovery (`ControlPacket.rediscovery`).
+    func pathRequestKinds(for destination: Data, since mark: Int) -> [Bool] {
+        var seen: Set<Data> = []
+        var kinds: [Bool] = []
+        for entry in journal.controlOut.value.dropFirst(mark) where entry.requested == destination {
+            guard let tag = entry.tag, seen.insert(tag).inserted else { continue }
+            kinds.append(entry.rediscovery)
+        }
+        return kinds
+    }
+
+    /// The announces and path requests after `mark`, one line each (for diagnosing a run).
+    func controlLog(since mark: Int) -> [String] {
+        journal.controlOut.value.dropFirst(mark).map { entry in
+            if let dest = entry.fullAnnounceOf { return "full announce \(dest.prefix(4).hexString) on \(entry.interface.rawValue)" }
+            if let requested = entry.requested { return "path request \(requested.prefix(4).hexString) on \(entry.interface.rawValue)" }
+            return "quiet announce on \(entry.interface.rawValue)"
+        }
+    }
+
+    /// Every PROOF packet that reached this client's Transport, one line each (for diagnosing a run).
+    var proofsReceived: [String] { journal.proofsIn.value }
+
+    /// How many LINKREQUESTs this client's Transport has sent so far: a mark for `linkRequestsSent`.
+    var linkRequestMark: Int { journal.linkRequestsOut.value.count }
+
+    /// How many links the router has asked for so far: a mark for `routerLinkAsks`.
+    var routerLinkAskMark: Int { journal.routerLinkAsks.value.count }
+
+    /// Links the router asked for after `mark`, to `destination` or to any.
+    func routerLinkAsks(to destination: Data? = nil, since mark: Int) -> Int {
+        journal.routerLinkAsks.value.dropFirst(mark).filter { destination == nil || $0 == destination }.count
+    }
+
+    /// Distinct link requests (by packet hash) sent after `mark`, to `destination` or to any.
+    func linkRequestsSent(to destination: Data? = nil, since mark: Int) -> Int {
+        Set(journal.linkRequestsOut.value.dropFirst(mark)
+            .filter { destination == nil || $0.destination == destination }.map(\.hash)).count
+    }
+
+    /// Announces of any kind (full, quiet, path responses) this client's Transport handed an
+    /// interface after a `controlMark`, one per interface.
+    func announcesSent(since mark: Int) -> Int {
+        journal.controlOut.value.dropFirst(mark).filter { $0.requested == nil }.count
+    }
+
+    /// How many of this client's outbound Resources have failed with every advertisement spent and
+    /// no part asked for (`Journal.advertisementsExhausted`).
+    var resourcesFailedUnanswered: Int { journal.advertisementsExhausted.value }
+
+    /// Propagated copies the router started uploading to a node so far (`.resource` ones only when
+    /// `resources`): a duplicate upload shows as a second.
+    func propagatedUploads(resources: Bool) -> Int {
+        journal.propagatedUploads.value.filter { !resources || $0 }.count
+    }
+
+    /// How many times any interface of this client came up, so far.
+    var interfaceUps: Int { journal.ups.value.values.reduce(0, +) }
+
     /// How many times the interface `id` came up, and went down, at this client so far.
     func timesConnected(_ id: InterfaceID) -> Int { journal.ups.value[id] ?? 0 }
     func timesDisconnected(_ id: InterfaceID) -> Int { journal.downs.value[id] ?? 0 }
@@ -1528,6 +1877,10 @@ final class Messenger {
 
     /// Every propagation sync state change the app was told, in order.
     var syncReports: [LXMFRouter.TransferReport] { journal.syncReports.value }
+
+    /// Every link this client held a session key for, by link id, even one that opened and closed
+    /// inside one step of the world.
+    var sampledLinkKeys: [Data: (destination: Data, key: Data)] { journal.linkKeys.value }
 
     /// Links this client holds to `destination` that are not closed (pending, handshake or active).
     func openLinks(to destination: Data) -> Int {
@@ -2202,6 +2555,38 @@ extension MessagingWorld {
             guard let packet = Packet(raw: $0), packet.destinationHash == client.address else { return false }
             return packet.packetType == .data || (includingLinkRequests && packet.packetType == .linkRequest)
         }
+    }
+
+    /// The push notification service extension of `client`'s phone proves what was pushed to it, before
+    /// the app runs, and the push hub routes each proof back through the client's dormant interface
+    /// (ReTiCAMsgrCore AppFeature.swift:1698-1708; rns_push/interface.py:283-297, read): for every DATA
+    /// packet in `packets` addressed to the client, a packet proof (the packet hash signed with the
+    /// client's identity, as `Transport.proveSingle` builds it) arrives at its relay on the relay's
+    /// slot for it, and the relay forwards it as Transport does (its reverse table). Returns how
+    /// many proofs were handed in. `T8_NO_EXTENSION_PROOF` set (harness mutation) proves nothing.
+    ///
+    /// What this does not model: the extension's own constraints (time budget, the keys it can read),
+    /// a proof that the extension makes but that never reaches the hub, and a ratchet the extension
+    /// cannot decrypt with: every DATA packet for the client is proved, decryptable or not.
+    @discardableResult
+    func extensionProves(_ client: Messenger, _ packets: [Data]) async -> Int {
+        guard ProcessInfo.processInfo.environment["T8_NO_EXTENSION_PROOF"] == nil,
+              let relay = relays.first(where: { $0.name == client.port.uplinkTo }) else { return 0 }
+        var proved = 0
+        for raw in packets {
+            guard let packet = Packet(raw: raw), packet.packetType == .data,
+                  packet.destinationHash == client.address else { continue }
+            let hash = packet.packetHash
+            let proof = Packet(headerType: .header1, packetType: .proof, transportType: .broadcast,
+                               destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                               destinationHash: Data(hash.prefix(Packet.addressLength)),
+                               transportId: nil, payload: client.identity.sign(hash))
+            guard let proofRaw = try? proof.packed() else { continue }
+            await relay.store.send(.transport(.received(client.slotAtRelay, proofRaw)))
+            proved += 1
+        }
+        await settle()
+        return proved
     }
 
     /// End `old`'s process and start a new one that restores `saved` but whose socket is NOT

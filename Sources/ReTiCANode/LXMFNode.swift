@@ -121,6 +121,9 @@ public struct LXMFNode {
         /// every insert. Emptied for a message on its outcome (confirmed, failed, rejected,
         /// cancelled) and on `cancelOutbound`, and for a link when it closes.
         var directPacketReceipts: [Data: DirectPacketReceipt] = [:]
+        /// Counts direct link-packet sends, so each carries its own receipt token
+        /// (`directReceiptToken(_:generation:)`).
+        var directSendGeneration: UInt64 = 0
         /// Our served `lxmf.propagation` destination hash while node-mode is on (nil = not serving).
         /// Data arriving on a link to this destination is a propagation offer, not a direct message.
         public var propagationDestinationHash: Data?
@@ -159,6 +162,10 @@ public struct LXMFNode {
         /// When the router last asked for a link to each destination (`.requestLink`), until the
         /// link is established or fails. Bound: one entry per destination with a link being opened.
         var linkRequestedAt: [Data: Date] = [:]
+        /// The route Transport held for each destination when the router asked for its link (nil:
+        /// none), until the link is established or fails: the route a PATH-shaped failure of that
+        /// link argues against. Bound: as `linkRequestedAt`.
+        var linkRequestRoutes: [Data: LearnedDestination] = [:]
         /// Per destination, the age of link key searches that ended `.pathStale` with nothing sent,
         /// carried over until it reaches one retry wait (`chargeUnsentLinkSearch`). Bound: one entry
         /// per destination with an establishment saga under way, each at most
@@ -304,6 +311,31 @@ public struct LXMFNode {
         /// (LXMessage.py:280-301, LXMF 1.3.0); a ticket only counts if this node holds it.
         public var enforceDeliveryStamps: Bool = false
 
+        /// Our per-transfer delivery limit in KB, reference `delivery_per_transfer_limit` (default
+        /// `LXMFNode.deliveryTransferLimitKB`, 1000). Reference uses the one value for two things,
+        /// and so does this node:
+        /// - a direct delivery Resource whose data size is over `limit × 1000` bytes is refused at
+        ///   its advertisement (LXMF 1.3.0 LXMRouter.py:2313-2320), and its sender is told REJECTED;
+        ///   kept in the link plane's `incomingResourceLimits` for our delivery destination;
+        /// - it is the cap sent as the third element of the phase-2 `/get` (:1810), which a node
+        ///   reads as `float(data[2])*1000` bytes and SKIPS every stored message over (:1746,
+        ///   :1765), so 0 would mean "serve nothing".
+        ///
+        /// Never below 1: a 0 written here is stored as 1, so neither use can become "nothing".
+        public var deliveryTransferLimitKB: UInt64 = LXMFNode.deliveryTransferLimitKB {
+            didSet {
+                if deliveryTransferLimitKB < 1 { deliveryTransferLimitKB = 1 }
+                applyDeliveryLimit()
+            }
+        }
+
+        /// Write `deliveryTransferLimitKB` into the link plane for our delivery destination. The
+        /// links we open get it only when LXMF opens a direct delivery link (`requestLink`).
+        mutating func applyDeliveryLimit() {
+            let delivery = LXMessage.deliveryHash(identityHash: identity.hash)
+            endpoint.linkPlane.incomingResourceLimits[delivery] = LXMFNode.bytes(kilobytes: deliveryTransferLimitKB)
+        }
+
         /// Hashes of messages whose delivery-stamp search is currently in flight, oldest first.
         ///
         /// **This exists because a cancelled search cannot report its own failure.**
@@ -386,6 +418,7 @@ public struct LXMFNode {
             self.identity = identity
             self.endpoint = endpoint
             self.router = LXMFRouter.State()
+            applyDeliveryLimit()
         }
 
         /// Convenience: run this node over TCP.
@@ -502,8 +535,9 @@ public struct LXMFNode {
         case setPropagationNode(destinationHash: Data)
         case sendViaPropagation(destinationHash: Data, title: Data, content: Data)
         /// Send `message` directly. With `fallbackToPropagation`, a copy goes to the propagation node
-        /// only if the direct copy stalls (its third attempt) or fails; a copy the node would refuse
-        /// for size is reported `propagationRefused` at once instead.
+        /// only if the direct copy stalls (its third attempt) or fails. Its size is not checked
+        /// against the node's announced limits, as in reference; a node that refuses the upload is
+        /// heard on the wire, and the copy is retried and then fails as reference's does.
         ///
         /// `message` is already hashed and signed, so the node cannot add a stamp ticket to it. To
         /// issue one, build the message with `State.ticketFieldToIssue(destinationHash:now:)` in its
@@ -606,8 +640,11 @@ public struct LXMFNode {
             /// `sourceHash` is the far end of the link when WE opened it; nil when a peer linked to our
             /// own destination, because LXMF senders do not identify on delivery links.
             case inboundTransferProgress(sourceHash: Data?, linkID: Data, fraction: Double)
-            /// The propagated copy was not attempted — `.tooLargeForNode`: larger than the configured
-            /// node's announced per-transfer limit. The delivery copy is unaffected.
+            /// The propagated copy was not attempted. `LXMFNode` no longer reports this for its own
+            /// sends: the size check behind `.tooLargeForNode` was removed because reference has no
+            /// sender-side check (LXMessage.py:433-451). Kept for hosts that switch over the reason;
+            /// only a host sending `.router(.propagatedCopyRefused)` itself produces it now.
+            @available(*, deprecated, message: "never sent since IS-11: LXMFNode no longer refuses a propagated copy for size (reference LXMessage.py:433-451)")
             case propagationRefused(messageHash: Data, reason: LXMFRouter.RefusalReason)
             /// A send is being prepared before the router has it, in the phase named. Reported once per
             /// transition, and only for sends that need preparing: one that goes straight to the router
@@ -667,19 +704,42 @@ public struct LXMFNode {
     /// An outstanding receipt of a direct message sent as one link packet (`State.directPacketReceipts`).
     struct DirectPacketReceipt: Equatable, Sendable {
         var messageHash: Data
+        /// The link the latest send went out on.
         var linkID: Data
+        /// The latest send (`State.directSendGeneration` when it went out).
+        var generation: UInt64 = 0
+        /// Every send of the message whose receipt is still out, by generation, with the link it went
+        /// out on: the lost proof of any of them tears that link down (IS-32). At most one per send
+        /// the router makes (`LXMFDelivery.maxAttempts`).
+        var sends: [UInt64: Data] = [:]
     }
 
     /// Marks a link receipt token as a direct message's. The propagated copy's token is the bare
     /// 32-byte message hash, so a token with this suffix can never be taken for one.
     static let directReceiptTokenSuffix = Data("direct".utf8)
 
-    /// The receipt token of `messageHash`'s direct link packet: one per message, so every resend of
-    /// it on a link shares the token, and the first proof of any of them confirms it.
+    /// `messageHash`'s key in `State.directPacketReceipts`: one per message, so a resend replaces
+    /// the entry, and the first proof of any of its sends confirms it.
     static func directReceiptToken(_ messageHash: Data) -> Data { messageHash + directReceiptTokenSuffix }
 
+    /// The token one send of `messageHash`'s direct link packet carries: the message's key and the
+    /// send's generation. Each send has its own link receipt (reference: one `PacketReceipt` per
+    /// `LXMessage.send`), so a resend's token differs from the send before it.
+    static func directReceiptToken(_ messageHash: Data, generation: UInt64) -> Data {
+        var g = generation.bigEndian
+        return directReceiptToken(messageHash) + Data(bytes: &g, count: 8)
+    }
+
     static func isDirectReceiptToken(_ token: Data) -> Bool {
-        token.count == 32 + directReceiptTokenSuffix.count && token.suffix(directReceiptTokenSuffix.count) == directReceiptTokenSuffix
+        let key = 32 + directReceiptTokenSuffix.count
+        return token.count == key + 8 && token.prefix(key).suffix(directReceiptTokenSuffix.count) == directReceiptTokenSuffix
+    }
+
+    /// A direct send token's message key and generation.
+    static func directReceiptParts(_ token: Data) -> (key: Data, generation: UInt64) {
+        let key = Data(token.prefix(32 + directReceiptTokenSuffix.count))
+        let generation = token.suffix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        return (key, generation)
     }
 
     /// A sync answered with `error` on `linkID`: tell the router (which sets the state only if
@@ -706,11 +766,15 @@ public struct LXMFNode {
         case handedOver
     }
 
-    /// Per-transfer accept limit (KB) sent as the third element of the phase-2 /get payload. lxmd
-    /// (LXMRouter.py:1528) reads `float(data[2])*1000` as a byte cap and SKIPS every message larger
-    /// than it — so 0 means "serve nothing". A generous positive value (1000 KB ≈ 1 MB) defers to the
-    /// PN, which caps at min(client, its own limit). Never send 0.
-    public static let propagationTransferLimitKB: UInt64 = 1000
+    /// The default of `State.deliveryTransferLimitKB`: reference `LXMRouter.DELIVERY_LIMIT`, 1000 KB
+    /// (LXMF 1.3.0 LXMRouter.py:174, `delivery_per_transfer_limit`).
+    public static let deliveryTransferLimitKB: UInt64 = 1000
+
+    /// `kb × 1000` as a byte count, `Int.max` when the product does not fit.
+    static func bytes(kilobytes kb: UInt64) -> Int {
+        let (product, overflow) = kb.multipliedReportingOverflow(by: 1000)
+        return overflow || product > UInt64(Int.max) ? Int.max : Int(product)
+    }
 
     /// Highest delivery stamp cost we will do proof-of-work for when a peer advertises one in its
     /// `lxmf.delivery` announce app-data.
@@ -1114,7 +1178,10 @@ public struct LXMFNode {
     }
 
     /// How many path requests a first send makes, `LXMFDelivery.pathRequestWaitSeconds` apart, before
-    /// it is handed to the router unstamped: 21 s in all. A compromise. Waiting is what gets the
+    /// it is handed to the router unstamped: 21 s in all. Each is asked through the router's debounce
+    /// (`LXMFRouter.Action.requestPathForHost`), so on TCP, BLE and the LAN all three go out, and with
+    /// an interface under 2000 bit/s online only the first does (reference sends one per 60 s and has
+    /// no such wait, LXMRouter.py:1986-1999, :2104-2108). A compromise. Waiting is what gets the
     /// stamp right, but the router only starts its own path budget and any propagation fallback once
     /// it has the message, so a recipient that is really offline is delayed by this long. An announce
     /// that comes after the hand-over still gets the message stamped: `restampUnsentHandOvers`.
@@ -1213,6 +1280,16 @@ public struct LXMFNode {
     @ReducerBuilder<State, Action>
     var core: some ReducerOf<Self> {
         Scope(state: \.endpoint, action: \.endpoint) { TransportEndpoint() }
+        // The router's path request wait and debounce follow the slowest interface online, as
+        // reference's follow `Transport.lowest_interface_bitrate` (RNS Transport.py:708; LXMF
+        // LXMRouter.py:1978-1988): read from Transport's interfaces (those connected) before the
+        // router runs any action, so every decision it makes sees the interfaces up at that moment.
+        Reduce { state, action in
+            guard case .router = action else { return .none }
+            let lowest = LXMFDelivery.pathTimingBitrate(state.endpoint.transport.interfaces.values.map(\.bitrate).min())
+            if state.router.lowestInterfaceBitrate != lowest { state.router.lowestInterfaceBitrate = lowest }
+            return .none
+        }
         Scope(state: \.router, action: \.router) { LXMFRouter() }
         // The unsent-search carry belongs to one establishment saga (review M3): once the router has
         // neither a link under way nor an attempt counted for a destination (given up, or its work
@@ -1593,18 +1670,18 @@ public struct LXMFNode {
                 // message is eligible BEFORE the delivery copy reaches it — a destination whose link
                 // budget is already spent gives up inside `.send`, and that is a hand-off too — so
                 // the two effects are concatenated, not merged.
+                //
+                // No size check: reference has none on a propagated copy (LXMF 1.3.0
+                // LXMessage.py:433-451, LXMRouter.py:3242-3284). The node's announced per-transfer
+                // limit applies only when a node offers to a peer node (LXMPeer.py:375); a node
+                // refuses an upload only over its per-SYNC limit (LXMRouter.py:2555-2559), and the
+                // sender hears that refusal on the wire (`resourceFailedOnLink`).
                 var fallback: Effect<Action> = .none
                 if fallbackToPropagation,
                    state.endpoint.recall(destinationHash: message.destinationHash) != nil,
                    propagationStampCost(state) != nil {
-                    if let limit = propagationTransferLimitBytes(state), message.packed.count > limit {
-                        // Spec §6: the node would refuse it, so the copy is not attempted at all.
-                        fallback = .send(.router(.propagatedCopyRefused(messageHash: message.hash,
-                                                                        reason: .tooLargeForNode)))
-                    } else {
-                        state.pendingFallbacks[message.hash] = message
-                        fallback = .send(.router(.markFallbackEligible(messageHash: message.hash)))
-                    }
+                    state.pendingFallbacks[message.hash] = message
+                    fallback = .send(.router(.markFallbackEligible(messageHash: message.hash)))
                 }
                 return .merge(issued, .concatenate(fallback, deliverySend(&state, message: message, method: .opportunistic)))
 
@@ -1746,7 +1823,9 @@ public struct LXMFNode {
                 guard requestsLeft > 0 else {
                     return handOverWaitingSends(&state, destinationHash: dest, costMayArriveLater: true)
                 }
-                return .merge(.send(.endpoint(.requestPath(destinationHash: dest))),
+                // Through the router's debounce (`requestPathForHost`), so on a slow interface the
+                // repeats inside its 60 s window are not sent (Task 11c fix round 1, ruling S23).
+                return .merge(.send(.router(.requestPathForHost(destinationHash: dest))),
                               peerCostWaitTimer(dest, requestsLeft: requestsLeft - 1))
 
             // --- Propagation sync: phase-1 (IDENTIFY + list request) ---
@@ -1764,7 +1843,11 @@ public struct LXMFNode {
                 state.syncPhase[linkID] = .awaitingMessages
                 let payload = MsgPack.encode(.array([.array(wants.map { .bin($0) }),
                                                      .array(haves.map { .bin($0) }),
-                                                     .uint(LXMFNode.propagationTransferLimitKB)]))
+                                                     .uint(state.deliveryTransferLimitKB)]))
+                // No `maxResponseSize`: reference's client sets no `max_response_size` on any of its
+                // `/get` requests (LXMRouter.py:591, :1808-1813, :1850-1856), so it accepts an answer
+                // of any size, a node that ignores the stated limit included (ruling S40). What a
+                // split answer may hold is bounded by `LinkSession.splitIsSound` (F-5).
                 return .send(.endpoint(.sendRequestOverLink(linkID: linkID, path: "/get", data: payload)))
 
             // --- Propagation sync: dispatch on responseReceived based on phase ---
@@ -2343,6 +2426,16 @@ public struct LXMFNode {
             // --- Direct-over-link: router delegates → endpoint actions ---
             case let .router(.delegate(.requestLink(dest))):
                 state.linkRequestedAt[dest] = date.now
+                state.linkRequestRoutes[dest] = state.endpoint.transport.learned[dest]
+                // A direct link to an `lxmf.delivery` destination is a delivery link in reference once
+                // it has delivered (backchannel, LXMRouter.py:3069-3081 → `delivery_link_established`):
+                // a plain Resource back over it is held to our delivery limit. Any other link we open
+                // (the propagation node's, an app's own) stays unlimited.
+                if let identity = state.endpoint.recall(destinationHash: dest),
+                   LXMessage.deliveryHash(identityHash: identity.hash) == dest {
+                    state.endpoint.linkPlane.initiatorResourceLimits[dest] =
+                        LXMFNode.bytes(kilobytes: state.deliveryTransferLimitKB)
+                }
                 return .send(.endpoint(.openLink(destinationHash: dest)))
 
             case let .router(.delegate(.rediscoverPath(dest))):
@@ -2374,12 +2467,20 @@ public struct LXMFNode {
                 // Deviation from reference, accepted (Task 2 fix round, M5): after a PATH-shaped link
                 // failure (`.pathLostAndClosed`) the router forgets the route while Transport keeps
                 // it, and that route is `failedRoutes[dest]`, so it is not handed back here. An
-                // opportunistic send to that destination then waits for the path's answer, or the 7 s
-                // path wait, where reference (`has_path` true) sends at once on the route the link
-                // failed on. Handing the route back would also reopen the link on it (the router's
-                // `learnedPath` re-establishes a parked link), which is what `failedRoutes` prevents.
-                // A request the router debounced (asked within 7 s) does not come here either, so it
-                // gets no shortcut; the answer to the earlier request serves it.
+                // opportunistic send to that destination then waits for the path's answer, or the
+                // path request wait, where reference (`has_path` true) sends at once on the route the
+                // link failed on. Handing the route back would also reopen the link on it (the
+                // router's `learnedPath` re-establishes a parked link), which is what `failedRoutes`
+                // prevents. A request the router debounced does not come here either, so it gets no
+                // shortcut; the answer to the earlier request serves it.
+                //
+                // The cost WIDENED in Task 11c: the wait and the debounce now follow the slowest
+                // interface online, as reference's do (`LXMFDelivery.pathRequestWait` and
+                // `.pathRequestDebounce`; LXMRouter.py:1978-1988). On TCP, BLE and the LAN both are
+                // still 7 s. With a radio up, a send held back here waits up to 45.6 s (LongFast) or
+                // 22.9 s (MeshCore) per pathless try, and a request debounced within 60 s gets no
+                // shortcut at all, where it used to be 7 s. A route Transport learned AFTER the
+                // failed link was asked is not barred (`linkRequestRoutes`, `.linkFailed`).
                 guard let held = state.endpoint.transport.reachableLearned(dest), state.failedRoutes[dest] != held
                 else { return request }
                 return .concatenate(request, .send(.router(.learnedPath(destinationHash: dest))))
@@ -2398,8 +2499,16 @@ public struct LXMFNode {
                     state.directPacketReceipts = state.directPacketReceipts.filter {
                         pending[.delivery($0.value.messageHash)] != nil
                     }
-                    let token = LXMFNode.directReceiptToken(hash)
-                    state.directPacketReceipts[token] = DirectPacketReceipt(messageHash: hash, linkID: linkID)
+                    state.directSendGeneration &+= 1
+                    let generation = state.directSendGeneration
+                    let key = LXMFNode.directReceiptToken(hash)
+                    var receipt = state.directPacketReceipts[key]
+                        ?? DirectPacketReceipt(messageHash: hash, linkID: linkID)
+                    receipt.linkID = linkID
+                    receipt.generation = generation
+                    receipt.sends[generation] = linkID
+                    state.directPacketReceipts[key] = receipt
+                    let token = LXMFNode.directReceiptToken(hash, generation: generation)
                     return .send(.endpoint(.sendWithReceiptOverLink(linkID: linkID, data: data, token: token)))
                 }
                 // A new transfer starts on this link; its first sender progress names its hash.
@@ -2418,20 +2527,52 @@ public struct LXMFNode {
                 // is the recipient's own proof. A direct link packet's token confirms the DELIVERY
                 // copy; once confirmed (or with its link gone) the token is no longer held, and a
                 // later proof of a resend confirms nothing more.
-                if let receipt = state.directPacketReceipts.removeValue(forKey: token) {
+                if LXMFNode.isDirectReceiptToken(token) {
+                    // The proof of any send of the message confirms it, an earlier one included.
+                    let key = LXMFNode.directReceiptParts(token).key
+                    guard let receipt = state.directPacketReceipts.removeValue(forKey: key) else { return .none }
                     return .send(.router(.delivered(messageHash: receipt.messageHash, leg: .delivery)))
                 }
-                guard !LXMFNode.isDirectReceiptToken(token) else { return .none }
                 // Any other token is the message hash `sendPropagatedPacket` sent with: the PROPAGATED copy.
                 return .send(.router(.delivered(messageHash: token, leg: .propagated)))
 
             case let .endpoint(.delegate(.packetDeliveryFailed(token))):
                 // A direct link packet's receipt timing out counts nothing: the router's retry timer,
                 // armed with the send, already resends it and counts the attempt, and turning this
-                // into a `retryDue` too would spend two attempts per loss. Reference tears the link
-                // down here instead and lets the next outbound pass count the attempt
-                // (`__link_packet_timed_out`, LXMessage.py:638-643; LXMRouter.py:3190-3207).
-                if LXMFNode.isDirectReceiptToken(token) { return .none }
+                // into a `retryDue` too would spend two attempts per loss.
+                //
+                // It does tear the link down, as reference does (`__link_packet_timed_out`,
+                // LXMessage.py:638-643: `packet_receipt.destination.teardown()`); the router then
+                // opens a new one for the work still queued (`closed`, as reference's next pass does,
+                // LXMRouter.py:3190-3207). A lost proof is the sender's only sign that the peer has
+                // dropped the link: on a paced radio the link's stale time is reference's 720 s
+                // (`LinkSession.State.timingRTT`), and every resend into such a half-open link was
+                // lost until then.
+                //
+                // ANY send's loss does, while the message is unconfirmed (IS-32). Reference never has
+                // two sends of one message outstanding: the router resends only after the receipt's
+                // timeout, max(rtt·6, 5 ms) (Packet.py:430), set the message back to OUTBOUND
+                // (LXMessage.py:643), so its teardown always follows the first lost proof. ReTiCA's
+                // receipt waits 6·rtt + 11.25 s and its router resends on its own timer, max(10,
+                // 16000/bitrate) s, so on a fast link (10 s against 11.25 s at rtt ≈ 0) the resend
+                // always comes first. Tearing down only on the LATEST send's loss therefore never
+                // happened there: every resend went into a half-open link and the message failed.
+                // Closing the link the lost send went out on, with the resend in flight on it, is
+                // what reference has done by then; a proof of the resend arriving after the close is
+                // lost and the copy goes again on the new link, which the recipient deduplicates.
+                if LXMFNode.isDirectReceiptToken(token) {
+                    let (key, generation) = LXMFNode.directReceiptParts(token)
+                    guard var receipt = state.directPacketReceipts[key],
+                          let link = receipt.sends.removeValue(forKey: generation)
+                    else { return .none }
+                    if link == receipt.linkID {
+                        state.directPacketReceipts[key] = nil
+                    } else {
+                        // A send on a link the message has since left: close that link only.
+                        state.directPacketReceipts[key] = receipt
+                    }
+                    return .send(.endpoint(.closeLink(linkID: link)))
+                }
                 // A propagated packet's lost proof is not charged either (it was, as a `retryDue`,
                 // so a short message failed within half a minute of silence): the router closes the
                 // node link, as reference does, and the copy goes again, charged once, when the link
@@ -2476,6 +2617,7 @@ public struct LXMFNode {
             case let .endpoint(.delegate(.linkEstablished(linkID, dest))):
                 state.failedRoutes[dest] = nil
                 state.linkRequestedAt[dest] = nil
+                state.linkRequestRoutes[dest] = nil
                 state.unsentLinkSearchTime[dest] = nil
                 state.directLinks[dest] = linkID
                 state.linkDestinations[linkID] = dest
@@ -2498,8 +2640,45 @@ public struct LXMFNode {
             case let .endpoint(.delegate(.linkFailed(dest, reason))):
                 state.directLinks[dest] = nil
                 let asked = state.linkRequestedAt.removeValue(forKey: dest)
+                let tried = state.linkRequestRoutes.removeValue(forKey: dest)
                 switch reason {
                 case .noPath, .pathStale, .establishmentTimedOut:
+                    // `.pathStale` means no LINKREQUEST left this node (a key search the interface's
+                    // disconnect ended, or no reachable route at the open). The router counted an
+                    // establishment attempt when it asked for the link; that attempt is refunded
+                    // unless the clock has run: the unsent searches' ages add up per destination,
+                    // and each full `LXMFDelivery.retryWaitSeconds` of them keeps one attempt.
+                    // So disconnects with no time between them (a flapping interface, a hold and
+                    // release) spend nothing (review N3), and a search the network keeps killing
+                    // still costs one attempt per retry wait of clock, as it would without them.
+                    var refund: Effect<Action> = .none
+                    if reason == .pathStale, let asked {
+                        let charge = LXMFNode.chargeUnsentLinkSearch(
+                            carried: state.unsentLinkSearchTime[dest] ?? 0,
+                            age: date.now.timeIntervalSince(asked))
+                        state.unsentLinkSearchTime[dest] = charge.carried
+                        if !charge.counts { refund = .send(.router(.refundEstablishment(destinationHash: dest))) }
+                    }
+                    // A route Transport learned AFTER the link was asked for (the one the link used
+                    // was culled or replaced since) is not what this failure argues against: keep
+                    // it, and let the router retry the link on it. Reference does the same: its next
+                    // attempt asks `RNS.Transport.has_path` and opens the link on whatever path
+                    // Transport holds then (LXMF 1.3.0 LXMRouter.py:3190-3207, :3215-3226). Without
+                    // this the router forgot the new route and parked for it, and with reference's
+                    // 60 s debounce on a slow interface (Task 11c) its path requests were not
+                    // repeated, so the link copy failed with a working route in hand
+                    // (`ble→meshCore silentRecently online 431+tiny`). The failed route is the one
+                    // the link was asked on.
+                    //
+                    // "Another route" is another way out: a different interface or next hop
+                    // (`LXMFNode.sameRoute`). A re-announce over the same interface and next hop only
+                    // refreshes the entry the link failed on, so it is the same route and takes the
+                    // park below (its own `.pathLearned` reaches the router anyway).
+                    if let held = state.endpoint.transport.reachableLearned(dest),
+                       !LXMFNode.sameRoute(held, tried) {
+                        state.failedRoutes[dest] = tried
+                        return .concatenate(refund, .send(.router(.linkClosed(destinationHash: dest))))
+                    }
                     // Remember the route this failure argues against, so `.requestPath` does not hand
                     // it straight back to the router. Nil when Transport holds none: nothing to avoid.
                     state.failedRoutes[dest] = state.endpoint.transport.learned[dest]
@@ -2519,23 +2698,6 @@ public struct LXMFNode {
                     // entry just removed, so the close re-establishes against the stale route after
                     // all. A `.run` with two `await send`s opens exactly that window at its
                     // MainActor suspension point. `.pathLostAndClosed` does both in one reduction.
-                    //
-                    // `.pathStale` means no LINKREQUEST left this node (a key search the interface's
-                    // disconnect ended, or no reachable route at the open). The router counted an
-                    // establishment attempt when it asked for the link; that attempt is refunded
-                    // unless the clock has run: the unsent searches' ages add up per destination,
-                    // and each full `LXMFDelivery.retryWaitSeconds` of them keeps one attempt.
-                    // So disconnects with no time between them (a flapping interface, a hold and
-                    // release) spend nothing (review N3), and a search the network keeps killing
-                    // still costs one attempt per retry wait of clock, as it would without them.
-                    var refund: Effect<Action> = .none
-                    if reason == .pathStale, let asked {
-                        let charge = LXMFNode.chargeUnsentLinkSearch(
-                            carried: state.unsentLinkSearchTime[dest] ?? 0,
-                            age: date.now.timeIntervalSince(asked))
-                        state.unsentLinkSearchTime[dest] = charge.carried
-                        if !charge.counts { refund = .send(.router(.refundEstablishment(destinationHash: dest))) }
-                    }
                     return .concatenate(refund, .send(.router(.pathLostAndClosed(destinationHash: dest))))
                 case .handshakeRejected:
                     // PEER-shaped failure: the path demonstrably works (the peer replied), but
@@ -3018,23 +3180,6 @@ public struct LXMFNode {
         return cost
     }
 
-    /// The configured propagation node's per-transfer limit in bytes, or nil when unknown.
-    ///
-    /// Reference expresses these limits in KB and compares byte sizes against `limit * 1000`
-    /// (LXMRouter.py:1528, `client_transfer_limit = float(data[2])*1000`). A limit of 0 or less is
-    /// treated as UNKNOWN rather than "nothing fits": no working node announces it (it would refuse
-    /// every message), while test fixtures and minimal announces do, and the spec's rule for an
-    /// unknown limit is to attempt the copy as before. The product is overflow-checked because the
-    /// field is unauthenticated wire input.
-    private func propagationTransferLimitBytes(_ state: State) -> Int? {
-        guard let pn = state.router.outboundPropagationNode,
-              let appData = state.endpoint.learned[pn]?.appData,
-              let ann = PNAnnounce.parse(appData), ann.perTransferLimit > 0
-        else { return nil }
-        let (bytes, overflow) = ann.perTransferLimit.multipliedReportingOverflow(by: 1000)
-        return overflow ? nil : bytes
-    }
-
     /// The copies whose propagation stamp searches `.cancelPropagationStamps` or
     /// `.setPropagationNode` abandon have failed and must be reported so — through the router's
     /// `fail`, so a message whose delivery copy is still pending is not reported failed yet.
@@ -3402,6 +3547,13 @@ public struct LXMFNode {
         return .merge(stranded.map { .send(.delegate(.deliveryFailed(messageHash: $0))) })
     }
 
+    /// Whether `route` leaves the same way as `other`: the same interface and next hop. A route that
+    /// is the same apart from when it was learned (a re-announce over it) is the same route.
+    static func sameRoute(_ route: LearnedDestination, _ other: LearnedDestination?) -> Bool {
+        guard let other else { return false }
+        return route.interfaceID == other.interfaceID && route.nextHop == other.nextHop
+    }
+
     /// Park a first send and, for the first one to this destination, start asking for a path.
     private func waitForPeerCost(_ state: inout State, message: LXMessage,
                                  method: LXMFRouter.DeliveryMethod) -> Effect<Action> {
@@ -3415,7 +3567,7 @@ public struct LXMFNode {
         }
         let preparing = reportPhase(&state, message.hash, .waitingForPeer)
         guard !alreadyAsking else { return preparing }
-        return .merge(preparing, .send(.endpoint(.requestPath(destinationHash: dest))),
+        return .merge(preparing, .send(.router(.requestPathForHost(destinationHash: dest))),
                       peerCostWaitTimer(dest, requestsLeft: LXMFNode.peerCostPathRequests - 1))
     }
 

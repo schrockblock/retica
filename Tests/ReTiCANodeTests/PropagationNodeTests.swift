@@ -346,6 +346,32 @@ private func container(_ entries: [Data]) -> Data {
     }
 }
 
+/// The client's cap counts the STORED entry, stamp included, though the entry is served without
+/// its stamp: reference reads the message file (`lxmf_data ‖ stamp`) and counts `len(lxmf_data)`
+/// before it strips the stamp (LXMF 1.3.0 LXMRouter.py:1757-1768). A 132-byte stored entry
+/// (16 B destination, 84 B body, 32 B stamp) needs 24 + 132 + 16 = 172 bytes of cap.
+@Test @MainActor func propagationNodeCountsTheStampAgainstTheClientsCap() async {
+    let destA = Data(repeating: 0xAA, count: LXMessage.destinationLength)
+    let stored = destA + Data(repeating: 0x42, count: 84) + Data(repeating: 0x5A, count: LXStamper.stampSize)
+    let stampless = Data(stored.dropLast(LXStamper.stampSize))
+    let tid = LXMFPropagation.transientId(lxmfData: stampless)
+    let store = TestStore(initialState: PropagationNode.State(targetStampCost: 0)) { PropagationNode() } withDependencies: { $0.date = .constant(Date(timeIntervalSince1970: 1700000000)) }
+    store.exhaustivity = .off
+    await store.send(.ingestContainer(container([stored])))
+    await store.receive { if case .delegate(.stored) = $0 { return true }; return false }
+
+    for (limit, expected) in [(171, [Data]()), (172, [stampless])] {
+        await store.send(.messagesRequested(destinationHash: destA, wants: [tid], haves: [], transferLimitBytes: limit))
+        await store.receive { action in
+            if case let .delegate(.deliverMessages(_, entries)) = action {
+                #expect(entries == expected, "cap \(limit)")
+                return true
+            }
+            return false
+        }
+    }
+}
+
 /// A zero-byte transfer limit serves nothing (not treated as unlimited — reference LXMRouter.py:1547
 /// reads `float(data[2])*1000 = 0.0` which is never > 0-byte cumulative).
 @Test @MainActor func propagationNodeZeroTransferLimitServesNothing() async {

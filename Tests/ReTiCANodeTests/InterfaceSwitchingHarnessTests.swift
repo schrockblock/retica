@@ -8,7 +8,7 @@ import Foundation
 // their own so a scenario that uses them cannot pass because the fault did nothing.
 
 @MainActor
-@Suite struct InterfaceSwitchingHarnessTests {
+@Suite(.worldExclusive) struct InterfaceSwitchingHarnessTests {
     /// Alice and bob on the LAN and on a hub uplink, the relay online, everyone introduced.
     private func twoOnBothMedia(reconnectingUplinks: Bool = false)
         async -> (world: MessagingWorld, alice: Messenger, bob: Messenger, relay: RelayHub) {

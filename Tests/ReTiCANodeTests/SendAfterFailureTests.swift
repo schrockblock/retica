@@ -10,7 +10,7 @@ import ComposableArchitecture
 // vanished and came back, a connection that dropped. Each of these reached users as a message that
 // sat on "Looking for them" or was marked failed with the route in hand.
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct SendAfterFailureTests {
+@Suite(.worldExclusive(minutes: 15)) @MainActor struct SendAfterFailureTests {
 
     /// The phone's link to the propagation node died; the next message for an absent contact must
     /// still be stored with the node (2026-11-17: the hub's answer to the path request was dropped

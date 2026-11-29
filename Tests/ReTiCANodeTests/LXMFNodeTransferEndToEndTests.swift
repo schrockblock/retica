@@ -51,11 +51,12 @@ private final class TransferPair {
 
     var bDeliveryHash: Data { LXMessage.deliveryHash(identityHash: bIdentity.hash) }
 
-    init(configureA: (inout LXMFNode.State) -> Void = { _ in }) {
+    init(configureA: (inout LXMFNode.State) -> Void = { _ in },
+         configureB: (inout LXMFNode.State) -> Void = { _ in }) {
         let nodeA = TransferPair.makeNode("a", aIdentity, sentA, clock, configureA)
         a = nodeA.0
         eventsA = nodeA.1
-        let nodeB = TransferPair.makeNode("b", bIdentity, sentB, clock, { _ in })
+        let nodeB = TransferPair.makeNode("b", bIdentity, sentB, clock, configureB)
         b = nodeB.0
         eventsB = nodeB.1
     }
@@ -172,8 +173,15 @@ private final class TransferPair {
     }
 }
 
-@Test(.timeLimit(.minutes(10))) @MainActor func transferEndToEndThreeMegabytesConfirmWithMonotonicProgress() async {
-    let p = TransferPair()
+/// B accepts deliveries up to 4000 KB: the default limit, 1000 KB (reference `DELIVERY_LIMIT`),
+/// refuses a 3 MB message at its advertisement, and this test is about the transfer, not the limit.
+///
+/// Time limit 20 min (review N-3, fix round 2 of Task 11c): the test is CPU-bound (about 250 s of CPU
+/// in Task 11c's measurements, the same on its base) and passes alone, but ran past its old 10 min
+/// limit while other test processes shared the machine. Its wall time is not a production measure;
+/// the limit only stops a hang.
+@Test(.timeLimit(.minutes(20))) @MainActor func transferEndToEndThreeMegabytesConfirmWithMonotonicProgress() async {
+    let p = TransferPair(configureB: { $0.deliveryTransferLimitKB = 4000 })
     await p.connectAndIntroduce()
     let msg = p.attachmentMessage(bytes: transferIncompressible(count: 3_000_000))
     #expect(msg.packed.count > 2 * LinkSession.maxEfficientSize)          // three segments
@@ -246,11 +254,20 @@ private final class TransferPair {
 }
 
 /// The old router resent a Resource copy every 10 s and failed it at 50 s. Ruling P3: a 1_100_000-byte
-/// payload (still two 1 MB segments) with a 250 ms B→A delay spans ~250+ request rounds × 0.25 s ≈ 64 s
-/// of test-clock time — past the 50 s at which the old router failed a Resource copy — while each round
-/// stays inside the receiver watchdog (≥ 0.45 s). It must be sent once and confirmed.
+/// payload (still two 1 MB segments) with a B→A delay on every frame B sends, so each request round
+/// costs that much test-clock time, must outlast those 50 s and still be sent once and confirmed.
+///
+/// The delay must keep each round's data rate under RATE_FAST (6250 B/s, `ResourceWindow.rateFast`):
+/// above it the receiver opens its window to the FAST ceiling of 75 parts after 4 rounds (reference
+/// Resource.py:921-934), and the transfer needs a few times fewer rounds. At 250 ms a 10-part round
+/// measured 10 · 464 B / 0.25 s ≈ 18.6 kB/s, the window opened, and the transfer ended at 20 s of test
+/// clock, so from Task 11b's rate feed (990bdfc) the test no longer tested its claim. At 1 s a round is
+/// 4640 B/s, the ceiling stays at the SLOW 10, and the transfer spans about 240 rounds ≈ 240 s, past
+/// 50 s with room. (Fix round 1 of Task 11c; a probe with the fast ceiling held at 10 passed at
+/// 250 ms, so the fast tier was the only cause.)
+/// B accepts deliveries up to 4000 KB, as above: 1,100,000 B is over the 1000 KB default.
 @Test(.timeLimit(.minutes(10))) @MainActor func transferEndToEndSlowLinkOutlastsTheOldRetrySaga() async {
-    let p = TransferPair()
+    let p = TransferPair(configureB: { $0.deliveryTransferLimitKB = 4000 })
     await p.connectAndIntroduce()
     let msg = p.attachmentMessage(bytes: transferIncompressible(count: 1_100_000))
     let key = LXMFRouter.DeliveryKey.delivery(msg.hash)
@@ -267,14 +284,15 @@ private final class TransferPair {
     func bAlmostDone() -> Bool {
         (p.b.state.inboundProgress.values.first ?? 0) >= 0.95 || p.b.state.router.seen.contains(msg.hash)
     }
+    // 1 s per B→A frame keeps every round under RATE_FAST (see the doc comment).
     let phase1 = await p.pump(
-        bToADelay: .milliseconds(250),
+        bToADelay: .seconds(1),
         keepA: { bAlmostDone() },
         sample: sample,
         until: { bAlmostDone() })
     #expect(phase1, "the transfer stalled before B was nearly done")
     let phase2 = await p.pump(
-        bToADelay: .milliseconds(250),
+        bToADelay: .seconds(1),
         keepA: { true },
         sample: sample,
         until: { p.b.state.router.seen.contains(msg.hash) && p.forwardedB == p.sentB.value.count })

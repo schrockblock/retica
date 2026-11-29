@@ -12,7 +12,7 @@ import ComposableArchitecture
 // set byte by byte by its display name, so announce rows sit exactly on the edge. The matrix is in
 // MessageSizeBoundaryTests.swift.
 
-@Suite(.timeLimit(.minutes(20))) @MainActor struct MessageSizeBoundaryRadioTests {
+@Suite(.worldExclusive(minutes: 20)) @MainActor struct MessageSizeBoundaryRadioTests {
 
     @Test(arguments: FragmentEdge.messages)
     func aMessageGoesInTheFragmentsItsPacketNeeds(_ edge: FragmentEdge) async {

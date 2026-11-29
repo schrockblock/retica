@@ -518,7 +518,7 @@ private struct Recorded: Reducer {
             let seen: Seen?
             switch action {
             case let .endpoint(.closeLink(linkID)): seen = .closeLink(linkID)
-            case let .endpoint(.sendRequestOverLink(_, "/get", data)): seen = .request(data)
+            case let .endpoint(.sendRequestOverLink(_, "/get", data, _)): seen = .request(data)
             case let .router(.linkActivity(linkID)): seen = .activity(linkID)
             case let .router(.syncFinished(linkID, stamping)): seen = stamping ? .finishedStamping(linkID) : .finished(linkID)
             case .router(.syncFromPropagationNode): seen = .syncRequest

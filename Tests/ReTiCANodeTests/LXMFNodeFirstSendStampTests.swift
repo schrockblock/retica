@@ -217,6 +217,32 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
         #expect(handed.stamp == nil)
     }
 
+    /// With a slow interface online (MeshCore, 473 bit/s) the wait's requests share the router's 60 s
+    /// debounce (reference `request_path`, LXMRouter.py:1986-1999; it has no such wait and asks once,
+    /// :2104-2108): one request in the first minute, where the wait used to send three, 7 s apart,
+    /// and the router a fourth at the hand-over (Task 11c fix round 1, ruling S23). The hand-over
+    /// still comes at 21 s, and the copy still goes once the path arrives.
+    @Test func onASlowInterfaceTheWaitAsksOncePerDebounceWindow() async throws {
+        let me = Identity(), peer = Identity(), clock = TestClock()
+        let requests = LockIsolated(0)
+        let store = await makeNode(me, clock, countingPathRequestsIn: requests)
+        await store.send(.endpoint(.transport(.interfaceConnected(InterfaceID("meshcore-radio"),
+                                                                  InterfaceProfile(name: "meshcore", bitrate: 473)))))
+        let m = message(from: me, to: peer)
+
+        await store.send(.sendMessage(message: m, fallbackToPropagation: false))
+        await clock.advance(by: .seconds(21))
+        let handed = try #require(await nextHandedToRouter(store))
+        #expect(handed.hash == m.hash, "the hand-over is not delayed by the debounce")
+        await clock.advance(by: .seconds(38))
+        await store.skipReceivedActions(strict: false)
+        #expect(requests.value == 1, "one path request in the 60 s window: \(requests.value)")
+        // The window over, the router asks again at its next pathless attempt.
+        await clock.advance(by: .seconds(60))
+        await store.skipReceivedActions(strict: false)
+        #expect(requests.value == 2, "the next request comes after the window: \(requests.value)")
+    }
+
     /// Suspended, nothing can answer a path request, so time spent held must not use up the wait.
     /// Otherwise the message goes out unstamped as soon as the app comes back.
     @Test func timeSpentHeldDoesNotUseUpTheWait() async throws {

@@ -86,7 +86,7 @@ extension LinkSession {
         }
         guard !channel.isReadyToSend else { return sendStreamEOF(&state, streamID: streamID, token: token).merged }
         state.channel?.pendingStreamEOFs.append(PendingStreamEOF(streamID: streamID, token: token))
-        let wait = Self.streamEOFWait(linkRTT: state.rtt, txRingCount: channel.tx.count)
+        let wait = Self.streamEOFWait(linkRTT: state.timingRTT, txRingCount: channel.tx.count)
         let clock = self.clock
         return .run { send in
             try await clock.sleep(for: .seconds(wait))

@@ -92,7 +92,7 @@ private func eventsStore(_ transfer: ResourceTransfer.State)
     -> TestStore<TransferEventRecorder.State, TransferEventRecorder.Action> {
     let store = TestStore(initialState: TransferEventRecorder.State(transfer: transfer)) {
         TransferEventRecorder()
-    } withDependencies: { $0.continuousClock = TestClock() }
+    } withDependencies: { $0.continuousClock = TestClock(); $0.date = .constant(Date(timeIntervalSince1970: 0)) }
     store.exhaustivity = .off
     return store
 }

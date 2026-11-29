@@ -251,6 +251,38 @@ private func transferStore(_ state: LXMFRouter.State, _ clock: TestClock<Duratio
     store.exhaustivity = .off
 }
 
+/// A node refusing the upload (over its per-sync limit) is not terminal for the PROPAGATED copy:
+/// reference `__propagation_resource_concluded` has no REJECTED case, it tears the link down and
+/// returns the message to OUTBOUND (LXMF 1.3.0 LXMessage.py:630-636), so it is retried and fails
+/// only when its attempts run out (LXMRouter.py:3242-3284).
+@Test @MainActor func routerTransferPropagatedRefusalRetriesAndFailsOnlyWhenAttemptsRunOut() async {
+    let msg = bigMessage("r")
+    let key = LXMFRouter.DeliveryKey.propagated(msg.hash)
+    var state = LXMFRouter.State()
+    state.outboundPropagationNode = pn
+    state.directLinks[pn] = .active(linkID: pnLink)
+    state.knownPaths.insert(pn)
+    let clock = TestClock()
+    let store = transferStore(state, clock)
+    await store.send(.sendViaPropagation(message: msg, propagationPacked: large))
+    await store.receive(.delegate(.sendPropagated(linkID: pnLink, propagationPacked: large)))
+    var current = pnLink
+    for attempt in 1..<LXMFDelivery.maxAttempts {
+        await store.send(.resourceFailedOnLink(linkID: current, rejected: true))
+        await store.receive(.delegate(.closeLink(destinationHash: pn)))
+        #expect(store.state.pendingDeliveries[key]?.phase == .retrying, "attempt \(attempt) is retried")
+        let next = Data(repeating: 0xE0 + UInt8(attempt), count: 16)
+        await store.send(.linkEstablished(destinationHash: pn, linkID: next))
+        await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+        await store.receive(.delegate(.sendPropagated(linkID: next, propagationPacked: large)))
+        current = next
+    }
+    #expect(store.state.pendingDeliveries[key]?.attempts == LXMFDelivery.maxAttempts)
+    await store.send(.resourceFailedOnLink(linkID: current, rejected: true))
+    await store.receive(.delegate(.deliveryFailed(messageHash: msg.hash)))
+    #expect(store.state.pendingDeliveries[key] == nil)
+}
+
 @Test @MainActor func routerTransferPropagatedFailureRetriesTheSameBytesOnAFreshLink() async {
     let msg = bigMessage("p")
     let key = LXMFRouter.DeliveryKey.propagated(msg.hash)

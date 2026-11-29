@@ -69,7 +69,7 @@ private struct Recorded: Reducer {
             switch action {
             case let .endpoint(.closeLink(linkID)): seen = .closeLink(linkID)
             case let .endpoint(.openLink(dest)): seen = .openLink(dest)
-            case let .endpoint(.sendRequestOverLink(linkID, "/get", data)): seen = .request(linkID: linkID, data: data)
+            case let .endpoint(.sendRequestOverLink(linkID, "/get", data, _)): seen = .request(linkID: linkID, data: data)
             case let .delegate(.propagationTransferStateChanged(s, r)): seen = .report(.init(state: s, lastResult: r))
             default: seen = nil
             }

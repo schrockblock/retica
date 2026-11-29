@@ -46,7 +46,11 @@ final class LinkKeys {
     }
 
     func harvest(_ nodes: [Messenger]) {
-        for node in nodes { harvest(node.store.state.endpoint.linkPlane.links) }
+        for node in nodes {
+            harvest(node.store.state.endpoint.linkPlane.links)
+            // Links that opened and closed between two harvests (a refused upload's link does).
+            for (id, entry) in node.sampledLinkKeys where keys[id] == nil { keys[id] = entry }
+        }
     }
 
     func destination(of linkID: Data) -> Data? { keys[linkID]?.destination }
@@ -141,7 +145,8 @@ extension MessagingWorld {
     /// Two clients on `topology`, online and introduced, the relay too for `.throughRelay`. With a
     /// `recipientStampCost`, bob demands a delivery stamp of that cost, and alice heard it in his
     /// announce.
-    func sizePair(on topology: Topology, recipientStampCost: Double? = nil) async -> (alice: Messenger, bob: Messenger) {
+    func sizePair(on topology: Topology, recipientStampCost: Double? = nil,
+                  recipientDeliveryLimitKB: UInt64? = nil) async -> (alice: Messenger, bob: Messenger) {
         let media: Set<Medium> = switch topology {
         case .sharedSegment: [.hub]
         case .throughRelay: [.uplink]
@@ -150,6 +155,7 @@ extension MessagingWorld {
         let alice = messenger("alice", on: media)
         let bob = messenger("bob", on: media, configure: { state in
             if let recipientStampCost { state.deliveryStampCost = recipientStampCost }
+            if let recipientDeliveryLimitKB { state.deliveryTransferLimitKB = recipientDeliveryLimitKB }
         })
         if topology == .throughRelay {
             let hub = relay()
@@ -160,14 +166,33 @@ extension MessagingWorld {
     }
 }
 
+/// A propagation node's per-transfer and per-sync limits, in KB.
+struct NodeLimits: Sendable, Equatable {
+    let transfer: Int
+    let sync: Int
+}
+
 extension MessagingWorld {
     /// `production()` (two phones and a node behind one relay, ratchets on), with bob demanding a
-    /// delivery stamp of `recipientStampCost` when given.
-    func sizeProduction(recipientStampCost: Double?) async -> ProductionNetwork {
-        guard let recipientStampCost else { return await production() }
+    /// delivery stamp of `recipientStampCost` and holding a delivery limit of
+    /// `recipientDeliveryLimitKB` (the cap his `/get` sends) when given.
+    ///
+    /// `nodeLimitsKB`: the node's per-transfer and per-sync limits (default 256 / 10,240 KB).
+    func sizeProduction(recipientStampCost: Double?, recipientDeliveryLimitKB: UInt64? = nil,
+                        nodeLimitsKB: NodeLimits? = nil,
+                        nodeIgnoresClientLimit: Bool = false) async -> ProductionNetwork {
         let alice = messenger("alice", on: [.uplink], ratchets: true)
-        let bob = messenger("bob", on: [.uplink], ratchets: true, configure: { $0.deliveryStampCost = recipientStampCost })
-        let node = propagationHost("node", on: [.uplink])
+        let bob = messenger("bob", on: [.uplink], ratchets: true, configure: { state in
+            if let recipientStampCost { state.deliveryStampCost = recipientStampCost }
+            if let recipientDeliveryLimitKB { state.deliveryTransferLimitKB = recipientDeliveryLimitKB }
+        })
+        let node = propagationHost("node", on: [.uplink], ignoresClientLimit: nodeIgnoresClientLimit,
+                                   configure: { state in
+            if let nodeLimitsKB {
+                state.propagationTransferLimitKB = nodeLimitsKB.transfer
+                state.propagationSyncLimitKB = nodeLimitsKB.sync
+            }
+        })
         let hub = relay()
         await hub.comeOnline()
         await bringOnline(alice, bob)
@@ -185,6 +210,8 @@ extension MessagingWorld {
 struct AiredPacket {
     let raw: Data
     let fragments: Int
+    /// When its last fragment went on the air.
+    var at: Duration = .zero
     var packet: Packet? { Packet(raw: raw) }
 }
 
@@ -204,7 +231,7 @@ extension MessagingWorld {
                 body.append(frame.dropFirst(2))
                 count += 1
                 if Int8(bitPattern: frame[frame.startIndex + 1]) < 0 {
-                    out.append(AiredPacket(raw: body, fragments: count))
+                    out.append(AiredPacket(raw: body, fragments: count, at: at))
                     body = Data()
                     count = 0
                 }
@@ -217,7 +244,7 @@ extension MessagingWorld {
                 body.append(f.dropFirst(ScotMeshRawCodec.headerSize))
                 count += 1
                 if Int(f[12]) == Int(f[13]) - 1 {
-                    out.append(AiredPacket(raw: body, fragments: count))
+                    out.append(AiredPacket(raw: body, fragments: count, at: at))
                     body = Data()
                     count = 0
                 }
@@ -226,11 +253,11 @@ extension MessagingWorld {
             for (call, at) in wiring.ble.calls.value where at >= since {
                 guard case let .send(_, fragments) = call else { continue }
                 let raw = fragments.reduce(into: Data()) { $0.append(Data($1).dropFirst(BLEFragmenter.headerLength)) }
-                out.append(AiredPacket(raw: raw, fragments: fragments.count))
+                out.append(AiredPacket(raw: raw, fragments: fragments.count, at: at))
             }
         case .rnode:
             for (frame, at) in wiring.rnode.out.value where at >= since {
-                out.append(AiredPacket(raw: frame, fragments: 1))
+                out.append(AiredPacket(raw: frame, fragments: 1, at: at))
             }
         case .hub, .uplink, .lan, .tcpServer:
             break

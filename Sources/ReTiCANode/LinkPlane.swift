@@ -101,6 +101,27 @@ public struct LinkPlane {
         /// so a consumer that opens plain links never mistakes one for its own. Removed when the link
         /// closes or fails.
         public var linkOwners: [UUID: LinkOwner] = [:]
+        /// Local destination hash → the largest plain Resource, in bytes of advertised data size,
+        /// that a link to it accepts (`LinkSession.State.incomingResourceLimit`, set when the
+        /// responder link is created). A destination not here accepts every Resource. Reference sets
+        /// this per destination with `ACCEPT_APP` and a size callback: `lxmf.delivery` refuses over
+        /// `delivery_per_transfer_limit` (LXMF 1.3.0 LXMRouter.py:2295-2296, 2313-2320),
+        /// `lxmf.propagation` over `propagation_per_sync_limit` (:2525-2526, 2555-2559). Links opened
+        /// before an entry changes keep the limit they were created with.
+        public var incomingResourceLimits: [Data: Int] = [:]
+        /// Remote destination hash → the same limit for a plain Resource arriving on the NEXT link WE
+        /// open to it; consumed when that link is created. A destination not here gets an unlimited
+        /// link, as every link of ours had before: an app's own links (a sync service pushing large
+        /// blobs as plain Resources) must not inherit LXMF's limit.
+        ///
+        /// `LXMFNode` puts an entry here only for the direct link it opens to an `lxmf.delivery`
+        /// destination. Reference makes that link a delivery link once it has delivered a message:
+        /// it identifies on it and calls `delivery_link_established` (LXMF 1.3.0
+        /// LXMRouter.py:3069-3081), which sets `ACCEPT_APP` with the delivery limit, so a peer's
+        /// message back over it is refused over the limit. Before that, reference accepts nothing on
+        /// the link (`ACCEPT_NONE`), so the limit from the start is never stricter than reference.
+        /// Bounded: one entry per destination whose link open never reached creation.
+        public var initiatorResourceLimits: [Data: Int] = [:]
         public init(links: IdentifiedArrayOf<LinkSession.State> = [],
                     registrations: [Data: RequestRegistration] = [:],
                     maxResponderLinks: Int? = 256,
@@ -125,6 +146,7 @@ public struct LinkPlane {
         public let linkCost: Double
         let ed25519PrivateKey: Data
         public let ed25519PublicKey: Data
+        public var bitrate: Int? = nil
     }
 
     /// Who opened a link that is not the host's ordinary (client) link. Reference keeps such links
@@ -160,17 +182,20 @@ public struct LinkPlane {
         /// `Identity.recall_link_cost`), or nil. With a positive cost the plane first searches for an
         /// ephemeral X25519 key meeting it (Link.py:344-382) and opens the link only once it has one;
         /// see `maxLinkStampCost` and `NetworkStamp.linkStampTimeout`.
+        ///
+        /// `bitrate` is the next hop's interface bitrate (nil: unknown). The link's rtt is never
+        /// taken below its handshake's airtime at that bitrate (`LinkSession.State.interfaceBitrate`).
         case openLink(initiatorTo: Identity, destinationHash: Data,
                       interfaceID: InterfaceID, relayNextHop: Data?,
                       establishmentTimeout: TimeInterval = LinkTiming.defaultEstablishmentTimeout,
-                      linkCost: Double? = nil)
+                      linkCost: Double? = nil, bitrate: Int? = nil)
         /// `.openLink` for `owner`: the same link, but its establishment and every failure before it
         /// are reported only as `ownedLinkEstablished` / `ownedLinkFailed`, and
         /// `abandonStampSearches` never touches its key search.
         case openOwnedLink(owner: LinkOwner, initiatorTo: Identity, destinationHash: Data,
                            interfaceID: InterfaceID, relayNextHop: Data?,
                            establishmentTimeout: TimeInterval = LinkTiming.defaultEstablishmentTimeout,
-                           linkCost: Double? = nil)
+                           linkCost: Double? = nil, bitrate: Int? = nil)
         /// A search for `stampingLinks[id]` found an X25519 key meeting the cost.
         case stampedKeyFound(id: UUID, x25519PrivateKey: Data, x25519PublicKey: Data)
         /// A search for `stampingLinks[id]` ran out `NetworkStamp.linkStampTimeout`.
@@ -206,7 +231,8 @@ public struct LinkPlane {
         /// Cancel our outbound Resource `hash` on `linkID` (see `LinkSession.Action.cancelResource`).
         case cancelResource(linkID: Data, hash: Data)
         case identifyOverLink(linkID: Data, identity: Identity)
-        case sendRequestOverLink(linkID: Data, path: String, data: Data)
+        /// `maxResponseSize`: see `LinkSession.Action.sendRequest`.
+        case sendRequestOverLink(linkID: Data, path: String, data: Data, maxResponseSize: Int? = nil)
         case sendResponseOverLink(linkID: Data, requestID: Data, data: Data)
         case sendWithReceiptOverLink(linkID: Data, data: Data, token: Data)
         /// Prove one inbound data packet on `linkID` (reference `RNS.Packet.prove()`).
@@ -311,10 +337,13 @@ public struct LinkPlane {
     private static func initiatorLink(id: UUID, to identity: Identity, destinationHash: Data,
                                       interfaceID: InterfaceID, ephemeral: Identity = Identity(),
                                       establishmentTimeout: TimeInterval,
-                                      relayNextHop: Data?) -> LinkSession.State {
-        LinkSession.State(id: id, initiatorTo: identity, destinationHash: destinationHash,
-                          interfaceID: interfaceID, ephemeral: ephemeral,
-                          establishmentTimeout: establishmentTimeout, relayNextHop: relayNextHop)
+                                      relayNextHop: Data?, resourceLimit: Int?, bitrate: Int?) -> LinkSession.State {
+        var link = LinkSession.State(id: id, initiatorTo: identity, destinationHash: destinationHash,
+                                     interfaceID: interfaceID, ephemeral: ephemeral,
+                                     establishmentTimeout: establishmentTimeout, relayNextHop: relayNextHop)
+        link.incomingResourceLimit = resourceLimit
+        link.interfaceBitrate = bitrate
+        return link
     }
 
     public var body: some ReducerOf<Self> {
@@ -336,14 +365,15 @@ public struct LinkPlane {
     private var core: some ReducerOf<Self> {
         Reduce { state, action in
             switch action {
-            case let .openLink(identity, destinationHash, interfaceID, relayNextHop, establishmentTimeout, linkCost):
+            case let .openLink(identity, destinationHash, interfaceID, relayNextHop, establishmentTimeout, linkCost,
+                               bitrate):
                 return open(&state, owner: nil, identity, destinationHash, interfaceID, relayNextHop,
-                            establishmentTimeout, linkCost)
+                            establishmentTimeout, linkCost, bitrate)
 
             case let .openOwnedLink(owner, identity, destinationHash, interfaceID, relayNextHop,
-                                    establishmentTimeout, linkCost):
+                                    establishmentTimeout, linkCost, bitrate):
                 return open(&state, owner: owner, identity, destinationHash, interfaceID, relayNextHop,
-                            establishmentTimeout, linkCost)
+                            establishmentTimeout, linkCost, bitrate)
 
             case let .stampedKeyFound(id, x25519PrivateKey, x25519PublicKey):
                 guard let pending = state.stampingLinks.remove(id: id) else { return .none }
@@ -358,7 +388,11 @@ public struct LinkPlane {
                                                       interfaceID: pending.interfaceID,
                                                       ephemeral: ephemeral,
                                                       establishmentTimeout: pending.establishmentTimeout,
-                                                      relayNextHop: pending.relayNextHop))
+                                                      relayNextHop: pending.relayNextHop,
+                                                      resourceLimit: state.linkOwners[id] == nil
+                                                          ? state.initiatorResourceLimits.removeValue(forKey: pending.destinationHash)
+                                                          : nil,
+                                                      bitrate: pending.bitrate))
                 // `.establish` arms the establishment timer, so it starts now, after the search.
                 return .send(.link(.element(id: id, action: .establish)))
 
@@ -389,7 +423,7 @@ public struct LinkPlane {
     /// tagged with `owner` when one is given.
     private func open(_ state: inout State, owner: LinkOwner?, _ identity: Identity, _ destinationHash: Data,
                       _ interfaceID: InterfaceID, _ relayNextHop: Data?, _ establishmentTimeout: TimeInterval,
-                      _ linkCost: Double?) -> Effect<Action> {
+                      _ linkCost: Double?, _ bitrate: Int?) -> Effect<Action> {
                 let newID = uuid()
                 if let owner { state.linkOwners[newID] = owner }
                 // Reference stamps when `stamp_cost` is truthy (Link.py:313): no cost, or zero, means an
@@ -401,7 +435,11 @@ public struct LinkPlane {
                                                           destinationHash: destinationHash,
                                                           interfaceID: interfaceID,
                                                           establishmentTimeout: establishmentTimeout,
-                                                          relayNextHop: relayNextHop))
+                                                          relayNextHop: relayNextHop,
+                                                          resourceLimit: owner == nil
+                                                              ? state.initiatorResourceLimits.removeValue(forKey: destinationHash)
+                                                              : nil,
+                                                          bitrate: bitrate))
                     return .send(.link(.element(id: newID, action: .establish)))
                 }
                 guard cost <= Self.maxLinkStampCost else { return Self.stampFailed(&state, id: newID, destinationHash) }
@@ -413,7 +451,8 @@ public struct LinkPlane {
                                            relayNextHop: relayNextHop,
                                            establishmentTimeout: establishmentTimeout, linkCost: cost,
                                            ed25519PrivateKey: signing.rawRepresentation,
-                                           ed25519PublicKey: signing.publicKey.rawRepresentation)
+                                           ed25519PublicKey: signing.publicKey.rawRepresentation,
+                                           bitrate: bitrate)
                 state.stampingLinks.append(pending)
                 let material = destinationHash + pending.ed25519PublicKey
                 let clock = clock
@@ -525,10 +564,13 @@ public struct LinkPlane {
                     else { return .none }
                 }
                 let newID = uuid()
-                state.links.append(LinkSession.State(id: newID, responderFor: owner,
-                                                     destinationHash: destinationHash,
-                                                     interfaceID: interfaceID,
-                                                     establishmentTimeout: timeout))
+                var responder = LinkSession.State(id: newID, responderFor: owner,
+                                                  destinationHash: destinationHash,
+                                                  interfaceID: interfaceID,
+                                                  establishmentTimeout: timeout)
+                responder.incomingResourceLimit = state.incomingResourceLimits[destinationHash]
+                responder.interfaceBitrate = arrivalBitrate
+                state.links.append(responder)
                 return .send(.link(.element(id: newID, action: .acceptRequest(data))))
 
             case let .routeLinkPacket(linkID, arrivalInterface, data):
@@ -581,9 +623,10 @@ public struct LinkPlane {
                 guard let element = state.links.first(where: { $0.linkID == linkID }) else { return .none }
                 return .send(.link(.element(id: element.id, action: .identify(identity))))
 
-            case let .sendRequestOverLink(linkID, path, data):
+            case let .sendRequestOverLink(linkID, path, data, maxResponseSize):
                 guard let element = state.links.first(where: { $0.linkID == linkID }) else { return .none }
-                return .send(.link(.element(id: element.id, action: .sendRequest(path: path, data: data))))
+                return .send(.link(.element(id: element.id, action: .sendRequest(path: path, data: data,
+                                                                                    maxResponseSize: maxResponseSize))))
 
             case let .sendResponseOverLink(linkID, requestID, data):
                 guard let element = state.links.first(where: { $0.linkID == linkID }) else { return .none }

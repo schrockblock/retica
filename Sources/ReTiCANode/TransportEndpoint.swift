@@ -214,7 +214,8 @@ public struct TransportEndpoint {
         case sendResourceOverLink(linkID: Data, data: Data)
         case cancelResource(linkID: Data, hash: Data)
         case identifyOverLink(linkID: Data, identity: Identity)
-        case sendRequestOverLink(linkID: Data, path: String, data: Data)
+        /// `maxResponseSize`: see `LinkSession.Action.sendRequest`.
+        case sendRequestOverLink(linkID: Data, path: String, data: Data, maxResponseSize: Int? = nil)
         case sendResponseOverLink(linkID: Data, requestID: Data, data: Data)
         case sendWithReceiptOverLink(linkID: Data, data: Data, token: Data)
         case provePacketOverLink(linkID: Data, packetHash: Data)
@@ -431,9 +432,8 @@ public struct TransportEndpoint {
                 let relayNextHop = learned.relayNextHop(toward: destinationHash)
                 // Contract 4: the deadline follows the next hop's bitrate and the path's length,
                 // read NOW, so a re-registered interface's new bitrate applies to the next link.
-                let timeout = LinkTiming.initiatorEstablishmentTimeout(
-                    bitrate: state.transport.nextHopInterfaceProfile(destinationHash)?.bitrate,
-                    wireHops: learned.hops)
+                let bitrate = state.transport.nextHopInterfaceProfile(destinationHash)?.bitrate
+                let timeout = LinkTiming.initiatorEstablishmentTimeout(bitrate: bitrate, wireHops: learned.hops)
                 // RNS 1.6.0: a destination that announced a link cost gets a stamped LINKREQUEST
                 // (Link.py:310). Read from the known destinations, which every valid announce
                 // refreshes, not from `learned`, which only a better announce replaces.
@@ -444,14 +444,14 @@ public struct TransportEndpoint {
                                                       interfaceID: learned.interfaceID,
                                                       relayNextHop: relayNextHop,
                                                       establishmentTimeout: timeout,
-                                                      linkCost: linkCost)))
+                                                      linkCost: linkCost, bitrate: bitrate)))
                 }
                 return .send(.linkPlane(.openOwnedLink(owner: owner, initiatorTo: learned.identity,
                                                        destinationHash: destinationHash,
                                                        interfaceID: learned.interfaceID,
                                                        relayNextHop: relayNextHop,
                                                        establishmentTimeout: timeout,
-                                                       linkCost: linkCost)))
+                                                       linkCost: linkCost, bitrate: bitrate)))
     }
 
     /// The rest of the container's wiring (a separate function so the compiler type-checks it apart).
@@ -1025,8 +1025,8 @@ extension TransportEndpoint.Action.AllCasePaths {
                     return .cancelResource(linkID: linkID, hash: hash)
                 case let .identifyOverLink(linkID, identity):
                     return .identifyOverLink(linkID: linkID, identity: identity)
-                case let .sendRequestOverLink(linkID, path, data):
-                    return .sendRequestOverLink(linkID: linkID, path: path, data: data)
+                case let .sendRequestOverLink(linkID, path, data, maxResponseSize):
+                    return .sendRequestOverLink(linkID: linkID, path: path, data: data, maxResponseSize: maxResponseSize)
                 case let .sendResponseOverLink(linkID, requestID, data):
                     return .sendResponseOverLink(linkID: linkID, requestID: requestID, data: data)
                 case let .sendWithReceiptOverLink(linkID, data, token):
@@ -1070,8 +1070,8 @@ extension TransportEndpoint.Action.AllCasePaths {
                     return .cancelResource(linkID: linkID, hash: hash)
                 case let .identifyOverLink(linkID, identity):
                     return .identifyOverLink(linkID: linkID, identity: identity)
-                case let .sendRequestOverLink(linkID, path, data):
-                    return .sendRequestOverLink(linkID: linkID, path: path, data: data)
+                case let .sendRequestOverLink(linkID, path, data, maxResponseSize):
+                    return .sendRequestOverLink(linkID: linkID, path: path, data: data, maxResponseSize: maxResponseSize)
                 case let .sendResponseOverLink(linkID, requestID, data):
                     return .sendResponseOverLink(linkID: linkID, requestID: requestID, data: data)
                 case let .sendWithReceiptOverLink(linkID, data, token):

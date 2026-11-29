@@ -10,7 +10,7 @@ import ComposableArchitecture
 // the phone (only DATA ever carries a message), batched as rns-push batches them
 // (`PushHubModel`, MODELLED). The matrix is in MessageSizeBoundaryTests.swift.
 
-@Suite(.timeLimit(.minutes(20))) @MainActor struct MessageSizeBoundaryPushTests {
+@Suite(.worldExclusive(minutes: 20)) @MainActor struct MessageSizeBoundaryPushTests {
 
     /// 399 B goes as one packet, so it is pushed and shown from the push; 400 B needs a link, so
     /// nothing that carries it is pushed and it reaches the phone from the node.

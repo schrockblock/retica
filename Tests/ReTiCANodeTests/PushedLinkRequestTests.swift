@@ -33,7 +33,7 @@ enum PushReplayOrder: CaseIterable, Sendable, CustomTestStringConvertible {
     }
 }
 
-@Suite(.timeLimit(.minutes(20))) @MainActor struct PushedLinkRequestTests {
+@Suite(.worldExclusive(minutes: 20)) @MainActor struct PushedLinkRequestTests {
 
     @Test(arguments: PushReplayOrder.allCases)
     func afterReplayingAPushedLinkRequestTheNodeCanStillSendAndCollectItsMail(order: PushReplayOrder) async {
