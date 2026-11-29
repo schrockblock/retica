@@ -50,17 +50,24 @@ import ReTiCA
 // fe4386c, F-1). Two guards stand for completeness:
 // (a) `WorldActivity` keeps the longest chain that stayed unseen for some turns and then acted
 //     again (`longestUnseen`), and `MessagingWorld.shutDown` records an Issue when it reaches
-//     `idleTurns / 2` (`reportLongChain`): today's margin is guarded, not assumed. Measured: 4
-//     turns at most (review of fe4386c at 8 turns; the sensitive cell at 16 and at 128 turns);
-//     `idleTurns` is 16, so the Issue is at 8. `aChainUnseenForHalfTheQuietIsReported` shows the
-//     tripwire fires.
-// (b) `aLongerQuietChangesNothing` runs the sensitive cell at `idleTurns` and at 8 × `idleTurns`
-//     and requires identical records: a quiet that cut work would differ from one eight times as
-//     long. Measured limit: at `idleTurns = 1` the records at 1 and 8 turns were still identical
-//     (`settle` re-runs its pass until nothing is carried, so cut work usually lands in the next
-//     pass of the same instant). That mutation is caught by (a), in the 8-turn run of (b), where
-//     the 4-turn chain is half the quiet. So (b) on this cell detects only a cut that changes what
-//     is carried, and (a) is the guard that bounds the count.
+//     `idleTurns / 2` (`reportLongChain`). Measured: 4 turns at most (review of fe4386c at 8
+//     turns; the whole matrix at 16; the sensitive cell at 16 and at 128); `idleTurns` is 16, so
+//     the Issue is at 8. `aChainUnseenForHalfTheQuietIsReported` shows the tripwire fires.
+//     Its limit: (a) measures only a chain that acts within the window it started in. A chain
+//     longer than one window is cut, and is measured again from the start of the window in
+//     which it finally acts, or not at all. Probe (review of fe4386c..7193460, R-1): a 20-turn
+//     chain reads as 4, today's normal value, and an 80-turn chain as 0. So (a) catches a chain
+//     that grows by a few turns at a time, not one that jumps past the window.
+// (b) `aLongerQuietChangesNothing` runs the sensitive cell at `idleTurns` and at 8 × `idleTurns`.
+//     It requires identical records, and in the long run it requires `longestUnseen` below half
+//     of `idleTurns`, the base count, not the long one. A chain from 8 up to 127 turns acts
+//     within the 128-turn window, so it is measured there in full and fails this check, whether
+//     or not cutting it changes what is carried. That makes (b) the guard for a jump past the
+//     window, on this cell. The record comparison alone is weaker: at `idleTurns = 1` the
+//     records at 1 and 8 turns were still identical (`settle` re-runs its pass until nothing is
+//     carried, so cut work usually lands in the next pass of the same instant).
+//     Neither guard sees a chain of 128 turns or more, or a long chain in a path this cell does
+//     not take.
 //
 // What this does not cover:
 // - Work that is not a Swift job on the main serial executor (a `DispatchQueue` block, a thread, a
@@ -138,10 +145,16 @@ final class WorldActivity: Sendable {
     /// again: how close a chain came to being cut.
     var longestUnseen: Int { longest.value }
 
+    /// Where a run's worlds report `longestUnseen` at `shutDown` (the most over them), while a test
+    /// binds one (`aLongerQuietChangesNothing`).
+    @TaskLocal static var longestSink: LockIsolated<Int>?
+
     /// Record an Issue, once, if a chain stayed unseen for half the quiet or more: a chain a few
-    /// awaits longer would be cut, the same way on every run (the header's guard (a)).
+    /// awaits longer would be cut, the same way on every run (the header's guard (a)). Also reports
+    /// `longestUnseen` to `longestSink`.
     func reportLongChain() {
         let chain = longest.value, turns = Self.turns
+        Self.longestSink?.withValue { $0 = max($0, chain) }
         guard chain * 2 >= turns, chain > 0 else { return }
         let first = reported.withValue { done -> Bool in
             defer { done = true }

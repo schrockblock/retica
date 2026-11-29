@@ -84,14 +84,29 @@ import ComposableArchitecture
     /// quiet eight times as long would let cut work land in its own instant, so the record would
     /// differ. The same cell, at `idleTurns` and at 8 × `idleTurns`, must carry the same frames at
     /// the same times and print the same CELL lines.
+    ///
+    /// And the guard for a chain that jumps past the window (WorldQuiet.swift, guard (b), review
+    /// R-1): a chain cut by the base quiet is measured from a later window, so the tripwire can
+    /// read it as 4. In the long run it acts within one window and is measured in full, so the
+    /// long run's `longestUnseen` must stay below half of the BASE count.
     @Test func aLongerQuietChangesNothing() async throws {
         let cell = try Self.sensitiveCell()
         let counts = [WorldActivity.idleTurns, 8 * WorldActivity.idleTurns]
         var records: [[String]] = []
+        var longest: [Int] = []
         for turns in counts {
-            records.append(await WorldActivity.$turns.withValue(turns) { await Self.record(cell) })
+            let sink = LockIsolated(0)
+            records.append(await WorldActivity.$turns.withValue(turns) {
+                await WorldActivity.$longestSink.withValue(sink) { await Self.record(cell) }
+            })
+            longest.append(sink.value)
         }
         Self.expectSame(records) { "the run at \(counts[$0]) idle turns" }
+        #expect(longest[1] > 0, "the long run's worlds reported at shutDown: \(longest)")
+        #expect(longest[1] * 2 < WorldActivity.idleTurns, """
+            in the run at \(counts[1]) idle turns a chain stayed unseen for \(longest[1]) turns, half of \
+            the base \(WorldActivity.idleTurns) or more: the base quiet cuts it (longest per run: \(longest))
+            """)
     }
 
     /// The tripwire of guard (a) (WorldQuiet.swift) fires: a chain that yields 10 times unseen and
