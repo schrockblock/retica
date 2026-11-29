@@ -15,7 +15,7 @@ import ComposableArchitecture
 // app's own sequence differs: it registers delivery at the first interface-connected event and
 // defers the inbox drain until then (ReTiCAMsgr AppFeature.swift:1343, 1616-1624).
 
-@Suite(.timeLimit(.minutes(20))) @MainActor struct PushedDeliveryTests {
+@Suite(.worldExclusive(minutes: 20)) @MainActor struct PushedDeliveryTests {
 
     @Test func aPushedMessageIsShownBeforeTheSocketIsUp() async {
         let world = MessagingWorld()

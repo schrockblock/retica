@@ -24,7 +24,7 @@ import Foundation
 //    test `aHubsOlderCopyIsTakenWhenTheRestoredRouteWasOnAConnectionIdIssuedAgain` and the app matrix
 //    (orphanKilledReusedConn, orphanKilledCarolFirst).
 
-@Suite(.timeLimit(.minutes(10))) @MainActor struct RelaunchRestoredRouteScenarioTests {
+@Suite(.worldExclusive(minutes: 10)) @MainActor struct RelaunchRestoredRouteScenarioTests {
 
     @Test(arguments: [MessageSize.tiny, .resource])
     func afterARelaunchASavedRouteOnALANPeerThatIsGoneDoesNotDelayTheMessage(size: MessageSize) async throws {

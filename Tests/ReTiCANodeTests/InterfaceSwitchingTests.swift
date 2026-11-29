@@ -32,7 +32,7 @@ import Foundation
 // path arrives (:2014); (d) after two attempts on one path it drops and rediscovers it
 // (:3120-3135); (e) a send with no path asks at once (:2105-2108). See docs/messaging-scenarios.md.
 
-@Suite(.timeLimit(.minutes(20))) @MainActor struct InterfaceSwitchingTests {
+@Suite(.worldExclusive(minutes: 20)) @MainActor struct InterfaceSwitchingTests {
 
     /// The production network with both clients on the LAN and the uplink, quiet.
     private func network(beforeLaunch: (MessagingWorld, Messenger, Messenger) -> Void = { _, _, _ in })

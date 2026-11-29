@@ -10,7 +10,7 @@ import ComposableArchitecture
 // closed when a sync completes and nothing else needs it, kept alive by the sync's own traffic, and
 // never restarted under a download by a second sync request.
 
-@Suite(.timeLimit(.minutes(10))) @MainActor struct PropagationSyncLinkTests {
+@Suite(.worldExclusive(minutes: 10)) @MainActor struct PropagationSyncLinkTests {
 
     /// The production network, run past every client's announce probe (75 s after it connected), so
     /// the scenario can step coarsely afterwards.

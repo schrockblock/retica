@@ -16,7 +16,7 @@ import ComposableArchitecture
 /// one instant follows production's own Dictionary order, which the world leaves to vary (S25; a
 /// Dictionary's order differs between two instances even in one process).
 @MainActor
-@Suite(.serialized) struct WorldDeterminismTests {
+@Suite(.serialized, .worldExclusive) struct WorldDeterminismTests {
     static let sensitive = "meshCore→lan take asleepUnregistered 2000"
     static let runs = 4
 

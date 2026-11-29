@@ -9,7 +9,7 @@ import ComposableArchitecture
 // The size edges of the propagation-node path: the recipient is off, the message is left with the
 // node, and the recipient collects it later. The matrix is in MessageSizeBoundaryTests.swift.
 
-@Suite(.timeLimit(.minutes(30))) @MainActor struct MessageSizeBoundaryOfflineTests {
+@Suite(.worldExclusive(minutes: 30)) @MainActor struct MessageSizeBoundaryOfflineTests {
 
     /// A message on one side of an edge, to a phone that is off: the node holds it once, the copy
     /// to the node went by the method the reference rules give for its container, and the phone

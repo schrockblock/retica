@@ -2398,7 +2398,7 @@ enum TransitionScenario {
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(5))) @MainActor struct InterfaceTransitionMatrixTests {
+@Suite(.worldExclusive(minutes: 5)) @MainActor struct InterfaceTransitionMatrixTests {
     /// The header table is the one these parameter lists generate.
     @Test func theHeaderTableIsTheMatrix() throws {
         let source = try String(contentsOfFile: #filePath, encoding: .utf8)

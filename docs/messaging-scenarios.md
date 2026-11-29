@@ -826,6 +826,29 @@ Their stated limits:
 - **The uncounted observation re-fetch.** A GRDB observation's re-fetch is no counted access; a
   marker posted behind each turn's statements stands for it, and a chain that the marker's latency
   or an uncounted re-fetch overlaps is under-measured.
+- **Repeatable only for a world alone on the main queue (lib final review F-4).** Every job of every
+  world, and every stamp search in the process, runs on ONE main serial queue, so worlds running side
+  by side take turns on it: each one's wall time grows with its neighbours, and how two worlds' jobs
+  interleave is covered by none of the guards above. Every suite that builds a `MessagingWorld`
+  carries `.worldExclusive` (`Tests/ReTiCANodeTests/WorldExclusive.swift`, ruling S38): a
+  process-wide gate held around each test case, so no two world cases run at once in one process
+  (`WorldExclusiveTests` checks it). Tests without worlds still run beside one, and a `TestStore` made
+  while the serial executor was off and released during a world's quiet still turns it off (the
+  `keep()` Issue above). The transition matrix does not carry the gate: `run.sh` runs it one process
+  per suite, `WORKERS` cases at once (6), the configuration its CELL lines were measured repeatable in;
+  `WORKERS=1` runs it one world at a time. **The gate command** for the library is a plain
+  `swift test --package-path <package> --scratch-path <scratch> --skip "InterfaceTransitions"`,
+  then the matrix with `Scripts/transition-matrix/run.sh`. Swift Testing applies a suite's
+  `.timeLimit` outside a trait's scope, so it would count the wait at the gate (a first run with the
+  gate failed about 25 world tests at their 300 s limits while queueing); the world suites' limits
+  are therefore the trait's own (`.worldExclusive(minutes:)`), counted from when a case holds the
+  gate. Measured on the final code, twice: 38.0 and 37.1 min of wall time (ReTiCANodeTests 34.0 and
+  33.1 min, 1371 and 1372 tests), green apart from load-only tests that pass alone:
+  `RehydrationScaleTests` ×3 (gap 27) both times, `LXMFFallbackPhotoTests.photoFallbackReachesThePropagationNode`
+  both times and `.photoFallbackSurvivesReapplyingTheSameNodeDuringItsStampSearch` once (60 s
+  limits on a stamp search that shares the cores with the rest of the run), and once
+  `AutoInterfaceDriverLiveTests.aHeldDeliveryKeepsOnePendingTaskPerSocketAndCoalescesUpToTheLimit`
+  (live sockets). No world test failed in either run.
 - Also not covered (both headers): work that is not a Swift job on the main serial executor or a
   GRDB access; no timer fires during a stamp search; no ordering race between tasks can happen
   under one serial FIFO order; two stamp searches the library world does not count

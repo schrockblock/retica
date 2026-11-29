@@ -205,7 +205,7 @@ import ComposableArchitecture
 // - RNode fragment edge: an RNode carries whole packets (one frame each, up to the 500 B MTU).
 // - Radio rows through a relay, off or asleep: relays and nodes are TCP-only in MessagingWorld.
 
-@Suite(.timeLimit(.minutes(20))) @MainActor struct MessageSizeBoundaryTests {
+@Suite(.worldExclusive(minutes: 20)) @MainActor struct MessageSizeBoundaryTests {
 
     /// A message on one side of an edge, to a recipient that is online: it arrives once, the sender
     /// is told so once, it went by the method the reference rules give for its size, and the wire

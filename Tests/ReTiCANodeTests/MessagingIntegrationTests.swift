@@ -16,7 +16,7 @@ import ComposableArchitecture
 /// Longer than one packet can carry, so it cannot go as a single opportunistic packet.
 private let longText = String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 40)
 
-@Suite(.timeLimit(.minutes(5))) @MainActor struct MessagingIntegrationTests {
+@Suite(.worldExclusive(minutes: 5)) @MainActor struct MessagingIntegrationTests {
 
     // MARK: First try
 

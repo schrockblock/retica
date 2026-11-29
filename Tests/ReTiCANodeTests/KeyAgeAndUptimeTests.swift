@@ -10,7 +10,7 @@ import ComposableArchitecture
 // being used, mail that waited on the node while our keys rotated, an app relaunched after many
 // rotations.
 
-@Suite(.timeLimit(.minutes(20))) @MainActor struct KeyAgeAndUptimeTests {
+@Suite(.worldExclusive(minutes: 20)) @MainActor struct KeyAgeAndUptimeTests {
     private static let stale = Transport.ratchetShallowDepth + 4
 
     /// Alice holds an old key of Bob's: she was off the network while he rotated past the newest

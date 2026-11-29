@@ -10,7 +10,7 @@ import Foundation
 // Each test is run on every medium (`Medium.everyKind`).
 
 @MainActor
-@Suite struct MessagingWorldMediaTests {
+@Suite(.worldExclusive) struct MessagingWorldMediaTests {
     /// Virtual seconds a message may take to be confirmed on any medium: one MeshCore exchange is
     /// two 2.5 s fragments each way, and a lost copy is retried after `max(10, 4·500·8/bitrate)` s.
     private static let deliveryWait = 120

@@ -70,6 +70,10 @@ import ReTiCA
 //     not take.
 //
 // What this does not cover:
+// - Two worlds in one process. They share the one main serial queue, so each one's wall time and
+//   the interleaving of their jobs depend on the other; repeatability is measured for a world alone
+//   on the queue. Suites that build worlds carry `.worldExclusive` (WorldExclusive.swift), so a
+//   plain `swift test` runs one world at a time; the matrix runs `WORKERS` per process (run.sh).
 // - Work that is not a Swift job on the main serial executor (a `DispatchQueue` block, a thread, a
 //   real `Task.sleep`, whose wake runs on a dispatch thread). The library's reducers use none in a
 //   world.
