@@ -704,10 +704,14 @@ public struct LXMFNode {
     /// An outstanding receipt of a direct message sent as one link packet (`State.directPacketReceipts`).
     struct DirectPacketReceipt: Equatable, Sendable {
         var messageHash: Data
+        /// The link the latest send went out on.
         var linkID: Data
-        /// The send this entry is for (`State.directSendGeneration` when it went out): only that
-        /// send's lost proof tears its link down.
+        /// The latest send (`State.directSendGeneration` when it went out).
         var generation: UInt64 = 0
+        /// Every send of the message whose receipt is still out, by generation, with the link it went
+        /// out on: the lost proof of any of them tears that link down (IS-32). At most one per send
+        /// the router makes (`LXMFDelivery.maxAttempts`).
+        var sends: [UInt64: Data] = [:]
     }
 
     /// Marks a link receipt token as a direct message's. The propagated copy's token is the bare
@@ -2502,8 +2506,13 @@ public struct LXMFNode {
                     }
                     state.directSendGeneration &+= 1
                     let generation = state.directSendGeneration
-                    state.directPacketReceipts[LXMFNode.directReceiptToken(hash)] =
-                        DirectPacketReceipt(messageHash: hash, linkID: linkID, generation: generation)
+                    let key = LXMFNode.directReceiptToken(hash)
+                    var receipt = state.directPacketReceipts[key]
+                        ?? DirectPacketReceipt(messageHash: hash, linkID: linkID)
+                    receipt.linkID = linkID
+                    receipt.generation = generation
+                    receipt.sends[generation] = linkID
+                    state.directPacketReceipts[key] = receipt
                     let token = LXMFNode.directReceiptToken(hash, generation: generation)
                     return .send(.endpoint(.sendWithReceiptOverLink(linkID: linkID, data: data, token: token)))
                 }
@@ -2545,17 +2554,29 @@ public struct LXMFNode {
                 // (`LinkSession.State.timingRTT`), and every resend into such a half-open link was
                 // lost until then.
                 //
-                // Only the LATEST send's loss does. Reference never has two sends of one message
-                // outstanding (the router resends only after the receipt's timeout set the message
-                // back to OUTBOUND, LXMessage.py:643), but ReTiCA's router resends on its own retry
-                // timer, which can be shorter than the receipt's (10 s against 11.25 s on a fast
-                // link). An earlier send's timeout would then close the link carrying the resend.
+                // ANY send's loss does, while the message is unconfirmed (IS-32). Reference never has
+                // two sends of one message outstanding: the router resends only after the receipt's
+                // timeout, max(rtt·6, 5 ms) (Packet.py:430), set the message back to OUTBOUND
+                // (LXMessage.py:643), so its teardown always follows the first lost proof. ReTiCA's
+                // receipt waits 6·rtt + 11.25 s and its router resends on its own timer, max(10,
+                // 16000/bitrate) s, so on a fast link (10 s against 11.25 s at rtt ≈ 0) the resend
+                // always comes first. Tearing down only on the LATEST send's loss therefore never
+                // happened there: every resend went into a half-open link and the message failed.
+                // Closing the link the lost send went out on, with the resend in flight on it, is
+                // what reference has done by then; a proof of the resend arriving after the close is
+                // lost and the copy goes again on the new link, which the recipient deduplicates.
                 if LXMFNode.isDirectReceiptToken(token) {
                     let (key, generation) = LXMFNode.directReceiptParts(token)
-                    guard let receipt = state.directPacketReceipts[key], receipt.generation == generation
+                    guard var receipt = state.directPacketReceipts[key],
+                          let link = receipt.sends.removeValue(forKey: generation)
                     else { return .none }
-                    state.directPacketReceipts[key] = nil
-                    return .send(.endpoint(.closeLink(linkID: receipt.linkID)))
+                    if link == receipt.linkID {
+                        state.directPacketReceipts[key] = nil
+                    } else {
+                        // A send on a link the message has since left: close that link only.
+                        state.directPacketReceipts[key] = receipt
+                    }
+                    return .send(.endpoint(.closeLink(linkID: link)))
                 }
                 // A propagated packet's lost proof is not charged either (it was, as a `retryDue`,
                 // so a short message failed within half a minute of silence): the router closes the

@@ -238,12 +238,14 @@ private func advance(_ store: TestStoreOf<Recorded>, _ clock: TestClock<Duration
         #expect(count(log, .linkClosedByUs(bobLink)) == 1, "a timeout after the proof closes nothing")
     }
 
-    /// The router resends on its own retry timer (10 s), sooner than the first send's receipt times
-    /// out (11.25 s on a fast link), so the first send's lost proof is reported while the resend is
-    /// in flight on the same link. That timeout closes nothing; the resend's own does. Reference never
-    /// has two sends of one message outstanding (it resends only after the receipt timed out,
-    /// LXMessage.py:638-643), so its teardown always concerns the latest send.
-    @Test func onlyTheLatestSendsLostProofTearsTheLinkDown() async throws {
+    /// IS-32, in clock order. The router resends on its own retry timer (10 s), sooner than the first
+    /// send's receipt times out (11.25 s on a fast link), so the first send's lost proof is reported
+    /// while the resend is in flight on the same link. That timeout tears the link down: reference
+    /// would already have, at max(rtt·6, 5 ms) (Packet.py:430, LXMessage.py:638-643), and it never
+    /// has a resend outstanding to wait for. Before IS-32 only the LATEST send's timeout did, and on a
+    /// fast link that one never comes first, so every send went into a half-open link and the message
+    /// failed. The resend's own timeout, after it, closes nothing more.
+    @Test func anEarlierSendsLostProofTearsDownTheLinkCarryingTheResend() async throws {
         let log = LockIsolated<[Seen]>([])
         let clock = TestClock()
         let store = directStore(log: log, clock: clock)
@@ -255,11 +257,12 @@ private func advance(_ store: TestStoreOf<Recorded>, _ clock: TestClock<Duration
         #expect(second != first, "each send has its own receipt token")
 
         await timeOut(store, token: first)                                  // the first's receipt, at 11.25 s
-        #expect(count(log, .linkClosedByUs(bobLink)) == 0, "the link carrying the resend stays up")
-        #expect(store.state.directPacketReceipts[LXMFNode.directReceiptToken(m.hash)] != nil)
+        #expect(count(log, .linkClosedByUs(bobLink)) == 1, "the first send's lost proof tears the link down")
+        #expect(store.state.directPacketReceipts[LXMFNode.directReceiptToken(m.hash)] == nil)
 
-        await timeOut(store, token: second)
-        #expect(count(log, .linkClosedByUs(bobLink)) == 1, "the latest send's lost proof tears it down")
+        await timeOut(store, token: second)                                 // the resend's, at 21.25 s
+        #expect(count(log, .linkClosedByUs(bobLink)) == 1, "nothing more is closed")
+        #expect(count(log, .failed(m.hash)) == 0, "the lost proofs fail nothing: the router's attempts do")
     }
 
     /// The proof of an earlier send still confirms the message after a resend.

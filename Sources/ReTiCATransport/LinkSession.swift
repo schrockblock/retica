@@ -203,7 +203,10 @@ public struct LinkSession {
         /// On LongFast this gives reference's 720 s stale time, so a link the peer has dropped is no
         /// longer reaped by unanswered 5 s keepalives after 60 s. LXMF tears its delivery link down
         /// when a link packet's proof times out, as reference does (LXMessage.py:638-643), which is
-        /// what ends such a half-open link there (`LXMFNode`'s `.packetDeliveryFailed`).
+        /// what ends such a half-open link (`LXMFNode`'s `.packetDeliveryFailed`). The receipt here
+        /// waits 6·timingRTT + 11.25 s where reference waits max(rtt·6, 5 ms) (Packet.py:430), so on
+        /// a fast link LXMF's 10 s resend comes before it. LXMF therefore tears down on ANY send's
+        /// lost proof, not only the latest's (IS-32); on the latest's alone it never fired there.
         public var timingRTT: Double? {
             rtt.map { max($0, LinkTiming.handshakeAirtime(bytes: establishmentCost, bitrate: interfaceBitrate)) }
         }
