@@ -2238,8 +2238,13 @@ enum TransitionScenario {
 // checks the parts against the full lists. A suite name is its medium's old name plus the part, so
 // `--filter InterfaceTransitionsFromHub` still runs all of the hub's rows (three suites), and
 // `--filter InterfaceTransitionsFromHubOff` one of them.
+//
+// Every matrix suite is comprehensive (`.comprehensive`, docs/comprehensive-tests.md): a plain
+// `swift test` lists them as skipped, and `RETICA_COMPREHENSIVE=1` (set by
+// `Scripts/transition-matrix/run.sh` and `Scripts/comprehensive/run.sh`) runs them. The cells that are
+// the one scenario of a fixed regression run in the main run too, in `InterfaceTransitionRegressionCells`.
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHubOnline {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHubOnline {
     @Test(arguments: TransitionMatrix.cells(first: .hub, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
@@ -2247,17 +2252,17 @@ enum TransitionScenario {
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHubAsleep {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHubAsleep {
     @Test(arguments: TransitionMatrix.cells(first: .hub, .asleep))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHubOff {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromHubOff {
     @Test(arguments: TransitionMatrix.cells(first: .hub, .off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplinkOnline {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplinkOnline {
     @Test(arguments: TransitionMatrix.cells(first: .uplink, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
@@ -2265,17 +2270,17 @@ enum TransitionScenario {
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplinkAsleep {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplinkAsleep {
     @Test(arguments: TransitionMatrix.cells(first: .uplink, .asleep))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplinkOff {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromUplinkOff {
     @Test(arguments: TransitionMatrix.cells(first: .uplink, .off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLANOnline {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLANOnline {
     @Test(arguments: TransitionMatrix.cells(first: .lan, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
@@ -2283,17 +2288,17 @@ enum TransitionScenario {
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLANAsleep {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLANAsleep {
     @Test(arguments: TransitionMatrix.cells(first: .lan, .asleep))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLANOff {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromLANOff {
     @Test(arguments: TransitionMatrix.cells(first: .lan, .off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServerOnline {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServerOnline {
     @Test(arguments: TransitionMatrix.cells(first: .tcpServer, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
@@ -2301,17 +2306,17 @@ enum TransitionScenario {
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServerAsleep {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServerAsleep {
     @Test(arguments: TransitionMatrix.cells(first: .tcpServer, .asleep))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServerOff {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromTCPServerOff {
     @Test(arguments: TransitionMatrix.cells(first: .tcpServer, .off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLEOnline {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLEOnline {
     @Test(arguments: TransitionMatrix.cells(first: .ble, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
@@ -2319,17 +2324,17 @@ enum TransitionScenario {
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLEAsleep {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLEAsleep {
     @Test(arguments: TransitionMatrix.cells(first: .ble, .asleep))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLEOff {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromBLEOff {
     @Test(arguments: TransitionMatrix.cells(first: .ble, .off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtasticOnline {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtasticOnline {
     @Test(arguments: TransitionMatrix.cells(first: .meshtastic(preset: .longFast), .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
@@ -2337,17 +2342,17 @@ enum TransitionScenario {
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtasticAsleep {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtasticAsleep {
     @Test(arguments: TransitionMatrix.cells(first: .meshtastic(preset: .longFast), .asleep))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtasticOff {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshtasticOff {
     @Test(arguments: TransitionMatrix.cells(first: .meshtastic(preset: .longFast), .off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNodeOnline {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNodeOnline {
     @Test(arguments: TransitionMatrix.cells(first: .rnode, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
@@ -2355,17 +2360,17 @@ enum TransitionScenario {
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNodeAsleep {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNodeAsleep {
     @Test(arguments: TransitionMatrix.cells(first: .rnode, .asleep))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNodeOff {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromRNodeOff {
     @Test(arguments: TransitionMatrix.cells(first: .rnode, .off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCoreOnline {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCoreOnline {
     @Test(arguments: TransitionMatrix.cells(first: .meshCore, .online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 
@@ -2373,27 +2378,27 @@ enum TransitionScenario {
     func burst(_ cell: BurstCell) async { await TransitionScenario.runBurst(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCoreAsleep {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCoreAsleep {
     @Test(arguments: TransitionMatrix.cells(first: .meshCore, .asleep))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCoreOff {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsFromMeshCoreOff {
     @Test(arguments: TransitionMatrix.cells(first: .meshCore, .off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetworkOnline {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetworkOnline {
     @Test(arguments: TransitionMatrix.changeNetworkCells(.online))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetworkAsleep {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetworkAsleep {
     @Test(arguments: TransitionMatrix.changeNetworkCells(.asleep))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
 
-@Suite(.timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetworkOff {
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(15))) @MainActor struct InterfaceTransitionsChangeNetworkOff {
     @Test(arguments: TransitionMatrix.changeNetworkCells(.off))
     func transition(_ cell: TransitionCell) async { await TransitionScenario.run(cell) }
 }
@@ -2436,7 +2441,7 @@ enum TransitionScenario {
     /// alice wrote at the same instant is carried first is asserted under EACH tie order, in one
     /// process, whatever `T8_RADIO_TIE_ORDER` the matrix run uses (`TransitionTieCells`). Each run must
     /// reach its order's check (a failed premise would skip it).
-    @Test(arguments: RadioTieOrder.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: RadioTieOrder.allCases)
     func everyTieCellIsAssertedUnderEachRadioTieOrder(_ order: RadioTieOrder) async {
         let cells = TransitionTieCells.cells
         #expect(cells.count == TransitionTieCells.table.count, "every tie cell names a matrix cell that runs")
@@ -2453,7 +2458,7 @@ enum TransitionScenario {
     /// MeshCoreAnnounceLimiter.swift:86-90). The send asks at once (LXMRouter.py:2105-2108); alice's
     /// answer to a request she heard passes the limiter (`answering`, :87), and the message goes.
     /// Bound: the request and the answer on the air, a pass, the message and its proof.
-    @Test func bobSendsRightAfterPairingOnMeshCore() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func bobSendsRightAfterPairingOnMeshCore() async throws {
         let world = MessagingWorld()
         let alice = world.messenger("alice", on: [.meshCore], reconnectingUplinks: true)
         let bob = world.messenger("bob", on: [.meshCore], reconnectingUplinks: true)

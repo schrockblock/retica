@@ -15,6 +15,9 @@ import ComposableArchitecture
 /// instant the frames are compared as a set: the order in which a node writes to several peers at
 /// one instant follows production's own Dictionary order, which the world leaves to vary (S25; a
 /// Dictionary's order differs between two instances even in one process).
+///
+/// The two four-run repeats of the sensitive cell (about 60 s each) are comprehensive
+/// (docs/comprehensive-tests.md); the main run keeps the quiet's tripwires, which take a second.
 @MainActor
 @Suite(.serialized, .worldExclusive) struct WorldDeterminismTests {
     static let sensitive = "meshCore→lan take asleepUnregistered 2000"
@@ -72,7 +75,7 @@ import ComposableArchitecture
         #expect(Set(cells.map { $0.joined(separator: "\n") }).count == 1, "CELL lines per run: \(cells)")
     }
 
-    @Test func theCellThatVariedRunsTheSameWayEveryTime() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func theCellThatVariedRunsTheSameWayEveryTime() async throws {
         let cell = try Self.sensitiveCell()
         var records: [[String]] = []
         for _ in 0..<Self.runs { records.append(await Self.record(cell)) }
@@ -89,7 +92,7 @@ import ComposableArchitecture
     /// R-1): a chain cut by the base quiet is measured from a later window, so the tripwire can
     /// read it as 4. In the long run it acts within one window and is measured in full, so the
     /// long run's `longestUnseen` must stay below half of the BASE count.
-    @Test func aLongerQuietChangesNothing() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aLongerQuietChangesNothing() async throws {
         let cell = try Self.sensitiveCell()
         let counts = [WorldActivity.idleTurns, 8 * WorldActivity.idleTurns]
         var records: [[String]] = []

@@ -9,6 +9,15 @@ import ComposableArchitecture
 // A send after something went wrong: a link that died, an app that was relaunched, a contact who
 // vanished and came back, a connection that dropped. Each of these reached users as a message that
 // sat on "Looking for them" or was marked failed with the route in hand.
+//
+// The main run keeps one scenario per fixed regression (`7a00261`: the next stored message after the
+// node's link died; `4d1d775` with `1b7cbd3`: a 400 B send after a relaunch, `.tiny` being the
+// control case that never parks; `00cd77e`, `c004603`: a contact who is gone) and the first case of
+// each other scenario. The other sizes and topologies, and the twin scenarios of the same fixes, are
+// the family, in the comprehensive run (docs/comprehensive-tests.md).
+private let contactLinkTopologies = mainRunSplit([Topology.sharedSegment, .throughRelay], keep: ["sharedSegment"])
+private let relaunchSizes = mainRunSplit([MessageSize.tiny, .oneOverAnyHeader, .resource], keep: ["oneOverAnyHeader (400)"])
+private let recipientRelaunchSizes = mainRunSplit([MessageSize.tiny, .resource], keep: ["tiny"])
 
 @Suite(.worldExclusive(minutes: 15)) @MainActor struct SendAfterFailureTests {
 
@@ -50,7 +59,12 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    @Test(arguments: [Topology.sharedSegment, .throughRelay])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: contactLinkTopologies.family)
+    func afterTheLinkToAContactDiesTheNextLongMessageStillArrivesFamily(topology: Topology) async {
+        await afterTheLinkToAContactDiesTheNextLongMessageStillArrives(topology: topology)
+    }
+
+    @Test(arguments: contactLinkTopologies.main)
     func afterTheLinkToAContactDiesTheNextLongMessageStillArrives(topology: Topology) async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: topology)
@@ -76,7 +90,7 @@ import ComposableArchitecture
 
     /// The app named its propagation node before it handed back the paths it had saved
     /// (ReTiCAMsgr, 2026-11-11): the node was parked at launch, then the route to it appeared.
-    @Test func aNodeNamedBeforeTheSavedPathsLoadIsStillReached() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aNodeNamedBeforeTheSavedPathsLoadIsStillReached() async {
         let world = MessagingWorld()
         let net = await world.production()
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -105,7 +119,12 @@ import ComposableArchitecture
     /// After a relaunch the saved paths are enough: the first send goes out at once and the app
     /// never shows "Looking for them".
     /// `.tiny` is the control case: an opportunistic send never goes through the router's park.
-    @Test(arguments: [MessageSize.tiny, .oneOverAnyHeader, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: relaunchSizes.family)
+    func afterARelaunchASendGoesOutWithoutLookingFamily(size: MessageSize) async {
+        await afterARelaunchASendGoesOutWithoutLooking(size: size)
+    }
+
+    @Test(arguments: relaunchSizes.main)
     func afterARelaunchASendGoesOutWithoutLooking(size: MessageSize) async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)
@@ -160,7 +179,7 @@ import ComposableArchitecture
     /// Alice heard bob over the LAN, and the hub has the same announce. Bob switches off, so the
     /// LAN route goes with him. A send to bob moves alice's route onto the hub's copy, and fails as
     /// he is gone; neither makes the contact list claim bob was just heard.
-    @Test func aContactWhoseOnlyRouteDroppedIsNotShownAsFreshlyHeardWhenTheHubRemembersThem() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aContactWhoseOnlyRouteDroppedIsNotShownAsFreshlyHeardWhenTheHubRemembersThem() async {
         let world = MessagingWorld()
         let alice = world.messenger("alice", on: [.uplink, .lan])
         let bob = world.messenger("bob", on: [.uplink, .lan])
@@ -267,7 +286,12 @@ import ComposableArchitecture
 
     /// The app is told a message was confirmed only after it reached the recipient's app, and a
     /// recipient who relaunches afterwards is not shown it again.
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: recipientRelaunchSizes.family)
+    func aConfirmedMessageIsStillThereAfterTheRecipientRelaunchesFamily(size: MessageSize) async {
+        await aConfirmedMessageIsStillThereAfterTheRecipientRelaunches(size: size)
+    }
+
+    @Test(arguments: recipientRelaunchSizes.main)
     func aConfirmedMessageIsStillThereAfterTheRecipientRelaunches(size: MessageSize) async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)

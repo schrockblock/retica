@@ -40,6 +40,9 @@ private func rateNetwork(_ world: MessagingWorld, ratchets: Bool = true) async -
     return RateNetwork(alice: alice, bob: bob, observer: observer, node: node, relay: relay, outer: outer)
 }
 
+// The main run keeps `twentyReconnectsInTenMinutesFloodOneAnnounce`, the announce governor's
+// regression scenario (21 announces without it, 1 with it); the governor's other scenarios and its
+// guards are the family, in the comprehensive run (docs/comprehensive-tests.md).
 @Suite(.worldExclusive) @MainActor struct AnnounceRateScenarioTests {
 
     /// A phone whose socket drops every 30 s for ten minutes. Each time, its host announces on the new
@@ -76,7 +79,7 @@ private func rateNetwork(_ world: MessagingWorld, ratchets: Bool = true) async -
     /// her host's announce on it is quiet: that alone re-teaches the hub. The observer, on the other
     /// relay, finds alice and its message arrives, well before the announce probe (at 80 s) could
     /// have repaired anything.
-    @Test func aReconnectAfterAHubRestartReteachesTheHubWithAQuietAnnounce() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aReconnectAfterAHubRestartReteachesTheHubWithAQuietAnnounce() async {
         let world = MessagingWorld()
         let net = await rateNetwork(world)
         let before = world.announcesSent(by: net.alice)
@@ -104,7 +107,7 @@ private func rateNetwork(_ world: MessagingWorld, ratchets: Bool = true) async -
     /// learns alice from her quiet announce, and does not echo her probe. The probe's repair (full)
     /// teaches it: 90 s after the redial, inside two minutes. Not rns-push (Task 0 proved rns-push
     /// binds a quiet announce; its failure mode without Task 2 is the 10 s re-pin).
-    @Test func aHubThatDropsQuietAnnouncesStillLearnsTheClientWithinTwoMinutes() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aHubThatDropsQuietAnnouncesStillLearnsTheClientWithinTwoMinutes() async {
         let world = MessagingWorld()
         let net = await rateNetwork(world)
         let before = world.announcesSent(by: net.alice)
@@ -133,7 +136,7 @@ private func rateNetwork(_ world: MessagingWorld, ratchets: Bool = true) async -
     /// quiet, and so are two reconnects. Quiet announces never rotate the ratchet (the restored ring is
     /// due a rotation at once), so the ratchet bob holds is still alice's newest, and bob's message
     /// arrives.
-    @Test func aPeerThatOnlyHeardTheFullAnnounceCanStillSendAfterQuietOnes() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aPeerThatOnlyHeardTheFullAnnounceCanStillSendAfterQuietOnes() async {
         let world = MessagingWorld()
         let net = await rateNetwork(world, ratchets: true)
         let heard = net.bob.ratchetKnown(for: net.alice)
@@ -160,7 +163,7 @@ private func rateNetwork(_ world: MessagingWorld, ratchets: Bool = true) async -
 
     /// The host's ten-hour announce is explicit, so it stays full with quiet allowed: over a week the
     /// observer hears every one of them, and a send at the end arrives.
-    @Test func aWeekOfUptimeStillAnnouncesEveryTenHours() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aWeekOfUptimeStillAnnouncesEveryTenHours() async {
         let world = MessagingWorld()
         let net = await rateNetwork(world, ratchets: false)
         let tenHours = 10 * 3600

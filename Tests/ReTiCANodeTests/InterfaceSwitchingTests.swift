@@ -31,6 +31,10 @@ import Foundation
 // at every attempt (LXMF 1.3.0 LXMRouter.py:3111); (c) a copy waiting for its path goes when the
 // path arrives (:2014); (d) after two attempts on one path it drops and rediscovers it
 // (:3120-3135); (e) a send with no path asks at once (:2105-2108). See docs/messaging-scenarios.md.
+//
+// The main run keeps IS-1's one regression scenario, the user's report (a tiny message to a phone
+// that just went to sleep on the same Wi-Fi is pushed). Every other scenario here is IS-1's family
+// and carries `.comprehensive` (docs/comprehensive-tests.md).
 
 @Suite(.worldExclusive(minutes: 20)) @MainActor struct InterfaceSwitchingTests {
 
@@ -85,7 +89,7 @@ import Foundation
     /// still on both. The message goes by the hub. `stopLAN` sends `.auto(.stop)`, as iOS does in the
     /// background; turning the LAN setting off (`.removeAuto`) runs the same `disconnectAllAutoPeers`
     /// (TransportEndpoint.swift:839-840, :855-866), so this covers both.
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [MessageSize.tiny, .resource])
     func whenTheSendersLANGoesDownTheMessageGoesByTheHub(size: MessageSize) async throws {
         let (world, net) = await network()
         let (alice, bob) = (net.alice, net.bob)
@@ -121,7 +125,7 @@ import Foundation
     }
 
     /// The opposite direction: alice's hub socket drops and stays down; bob is still on the LAN.
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [MessageSize.tiny, .resource])
     func whenTheSendersHubSocketDropsTheMessageGoesByTheLAN(size: MessageSize) async throws {
         let (world, net) = await network()
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -154,7 +158,7 @@ import Foundation
 
     /// Bob leaves the LAN and alice sends at once, while her AutoInterface still holds bob as a peer
     /// (inside the 22 s peering timeout). Bob is on the hub the whole time.
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [MessageSize.tiny, .resource])
     func aRecipientWhoLeftTheLANButIsOnTheHubStillGetsTheMessage(size: MessageSize) async throws {
         let (world, net) = await network()
         let (alice, bob) = (net.alice, net.bob)
@@ -192,7 +196,7 @@ import Foundation
 
     /// Bob left the LAN a minute ago: alice's AutoInterface has evicted him (22-26 s), so her LAN
     /// route is stranded. Separates "the timeout already fired" from "the timeout still running".
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [MessageSize.tiny, .resource])
     func aRecipientWhoLeftTheLANLongAgoGetsTheMessageByTheHub(size: MessageSize) async throws {
         let (world, net) = await network()
         let (alice, bob) = (net.alice, net.bob)
@@ -226,7 +230,7 @@ import Foundation
     }
 
     /// Bob quits: he is on neither medium. The message is stored on the node, never failed.
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [MessageSize.tiny, .resource])
     func aRecipientWhoLeftBothIsStoredOnTheNodeNotFailed(size: MessageSize) async throws {
         let (world, net) = await network()
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -255,7 +259,7 @@ import Foundation
 
     /// Alice knows bob only through the hub (he came up off the LAN). Bob then joins the LAN and his
     /// hub socket drops for good. The message reaches him on the LAN.
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [MessageSize.tiny, .resource])
     func aRecipientWhoMovedFromTheHubToTheLANIsReachedOnTheLAN(size: MessageSize) async throws {
         let (world, net) = await network(beforeLaunch: { world, _, bob in world.leaveLAN(bob) })
         let (alice, bob) = (net.alice, net.bob)
@@ -284,7 +288,7 @@ import Foundation
 
     /// Bob leaves the LAN, alice sends, and 3 s later bob is back on the LAN. Delivered once, the
     /// attempts are not spent twice, and no link is left behind.
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [MessageSize.tiny, .resource])
     func whenTheLANComesBackMidSendTheMessageArrivesOnce(size: MessageSize) async throws {
         let (world, net) = await network()
         let (alice, bob) = (net.alice, net.bob)
@@ -395,7 +399,7 @@ import Foundation
     /// The flapping branch asserts only "confirmed, never failed", so the extra stored copies and
     /// the delay are not asserted. A case sending 5 s into a window would separate this phase
     /// artefact from the flap's own cost; it is a gap (docs, interface switching gaps).
-    @Test func aRecipientFlappingOnTheLANEveryTenSecondsCostsNoExtraAnnouncesOrFailedSends() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aRecipientFlappingOnTheLANEveryTenSecondsCostsNoExtraAnnouncesOrFailedSends() async throws {
         let steady = try await fiveMinutesOfSends(flapping: false)
         let flapping = try await fiveMinutesOfSends(flapping: true)
         print("MEASURE flapping steady \(steady.fullAnnounces) flapping \(flapping.fullAnnounces) evidence \(String(describing: flapping.evidence)) outcomes \(flapping.outcomes)")
@@ -413,7 +417,7 @@ import Foundation
     /// Bob leaves the LAN and his hub socket drops: alice's LAN route is stale and nothing reaches
     /// bob. With one (Resource-sized) message pending, alice's path requests for bob over 30
     /// minutes are bounded.
-    @Test func aStaleLANPathDoesNotMakeTheSenderLookForTheRecipientForever() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aStaleLANPathDoesNotMakeTheSenderLookForTheRecipientForever() async throws {
         let (world, net) = await network()
         let (alice, bob) = (net.alice, net.bob)
         try #require(world.routeMedium(from: alice, to: bob) == .lan)
@@ -473,7 +477,16 @@ import Foundation
     ///
     /// `.tiny` was wrapped as IS-1 (push), each expectation on its own, until the stale-route fix
     /// (see the note at the top of this file); it now holds as written.
-    @Test(arguments: [MessageSize.tiny, .resource], SleepingPhone.allCases)
+    ///
+    /// The main run keeps `(.tiny, .justNow)`, the user's report itself; the other three cases are the
+    /// family, in the comprehensive run (docs/comprehensive-tests.md).
+    @Test(.comprehensive, .tags(.comprehensive),
+          arguments: [(MessageSize.tiny, SleepingPhone.longEnoughToBeEvicted), (.resource, .justNow), (.resource, .longEnoughToBeEvicted)])
+    func aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushedFamily(size: MessageSize, asleep: SleepingPhone) async throws {
+        try await aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushed(size: size, asleep: asleep)
+    }
+
+    @Test(arguments: [(MessageSize.tiny, SleepingPhone.justNow)])
     func aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushed(size: MessageSize, asleep: SleepingPhone) async throws {
         let (world, net) = await network()
         let (alice, bob, node, relay) = (net.alice, net.bob, net.node, net.relay)

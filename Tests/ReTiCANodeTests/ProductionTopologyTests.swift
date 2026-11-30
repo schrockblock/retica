@@ -8,10 +8,20 @@ import ComposableArchitecture
 
 // What ships: two phones and a propagation node, all connected only to one relay. A phone that is
 // off gets its mail from the node when it comes back, and a phone that is on gets it directly.
+//
+// The main run keeps one scenario per fixed regression: a tiny message to a phone that is on
+// (`0ea2a3f`, a relay returns single-packet proofs), the link to the node dying while it opens
+// (`cc05764`, `3409554`, `f2585c5`), and the third link request's hand-off for a link-packet message
+// (R58), plus the scenarios that are no regression's family (a tiny message arriving both ways is
+// shown once; switching nodes). The rest is the family, in the comprehensive run
+// (docs/comprehensive-tests.md).
+private let onSizes = mainRunSplit(MessageSize.allCases, keep: ["tiny"])
+private let thirdRequestSizes = mainRunSplit([MessageSize.fillsALinkPacket, .resource], keep: ["fillsALinkPacket (431)"])
+private let bothWaysSizes = mainRunSplit([MessageSize.tiny, .resource], keep: ["tiny"])
 
 @Suite(.worldExclusive(minutes: 15)) @MainActor struct ProductionTopologyTests {
 
-    @Test(arguments: MessageSize.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: MessageSize.allCases)
     func aMessageToAPhoneThatIsOffIsLeftWithTheNodeAndCollected(size: MessageSize) async {
         let world = MessagingWorld()
         let net = await world.production()
@@ -46,7 +56,12 @@ import ComposableArchitecture
     /// third link request hands off as it goes on the wire; waiting for that request's outcome (the
     /// 15 s establishment timeout) made it 37 s. Router trace: link request 1 s, park 15 s, third
     /// request 22 s. (A tiny message goes opportunistically, counted by its timer: 20 s, unchanged.)
-    @Test(arguments: [MessageSize.fillsALinkPacket, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: thirdRequestSizes.family)
+    func aMessageToAPhoneThatIsOffReachesTheNodeAtTheThirdLinkRequestFamily(size: MessageSize) async {
+        await aMessageToAPhoneThatIsOffReachesTheNodeAtTheThirdLinkRequest(size: size)
+    }
+
+    @Test(arguments: thirdRequestSizes.main)
     func aMessageToAPhoneThatIsOffReachesTheNodeAtTheThirdLinkRequest(size: MessageSize) async {
         let world = MessagingWorld()
         let net = await world.production()
@@ -68,7 +83,7 @@ import ComposableArchitecture
     /// after it dies by its establishment deadline, and each outcome reaches the router, so the copy,
     /// which counts only what goes on the wire (R55), still ends: failed, by the destination's
     /// establishment budget (the give-up after its fifth request), the copy at 4 attempts.
-    @Test func aMessageOnALinkThatNeverReturnsStillFails() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aMessageOnALinkThatNeverReturnsStillFails() async {
         let world = MessagingWorld()
         let net = await world.production()
         let (alice, bob) = (net.alice, net.bob)
@@ -97,7 +112,12 @@ import ComposableArchitecture
     }
 
     /// The node has the message and so does the phone's direct copy: the app shows it once.
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: bothWaysSizes.family)
+    func aMessageThatArrivesBothWaysIsShownOnceFamily(size: MessageSize) async {
+        await aMessageThatArrivesBothWaysIsShownOnce(size: size)
+    }
+
+    @Test(arguments: bothWaysSizes.main)
     func aMessageThatArrivesBothWaysIsShownOnce(size: MessageSize) async {
         let world = MessagingWorld()
         let net = await world.production()
@@ -135,7 +155,12 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    @Test(arguments: MessageSize.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: onSizes.family)
+    func aMessageToAPhoneThatIsOnGoesStraightThereFamily(size: MessageSize) async {
+        await aMessageToAPhoneThatIsOnGoesStraightThere(size: size)
+    }
+
+    @Test(arguments: onSizes.main)
     func aMessageToAPhoneThatIsOnGoesStraightThere(size: MessageSize) async {
         let world = MessagingWorld()
         let net = await world.production()
@@ -192,7 +217,7 @@ import ComposableArchitecture
 
     /// The node drops off after the phone's link to it is open and the upload has started; the phone
     /// retries and the node ends up holding the message once.
-    @Test func aLinkToTheNodeThatDiesMidUploadIsRetriedAndTheMessageIsStoredOnce() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aLinkToTheNodeThatDiesMidUploadIsRetriedAndTheMessageIsStoredOnce() async {
         let world = MessagingWorld()
         let net = await world.production()
         let (alice, bob, node) = (net.alice, net.bob, net.node)

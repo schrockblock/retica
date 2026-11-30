@@ -40,9 +40,18 @@ import ComposableArchitecture
 
 private let halfOpenMedia: [Medium] = Medium.everyKind + [.meshtastic(preset: .longFast)]
 
+// The main run keeps the hub (FAILED at 50 s before the fix); every other medium is the family, in
+// the comprehensive run (docs/comprehensive-tests.md).
+private let halfOpenSplit = mainRunSplit(halfOpenMedia, keep: ["hub"])
+
 @Suite(.worldExclusive(minutes: 30)) @MainActor struct HalfOpenDeliveryLinkScenarioTests {
 
-    @Test(arguments: halfOpenMedia)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: halfOpenSplit.family)
+    func aMessageIntoALinkTheRecipientForgotIsDeliveredOnceOnANewLinkFamily(on medium: Medium) async throws {
+        try await aMessageIntoALinkTheRecipientForgotIsDeliveredOnceOnANewLink(on: medium)
+    }
+
+    @Test(arguments: halfOpenSplit.main)
     func aMessageIntoALinkTheRecipientForgotIsDeliveredOnceOnANewLink(on medium: Medium) async throws {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(onlyOn: medium)

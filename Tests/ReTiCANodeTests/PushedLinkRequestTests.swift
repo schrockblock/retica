@@ -33,9 +33,19 @@ enum PushReplayOrder: CaseIterable, Sendable, CustomTestStringConvertible {
     }
 }
 
+// The main run keeps the push wake (`beforeSocket`), the regression scenario of `dbf878c` (a pushed
+// packet that is not DATA is ignored); the other two replay orders are the family, in the
+// comprehensive run (docs/comprehensive-tests.md).
+private let replayOrders = mainRunSplit(PushReplayOrder.allCases, keep: ["beforeSocket"])
+
 @Suite(.worldExclusive(minutes: 20)) @MainActor struct PushedLinkRequestTests {
 
-    @Test(arguments: PushReplayOrder.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: replayOrders.family)
+    func afterReplayingAPushedLinkRequestTheNodeCanStillSendAndCollectItsMailFamily(order: PushReplayOrder) async {
+        await afterReplayingAPushedLinkRequestTheNodeCanStillSendAndCollectItsMail(order: order)
+    }
+
+    @Test(arguments: replayOrders.main)
     func afterReplayingAPushedLinkRequestTheNodeCanStillSendAndCollectItsMail(order: PushReplayOrder) async {
         let world = MessagingWorld()
         let net = await world.production(ratchets: true)

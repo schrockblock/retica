@@ -11,8 +11,11 @@ import ComposableArchitecture
 // packet), so message rows sit on the nearest packet each side of an edge; an announce's size is
 // set byte by byte by its display name, so announce rows sit exactly on the edge. The matrix is in
 // MessageSizeBoundaryTests.swift.
+//
+// Comprehensive (docs/comprehensive-tests.md): the size family on the paced media; no fixed
+// regression has its one scenario here.
 
-@Suite(.worldExclusive(minutes: 20)) @MainActor struct MessageSizeBoundaryRadioTests {
+@Suite(.comprehensive, .tags(.comprehensive), .worldExclusive(minutes: 20)) @MainActor struct MessageSizeBoundaryRadioTests {
 
     @Test(arguments: FragmentEdge.messages)
     func aMessageGoesInTheFragmentsItsPacketNeeds(_ edge: FragmentEdge) async {

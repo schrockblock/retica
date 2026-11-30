@@ -9,8 +9,11 @@ import ComposableArchitecture
 // The size edges for a phone that is asleep: the hub pushes the packets it would have written to
 // the phone (only DATA ever carries a message), batched as rns-push batches them
 // (`PushHubModel`, MODELLED). The matrix is in MessageSizeBoundaryTests.swift.
+//
+// Comprehensive (docs/comprehensive-tests.md): the size family for an asleep recipient; no fixed
+// regression has its one scenario here.
 
-@Suite(.worldExclusive(minutes: 20)) @MainActor struct MessageSizeBoundaryPushTests {
+@Suite(.comprehensive, .tags(.comprehensive), .worldExclusive(minutes: 20)) @MainActor struct MessageSizeBoundaryPushTests {
 
     /// 399 B goes as one packet, so it is pushed and shown from the push; 400 B needs a link, so
     /// nothing that carries it is pushed and it reaches the phone from the node.

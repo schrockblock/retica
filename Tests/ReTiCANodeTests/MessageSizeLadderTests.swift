@@ -10,10 +10,23 @@ import ComposableArchitecture
 // any relay header, one packet that fits only the reference header, one packet over a link, and a
 // Resource. Each goes between two clients on a shared segment, through a relay and over a LAN, and
 // the sender's app is told it arrived, once, with no retry.
+//
+// The main run keeps 400 B through the relay, which fails with either fix undone that the ladder
+// reproduces (`3d74fe8`, a packet over ENCRYPTED_MDU behind a relay; `6db84d7`, a link packet
+// confirmed by its receipt). The rest of the ladder, and the two long-message tests, are the family,
+// in the comprehensive run (docs/comprehensive-tests.md).
+private let ladderCells: [(MessageSize, Topology)] = MessageSize.allCases.flatMap { size in Topology.allCases.map { (size, $0) } }
+private let ladderMain = ladderCells.filter { $0 == (.oneOverAnyHeader, .throughRelay) }
+private let ladderFamily = ladderCells.filter { $0 != (.oneOverAnyHeader, .throughRelay) }
 
 @Suite(.worldExclusive(minutes: 10)) @MainActor struct MessageSizeLadderTests {
 
-    @Test(arguments: MessageSize.allCases, Topology.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: ladderFamily)
+    func aMessageOfThisSizeArrivesOnceAndIsConfirmedFamily(size: MessageSize, topology: Topology) async {
+        await aMessageOfThisSizeArrivesOnceAndIsConfirmed(size: size, topology: topology)
+    }
+
+    @Test(arguments: ladderMain)
     func aMessageOfThisSizeArrivesOnceAndIsConfirmed(size: MessageSize, topology: Topology) async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: topology)
@@ -36,7 +49,7 @@ import ComposableArchitecture
     }
 
     /// Two long messages handed over together, before the network has run, are two transfers at once.
-    @Test(arguments: Topology.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Topology.allCases)
     func twoLongMessagesSentTogetherBothArrive(topology: Topology) async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: topology)
@@ -62,7 +75,7 @@ import ComposableArchitecture
     }
 
     /// Each side sends the other a long message before either has arrived.
-    @Test(arguments: Topology.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Topology.allCases)
     func longMessagesCrossingInBothDirectionsBothArrive(topology: Topology) async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: topology)

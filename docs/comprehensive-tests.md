@@ -1,0 +1,155 @@
+# Comprehensive tests
+
+The library's tests run in two tiers.
+
+- **The main run** is a plain `swift test`. It keeps every unit and component test, the harness
+  self-tests, and exactly one scenario per fixed user-visible regression: the scenario that fails
+  with the fix undone (testing philosophy rule 3). Its budget is 5 minutes.
+- **The comprehensive run** adds the rest of each regression's family (rule 4): every
+  interface-transition permutation, every size edge on every route and recipient state, every
+  medium of a scenario after the first, the ladders, and the twins, guards and bounds of each fix.
+  It is opt-in, behind `RETICA_COMPREHENSIVE=1`.
+
+The gate is one trait, `.comprehensive` (`Tests/ReTiCANodeTests/Comprehensive.swift`), an
+`.enabled(if:)` on the variable, written with the tag `.tags(.comprehensive)`. A gated test is
+listed as skipped in the main run, not dropped. A whole comprehensive suite carries it on its
+`@Suite`; a suite that mixes both kinds carries it per test. A parameterized scenario whose first
+case is a regression scenario is split in two: the kept case keeps the test's name, and every other
+case runs in a `…Family` twin that calls it (`mainRunSplit`, Comprehensive.swift).
+
+The ReTiCAMsgr app has the same two tiers (its `docs/comprehensive-tests.md`).
+
+## What the comprehensive run covers
+
+Each row is one family: the dimension it varies along, the suites or tests that cover it, and the
+regression whose family it is. "Main" names what stays in the main run.
+
+| Family | Dimension | Comprehensive tests | Expands |
+|---|---|---|---|
+| Interfaces: the transition matrix | first medium × second medium (8 kinds) × transition × recipient state × size; bursts; change of network; the MeshCore pairing row; the radio tie cells under each tie order | the 27 `InterfaceTransitionsFrom<Medium>{Online,Asleep,Off}` and `InterfaceTransitionsChangeNetwork*` suites (3627 cells), `InterfaceTransitionMatrixTests.everyTieCellIsAssertedUnderEachRadioTieOrder`, `.bobSendsRightAfterPairingOnMeshCore` | IS-1 (stale route), IS-21, IS-22, IS-24, IS-25, IS-26, IS-30. Main: the header and partition tests, and one cell each for IS-21, IS-22, IS-25 (`InterfaceTransitionRegressionCells`) |
+| Interfaces: LAN and hub | the first path's state × the recipient's state, two sizes | every `InterfaceSwitchingTests` scenario but one, and the other three cases of the sleeping-phone test | IS-1. Main: `aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushed(.tiny, .justNow)` |
+| Interfaces: a saved route after a relaunch | size | `RelaunchRestoredRouteScenarioTests` `.resource` | IS-30. Main: `.tiny` |
+| Sizes: the ladder | 8 sizes × 3 topologies; two long messages at once, crossing | `MessageSizeLadderTests` (23 of 24 cells, both long-message tests) | `3d74fe8`, `6db84d7`. Main: 400 B through the relay |
+| Sizes: online edges | each side of every threshold × topology × payload × stamp | `MessageSizeBoundaryTests` (every edge but one, the compressed hashmap edge) | IS-10. Main: 70,001 B refused at bob's 70 KB, shared segment |
+| Sizes: the node's path (recipient off) | each side of every off threshold | `MessageSizeBoundaryOfflineTests` (all edges but three), the fallback side of the sync-limit refusal | IS-11, IS-12, IS-13 (departure), IS-14. Main: 256,001 B (IS-11), 69,871 B at bob's 70 KB (IS-12), 69,872 B explicit over the node's limit (IS-14) |
+| Sizes: asleep (pushed) | each side of the push edge, batches | `MessageSizeBoundaryPushTests` | no fixed regression |
+| Sizes: radio fragments | message and announce fragments on each paced medium | `MessageSizeBoundaryRadioTests` | no fixed regression |
+| Sizes: split response | the response's `d` at and over the split, a two-message bundle, a node over the client's limit | `SplitResponseScenarioTests` (all four edges) | IS-31. Main-run guard: `LinkSessionSplitRequestResponseTests`; scenario: comprehensive |
+| Sizes: the production topology | sizes off and on | `ProductionTopologyTests` off (all sizes), on (all but tiny), the third request's Resource, a message both ways as a Resource | `0ea2a3f`, R58. Main: tiny on, 431 B at the third request, tiny both ways |
+| Media: a half-open delivery link | every medium kind plus LongFast | `HalfOpenDeliveryLinkScenarioTests` (8 of 9 media) | IS-32. Main: the hub |
+| Media: a silent receiver mid-transfer | LongFast, MeshCore | `SilentReceiverMidTransferTests` | a documented limit, no fix |
+| Recipient and node states: hub faults | restarts, deaf hubs, flaps, reconnect rates, culls, node announces | the twins, guards and bounds in `HubFaultTests` (14 of 27 tests) | the announce probe, governor and node-announce rows of the history table. Main: one test per row (below) |
+| Recipient and node states: the sync link | sync phases, purge, many requests, node switches | `PropagationSyncLinkTests` (all but two scenarios, and the during-download case) | the sync-link close and the remembered request. Main: an empty sync closes the link; a request during the list phase |
+| Time: keys and uptime | topology, burst, relaunch, a week | `KeyAgeAndUptimeTests` (4 tests, the relay topology) | `d4fb807`, `822a3ef`, two documented limits |
+| Time: the announce governor | restarts, quiet announces, a week | `AnnounceRateScenarioTests` (4 of 5) | the governor. Main: twenty reconnects flood one announce |
+| Failures before a send | topology, size, twins | `SendAfterFailureTests` (the relay topology, the other relaunch sizes, the recipient-relaunch Resource, the node-named-first and dropped-route twins) | `4d1d775`/`1b7cbd3`, `00cd77e`/`c004603` |
+| Pushed link requests | replay order | `PushedLinkRequestTests` (two of three orders) | `1d38170`, `dbf878c`. Main: the push wake (`beforeSocket`) |
+
+Not gated, and why: the plain integration scenarios that belong to no regression's family
+(`MessagingIntegrationTests`, `AnnounceAndPathIntegrationTests`, `RestartIntegrationTests`,
+`PushedDeliveryTests`, the first case of each other `SendAfterFailureTests` and
+`ProductionTopologyTests` scenario), and the harness self-tests (`WorldExclusiveTests`,
+`MessagingWorldMediaTests`, `InterfaceSwitchingHarnessTests`, and `WorldDeterminismTests` but for its
+two four-run repeats of the sensitive cell, about 60 s each, which are comprehensive). The live tier
+keeps its own gate (`Scripts/run-live-tests.sh`, docs/messaging-scenarios.md).
+
+## The one regression scenario per fix in the main run
+
+| Fix or issue | Scenario kept in the main run |
+|---|---|
+| `3d74fe8` (ENCRYPTED_MDU behind a relay), `6db84d7` (a link packet confirmed by its receipt) | `MessageSizeLadderTests.aMessageOfThisSizeArrivesOnceAndIsConfirmed(400, .throughRelay)` |
+| `0ea2a3f` (a relay returns single-packet proofs) | `ProductionTopologyTests.aMessageToAPhoneThatIsOnGoesStraightThere(.tiny)` |
+| `7a00261` (a hub's answer for a held route) | `SendAfterFailureTests.afterTheLinkToTheNodeDiesTheNextStoredMessageStillReachesIt` |
+| `4d1d775`, `1b7cbd3` (parked destinations and restored paths) | `SendAfterFailureTests.afterARelaunchASendGoesOutWithoutLooking(400)` (`.tiny` is its control case and never parks) |
+| `d4fb807` (the bounded deep scan) | `KeyAgeAndUptimeTests.aSenderHoldingAnOldKeyOfOursStillGetsThrough(.sharedSegment)` |
+| `822a3ef` (one decrypt per download with the whole ring) | `KeyAgeAndUptimeTests.aMessageWaitingOnTheNodeOpensAfterManyKeyRotations` |
+| `1d2ec1b` (pushed packets with the whole ring) | `PushedDeliveryTests.aPushedMessageToAnOldKeyIsShown` |
+| `cc05764`, `3409554`, `f2585c5` (a stored send outlives a short node outage) | `ProductionTopologyTests.aLinkToTheNodeThatDiesWhileOpeningIsRetriedAndTheMessageIsStoredOnce` |
+| `7745cb3`, `01e10a3` (the announce probe) | `HubFaultTests.aPhoneWhoseLaunchAnnounceTheHubMissedCanStillBeMessaged` |
+| `00cd77e`, `c004603` (a replayed answer is `.pathConfirmed`) | `SendAfterFailureTests.aContactWhoIsGoneFailsEvenThoughTheHubStillRemembersThem` |
+| the announce governor | `AnnounceRateScenarioTests.twentyReconnectsInTenMinutesFloodOneAnnounce` |
+| `1d38170`, `dbf878c` (the writer wedge, pushed non-DATA ignored) | `PushedLinkRequestTests.afterReplayingAPushedLinkRequestTheNodeCanStillSendAndCollectItsMail(.beforeSocket)` |
+| `d6139eb` (a lost proof charges a stored copy once) | `HubFaultTests.aShortStoredMessageSurvivesAMinuteInWhichTheHubSwallowsEverything` |
+| the sync-link close | `PropagationSyncLinkTests.afterAnEmptySyncTheLinkToTheNodeIsClosed` |
+| the remembered sync request | `PropagationSyncLinkTests.aSyncRequestDuringARunningSyncIsRunWhenItEnds(false)` |
+| a node re-announces on connect | `HubFaultTests.afterTheHubRestartsAStandaloneNodeIsRelearnedAndStoresAMessageToAPhoneThatIsOff` |
+| the probe keeps asking | `HubFaultTests.afterTheHubRestartsDeafPastBothRepairsTheConnectedPhonesAreReachableAgain` |
+| the quiet refresh | `HubFaultTests.anIdleClientThatMayAnnounceQuietlyKeepsItsHubPathWithoutAFullAnnounce` |
+| review I3/M1 (later repairs bounded, the cull-timed probe) | `HubFaultTests.aHubThatAnsweredOnceThenNeverAgainGetsAtMostFourRepairsADay` |
+| the node's reconnect announce checked and rate-limited | `HubFaultTests.aNodeWhoseUplinkReconnectsTwentyTimesInTenMinutesAnnouncesOnce` |
+| a release spends no attempt that was not due | `HubFaultTests.tenHoldReleaseCyclesWithNoTimePassingSpendNoDeliveryAttempt` |
+| one rule for every timer across a hold | `HubFaultTests.aMessageWaitingOnAnUplinkThatFlapsForTwoMinutesIsNeverStuckOrFailedByIt` |
+| probe repairs budgeted per interface | `HubFaultTests.aClientReconnectingEvery200sToAHubThatNeverAnswersSendsSixRepairsAnHour` |
+| R52 (a later repair for a hub that never answered) | `HubFaultTests.aHubThatRestartsBeforeItEverAnsweredAndStaysDeafIsStillRepairedByTheLaterPhase` |
+| R57 (one repair budget; review M2) | `HubFaultTests.aClientWhoseHubAnswersOnEveryOtherConnectionRepairsAtMostFourTimesIn30Minutes` |
+| R57 (review M5, a node enabled while connected is probed) | `HubFaultTests.aNodeEnabledOnAConnectedInterfaceProbesItsHub` |
+| R58 (the hand-off armed when the request is sent) | `ProductionTopologyTests.aMessageToAPhoneThatIsOffReachesTheNodeAtTheThirdLinkRequest(431)` |
+| R55, R56, `f3b682d` | unit and component tests only (`LXMFRouterLinkAttemptTests`, `LXMFNodeAnnounceGovernorTests`), as before |
+| IS-1 | `InterfaceSwitchingTests.aMessageToAPhoneAsleepWhoseLANPathIsStaleIsPushed(.tiny, .justNow)` |
+| IS-10 | `MessageSizeBoundaryTests.eachSideOfAnEdgeArrivesOnceByItsMethod("delivery limit: 70001 incompressible sharedSegment (bob 70 KB)")` |
+| IS-11 | `MessageSizeBoundaryOfflineTests.eachSideOfAnEdgeIsLeftWithTheNodeOnceAndCollected("PN transfer limit: 256001 incompressible fallback")` |
+| IS-12 | the same test, `"pull cap: 69871 compressible explicit (bob 70 KB)"` |
+| IS-14 | `MessageSizeBoundaryOfflineTests.aCopyOverTheNodesSyncLimitIsRefusedRetriedAndFails("PN sync limit: 69872 compressible explicit (node 64/70 KB)")` |
+| IS-21 | `InterfaceTransitionRegressionCells.transition("uplink→meshtastic(longFast) moved online 431")` |
+| IS-22 | `InterfaceTransitionRegressionCells.transition("hub→meshCore take online 2000")` |
+| IS-24 | component tests only (`LXMFSlowLinkRetryTests`, `LXMFNodeFirstSendStampTests`); its matrix clauses are comprehensive |
+| IS-25 | `InterfaceTransitionRegressionCells.transition("hub→meshCore senderFlapping asleepUnregistered tiny")` |
+| IS-30 | `RelaunchRestoredRouteScenarioTests.afterARelaunchASavedRouteOnALANPeerThatIsGoneDoesNotDelayTheMessage(.tiny)` |
+| IS-31 | main-run guard: `LinkSessionSplitRequestResponseTests` (ReTiCATransportTests); scenario: comprehensive (`SplitResponseScenarioTests`, about 225 s a cell). With only the receiver's reassembly undone, 3 of its tests fail with 8 issues; with the sender's split undone, 2 fail (fix wave, 2026-11-29) |
+| IS-32 | `HalfOpenDeliveryLinkScenarioTests.aMessageIntoALinkTheRecipientForgotIsDeliveredOnceOnANewLink(.hub)` |
+| IS-13, IS-20, IS-26 | none: a departure and two reference-equal behaviours, not fixes |
+| IS-23 | none: a harness artefact |
+| IS-33 | app only (ReTiCAMsgr's main run) |
+
+The three IS-21, IS-22 and IS-25 cells also run in their matrix suites, so they run in both tiers.
+
+## How to run it
+
+```
+swift build --build-tests --package-path . --scratch-path <scratch>
+SCRATCH=<scratch> Scripts/comprehensive/run.sh <log-dir>
+```
+
+It runs every suite that holds a comprehensive test as its own process, at most 9 at once
+(`PROCESSES`, ruling S35), the matrix suites first with 6 cases at once each (`WORKERS`). A mixed
+suite runs whole, so its main-run tests run again. Give suite names to run some
+(`Scripts/comprehensive/run.sh <log-dir> InterfaceTransitionsFromHub HubFaultTests`). One test or
+suite alone: `RETICA_COMPREHENSIVE=1 swift test --filter <name>`. `Scripts/transition-matrix/run.sh`
+still runs the matrix alone, and sets the variable itself.
+
+Measured on this Mac (2026-11-29), nothing else running: {{COMPREHENSIVE_WALL}}.
+
+The main run's budget is checked with `Scripts/check-main-run-time.sh <scratch>` after a build: it
+prints the wall time and the 5 slowest suites and exits non-zero over 5 minutes. Measured
+2026-11-29: {{MAIN_WALLS}}.
+
+## When to run it
+
+- Before a release, and before a TestFlight upload of the app built against this library.
+- After any change to routing (Transport, the router's paths), an interface or its driver,
+  Resource or LinkSession transfer, a size limit, or the propagation node.
+- After any change to `MessagingWorld` (or the app's `AppWorld`), since a harness change can make
+  every scenario pass for the wrong reason.
+
+## Comparing a run with the last one
+
+- Each suite's log ends with `exit <code> wall <s> s`, and its `Test run with N tests … passed`
+  line. `run.sh` prints both for every suite at the end; compare the test counts and failures
+  suite by suite.
+- The matrix's CELL lines: `Scripts/transition-matrix/compare-runs.py <last-run-dir> <this-run-dir>
+  [fast|all]` compares every cell's virtual time and costs; `Scripts/transition-matrix/failures.py
+  <run-dir>` lists every failed clause.
+- The last recorded run: {{LAST_RUN}}.
+
+## The rule for new tests
+
+A fix for a user-visible failure adds one scenario that fails without it, in the main run. The
+rest of the regression's family (other media, sizes, recipient states, orders, guards and bounds)
+goes behind `.comprehensive`. So does any other new test that builds a `MessagingWorld` or runs
+longer than about 10 s. Add a new gated suite to `others` in `Scripts/comprehensive/run.sh`, and a
+row to the tables above.
+
+A regression scenario that costs more than about 30 s may itself be comprehensive, but only when a
+fast lower-level test that fails with the fix undone runs in the main run. Record it in the table
+above as "main-run guard: <test>; scenario: comprehensive", with the mutation that showed the guard
+fails. IS-31 is the one case so far.

@@ -36,8 +36,11 @@ import ComposableArchitecture
 // LongFast and 739 s on MeshCore here, would come later). Measured (`SILENT` lines): 600 s on both.
 // Alice's last part aired 96 s (LongFast) and 39 s (MeshCore) after the request, which neither
 // implementation counts. Wall time about 2 s a cell.
+//
+// Comprehensive (docs/comprehensive-tests.md): a documented limit on the paced media, not a fixed
+// regression.
 
-@Suite(.worldExclusive(minutes: 30)) @MainActor struct SilentReceiverMidTransferTests {
+@Suite(.comprehensive, .tags(.comprehensive), .worldExclusive(minutes: 30)) @MainActor struct SilentReceiverMidTransferTests {
 
     @Test(arguments: [Medium.meshtastic(preset: .longFast), .meshCore])
     func aReceiverSilentWhileTransferringIsGivenUpWhenReferenceGivesUp(on medium: Medium) async throws {

@@ -9,6 +9,10 @@ import ComposableArchitecture
 // A hub that misbehaves the way rnsd does: it accepts a phone's connection and silently drops
 // everything the phone writes for a while (its transport identity has not loaded), or it restarts
 // and forgets every route it held.
+//
+// The main run keeps one scenario per fixed regression (docs/messaging-scenarios.md, history rows;
+// docs/comprehensive-tests.md lists which). Their twins, guards and bounds, and the documented limit,
+// carry `.comprehensive` and run in the comprehensive run.
 
 @Suite(.worldExclusive(minutes: 10)) @MainActor struct HubFaultTests {
 
@@ -48,7 +52,7 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    @Test func aPhoneWhoseLaunchAnnounceTheHubMissedCanStillSend() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aPhoneWhoseLaunchAnnounceTheHubMissedCanStillSend() async {
         let world = MessagingWorld()
         let (alice, bob) = await aHubThatMissedAlicesLaunchAnnounce(world)
 
@@ -72,7 +76,7 @@ import ComposableArchitecture
 
     /// The hub's process restarts with the same identity and no memory; the phones reconnect and
     /// their apps announce on the new connection, as ReTiCAMsgr does.
-    @Test func afterTheHubRestartsMessagesFlowAgain() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func afterTheHubRestartsMessagesFlowAgain() async {
         let world = MessagingWorld()
         let (alice, bob, relay) = await world.pair(on: .throughRelay, reconnectingUplinks: true)
         let first = await alice.send("first", to: bob)
@@ -105,7 +109,7 @@ import ComposableArchitecture
     /// library does not leave it there: 75 s after each reconnect it asks the hub for a path to
     /// itself, gets no answer within 15 s, and announces on that connection (`LXMFNode.AnnounceProbe`).
     /// From then on bob is found and reached with nobody's host announcing.
-    @Test func afterTheHubRestartsASilentHostIsCutOffOnlyUntilTheLibraryRepairsItsAnnounce() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func afterTheHubRestartsASilentHostIsCutOffOnlyUntilTheLibraryRepairsItsAnnounce() async {
         let world = MessagingWorld()
         let alice = world.messenger("alice", on: [.uplink], reconnectingUplinks: true, announcesOnReconnect: false)
         let bob = world.messenger("bob", on: [.uplink], reconnectingUplinks: true, announcesOnReconnect: false)
@@ -151,7 +155,7 @@ import ComposableArchitecture
 
     /// What rnsd does: it accepts the phones' new connections and drops everything for its first
     /// minute. Each phone's announce on reconnect is lost.
-    @Test func afterTheHubRestartsAndIsDeafForItsFirstMinuteMessagesFlowAgain() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func afterTheHubRestartsAndIsDeafForItsFirstMinuteMessagesFlowAgain() async {
         let world = MessagingWorld()
         let (alice, bob, relay) = await world.pair(on: .throughRelay, reconnectingUplinks: true)
         let first = await alice.send("first", to: bob)
@@ -276,7 +280,7 @@ import ComposableArchitecture
     /// interface, and its later phase (ruling R52) twice per interface until an answer. Here: the
     /// connect 30 minutes after launch (1), the early repairs of the first connection and of the one
     /// 30 minutes later (4), and the two later repairs in between (2): 7.
-    @Test func aNodeReconnectingEvery200sToAHubThatNeverAnswersAnnouncesSevenTimesAnHour() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aNodeReconnectingEvery200sToAHubThatNeverAnswersAnnouncesSevenTimesAnHour() async {
         let world = MessagingWorld()
         let node = world.propagationHost("node", on: [.uplink], reconnectingUplinks: true)
         let relay = world.relay()
@@ -330,7 +334,7 @@ import ComposableArchitecture
 
     /// The same for a propagation node behind such a hub, reconnecting every 200 s for two hours:
     /// at most 4 probe repairs in any 30 minutes, plus at most one connect announce (30-minute gate).
-    @Test func aNodeWhoseHubAnswersOnEveryOtherConnectionRepairsAtMostFourTimesIn30Minutes() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aNodeWhoseHubAnswersOnEveryOtherConnectionRepairsAtMostFourTimesIn30Minutes() async {
         let world = MessagingWorld()
         let node = world.propagationHost("node", on: [.uplink], reconnectingUplinks: true)
         let relay = world.relay()
@@ -421,7 +425,7 @@ import ComposableArchitecture
     /// that go unanswered, per interface, then none until an answer), and no more, however long the
     /// phone stays connected. The probe itself keeps asking: 75 s after the announce, 75 s after the
     /// first repair, then 5, 10 and 20 minutes after each unanswered one, then every 30 minutes.
-    @Test func aHubThatNeverAnswersAProbeGetsExactlyFourRepairsInThreeHoursAndNoMoreInADay() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aHubThatNeverAnswersAProbeGetsExactlyFourRepairsInThreeHoursAndNoMoreInADay() async {
         let world = MessagingWorld()
         let alice = world.messenger("alice", on: [.uplink])
         let relay = world.relay()
@@ -533,7 +537,7 @@ import ComposableArchitecture
     /// last full announce it sent there), finds the hub silent and repairs (one full announce). So
     /// he is unreachable for about 75 s after each cull (60 s to the probe, 15 s window), and each
     /// cull costs exactly one full announce. Six idle hours, then a message.
-    @Test func anIdleClientThatMayNotAnnounceQuietlyIsRelearnedWithinTwoMinutesOfACull() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func anIdleClientThatMayNotAnnounceQuietlyIsRelearnedWithinTwoMinutesOfACull() async {
         let world = MessagingWorld()
         let (alice, bob) = await idleBehindAForgetfulHub(world, bobQuiet: false)
         let start = world.announcesSent(by: bob)
@@ -627,7 +631,7 @@ import ComposableArchitecture
     /// Review I1: rnsd drops everything for its first minute after a restart, so an announce at the
     /// reconnect would be lost. The node's probe (75 s after the connect) and its repair are not:
     /// the hub knows the node again within five minutes.
-    @Test func aStandaloneNodeIsRelearnedWithinFiveMinutesWhenTheRestartedHubIsDeafForItsFirstMinute() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aStandaloneNodeIsRelearnedWithinFiveMinutesWhenTheRestartedHubIsDeafForItsFirstMinute() async {
         let world = MessagingWorld()
         let (_, _, node, relay) = await aStandaloneNodeBehindTheHub(world)
         _ = await world.restartRelay(relay)
@@ -639,7 +643,7 @@ import ComposableArchitecture
 
     /// A node that last announced over 30 minutes ago announces at once when its interface
     /// connects: the hub knows it again well before the probe would have gone (75 s).
-    @Test func aStandaloneNodeAnnouncesAtOnceOnAConnectThirtyMinutesAfterItsLastAnnounce() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aStandaloneNodeAnnouncesAtOnceOnAConnectThirtyMinutesAfterItsLastAnnounce() async {
         let world = MessagingWorld()
         let (_, _, node, relay) = await aStandaloneNodeBehindTheHub(world)
         await world.advance(seconds: 31 * 60, step: 60)
@@ -673,7 +677,7 @@ import ComposableArchitecture
     /// The node's host also enables node mode again on every reconnect, as ReTiCAMsgr does for its
     /// own node mode. Over 30 minutes after the last announce: the library's connect announce goes
     /// out and the host's enable adds none on that interface, ONE announce, not two.
-    @Test func aNodeWhoseHostAlsoEnablesNodeModeOnReconnectAnnouncesOncePerConnection() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aNodeWhoseHostAlsoEnablesNodeModeOnReconnectAnnouncesOncePerConnection() async {
         let world = MessagingWorld()
         let (_, _, node, relay) = await aStandaloneNodeBehindTheHub(world, nodeHostReenables: true)
         await world.advance(seconds: 31 * 60, step: 60)
@@ -688,7 +692,7 @@ import ComposableArchitecture
     /// The same host, reconnecting within 30 minutes of the last announce: neither the connect nor
     /// the host's enable announces on that interface; the probe's repair re-teaches the restarted
     /// hub, one announce in all.
-    @Test func aNodeWhoseHostAlsoEnablesNodeModeSendsNothingAtAConnectWithinThirtyMinutes() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aNodeWhoseHostAlsoEnablesNodeModeSendsNothingAtAConnectWithinThirtyMinutes() async {
         let world = MessagingWorld()
         let (_, _, node, relay) = await aStandaloneNodeBehindTheHub(world, nodeHostReenables: true)
         let restartedAt = world.elapsed
@@ -706,7 +710,7 @@ import ComposableArchitecture
     /// announce_interval = 360`, lxmd.py:986-989, run by its job loop, :489-493): a hub that lost
     /// the node without the node's socket dropping relearns it within six hours. Node mode off
     /// stops it.
-    @Test func aNodeReannouncesEverySixHours() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aNodeReannouncesEverySixHours() async {
         let world = MessagingWorld()
         let node = world.propagationHost("node", on: [.uplink])
         let relay = world.relay()
@@ -799,7 +803,7 @@ import ComposableArchitecture
     /// out of attempts. Measured 2026-11-18, outage counted from the send: a short message survives
     /// 85 s and fails at 90 s; a long one (2000 bytes packed, a Resource) survives 90 s and fails at
     /// 95 s. Pinned at the short message's 90 s and the long message's 100 s.
-    @Test(arguments: [(MessageSize.tiny, 90), (MessageSize.resource, 100)])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [(MessageSize.tiny, 90), (MessageSize.resource, 100)])
     func aStoredMessageFailsByTheNodesEstablishmentBudgetWhenTheHubSwallowsEverythingForLonger(
         size: MessageSize, outage: Int
     ) async {

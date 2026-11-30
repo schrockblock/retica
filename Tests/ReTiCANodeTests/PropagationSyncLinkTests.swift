@@ -9,6 +9,11 @@ import ComposableArchitecture
 // The link a phone opens to its propagation node to collect mail, as the app's periodic sync uses it:
 // closed when a sync completes and nothing else needs it, kept alive by the sync's own traffic, and
 // never restarted under a download by a second sync request.
+//
+// The main run keeps one scenario per fixed regression: an empty sync closes the link (the sync-link
+// close), and a sync request during the list phase of a running sync runs when it ends (the
+// remembered request). The other scenarios of both fixes are the family, in the comprehensive run
+// (docs/comprehensive-tests.md).
 
 @Suite(.worldExclusive(minutes: 10)) @MainActor struct PropagationSyncLinkTests {
 
@@ -46,7 +51,7 @@ import ComposableArchitecture
 
     /// Two messages wait at the node. One sync delivers each once, purges them there, and closes the
     /// link once the node has answered the purge.
-    @Test func aSyncThatDownloadsTwoMessagesDeliversEachOnceAndThenClosesTheLink() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aSyncThatDownloadsTwoMessagesDeliversEachOnceAndThenClosesTheLink() async {
         let world = MessagingWorld()
         let net = await productionPastTheProbe(world)
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -87,7 +92,7 @@ import ComposableArchitecture
     /// Alice's short message for the node is out on her open link and still waiting for the node's
     /// proof when she syncs. The sync completes, and the link stays under that copy: it is proved on
     /// that link (its resend) and stored once.
-    @Test func aSyncWhileAShortStoredCopyAwaitsItsProofLeavesTheLinkUp() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aSyncWhileAShortStoredCopyAwaitsItsProofLeavesTheLinkUp() async {
         let world = MessagingWorld()
         let net = await productionPastTheProbe(world)
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -125,7 +130,7 @@ import ComposableArchitecture
     /// The app asks for mail twice in quick succession, the second time while the node is already
     /// sending a long message. The message is downloaded once; the second request runs as one more
     /// sync after the first, which finds nothing new.
-    @Test func twoSyncRequestsInQuickSuccessionDownloadALongMessageOnce() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func twoSyncRequestsInQuickSuccessionDownloadALongMessageOnce() async {
         let world = MessagingWorld()
         let net = await productionPastTheProbe(world)
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -160,7 +165,7 @@ import ComposableArchitecture
     /// leaves him a second message meanwhile, and his app asks for mail again. Nothing is asked on
     /// the link until the purge is answered; then the waiting sync runs on the same link and
     /// collects the second message.
-    @Test func aSyncRequestDuringThePurgeWaitsForItAndCollectsWhatArrivedMeanwhile() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aSyncRequestDuringThePurgeWaitsForItAndCollectsWhatArrivedMeanwhile() async {
         let world = MessagingWorld()
         let net = await productionPastTheProbe(world)
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -202,7 +207,12 @@ import ComposableArchitecture
     /// stored for him, and his app asks again (one sync request per push). Both are collected, each
     /// once, within seconds of each other and with no periodic sync: the second request is
     /// remembered and runs on the same link when the first sync ends, and the link closes after.
-    @Test(arguments: [false, true])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [true])
+    func aSyncRequestDuringARunningSyncIsRunWhenItEndsFamily(duringDownload: Bool) async {
+        await aSyncRequestDuringARunningSyncIsRunWhenItEnds(duringDownload: duringDownload)
+    }
+
+    @Test(arguments: [false])
     func aSyncRequestDuringARunningSyncIsRunWhenItEnds(duringDownload: Bool) async {
         let phase: LXMFNode.SyncPhase = duringDownload ? .awaitingMessages : .awaitingList
         let world = MessagingWorld()
@@ -245,7 +255,7 @@ import ComposableArchitecture
     /// syncs, and the node is slow to answer the sync. The lost proof's receipt timeout closes the
     /// link under the sync (`transferFailed`); because our own close cut it off, the sync runs again
     /// once on the link reopened for his message, and collects his mail.
-    @Test func aSyncCutOffByOurOwnReceiptTimeoutCloseRunsAgainAndCollects() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aSyncCutOffByOurOwnReceiptTimeoutCloseRunsAgainAndCollects() async {
         let world = MessagingWorld()
         let net = await productionPastTheProbe(world)
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -284,7 +294,7 @@ import ComposableArchitecture
 
     /// A caller that asks continuously gets at most one more sync after the running one: twenty
     /// requests during one sync make exactly one follow-up, and nothing runs after it.
-    @Test func manyRequestsDuringOneSyncMakeOneMore() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func manyRequestsDuringOneSyncMakeOneMore() async {
         let world = MessagingWorld()
         let net = await productionPastTheProbe(world)
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -331,7 +341,7 @@ import ComposableArchitecture
 
     /// Alice asks her node for mail and switches to another node before its (empty) answer arrives.
     /// The late answer does not complete anything: she has not synced with the new node.
-    @Test func anEmptyOfferFromANodeSwitchedAwayFromCompletesNothing() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func anEmptyOfferFromANodeSwitchedAwayFromCompletesNothing() async {
         let world = MessagingWorld()
         let (alice, bob, node, node2) = await twoNodes(world)
         // A message left for bob keeps alice's link to the node up, so her sync asks on it at once.
@@ -353,7 +363,7 @@ import ComposableArchitecture
     /// Bob's download from his node is in flight when he switches to another node. The late download
     /// is delivered (it is his mail) but does not complete a sync with the new node, and nothing is
     /// purged at the old one: its next offer will be purged as already held.
-    @Test func aDownloadFromANodeSwitchedAwayFromIsDeliveredButCompletesNothing() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aDownloadFromANodeSwitchedAwayFromIsDeliveredButCompletesNothing() async {
         let world = MessagingWorld()
         let (alice, bob, node, node2) = await twoNodes(world)
 
@@ -383,7 +393,7 @@ import ComposableArchitecture
     /// nothing since. She syncs over it and the node is slow to answer: its answer reaches her 8 s
     /// later, after her link's 600 s idle deadline as it stood. The sync's request re-armed that
     /// deadline at both ends, so the sync completes instead of failing with the link closed under it.
-    @Test func aSyncOnALinkOpenedNearlyTenMinutesAgoSucceeds() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aSyncOnALinkOpenedNearlyTenMinutesAgoSucceeds() async {
         let world = MessagingWorld()
         let net = await productionPastTheProbe(world)
         let (alice, bob, node) = (net.alice, net.bob, net.node)
