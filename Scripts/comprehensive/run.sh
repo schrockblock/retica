@@ -39,7 +39,9 @@ others=(
   SilentReceiverMidTransferTests RelaunchRestoredRouteScenarioTests InterfaceTransitionMatrixTests
   WorldDeterminismTests
 )
-all=("${first[@]}" "${matrix[@]}" "${others[@]}")
+# Slow unit suites in other test bundles, gated by the user's decision of 2026-11-30: `<Bundle>:<Suite>`.
+units=(ReTiCAInterfacesTests:FCBDriverAdapterCBMTests ReTiCATransportTests:ResourceTimerTests)
+all=("${first[@]}" "${matrix[@]}" "${others[@]}" "${units[@]}")
 
 suites=()
 if [ $# -eq 0 ]; then
@@ -48,7 +50,8 @@ else
   for arg in "$@"; do
     matched=0
     for suite in "${all[@]}"; do
-      if [ "$suite" = "$arg" ] || [ "$suite" = "${arg}Online" ] || [ "$suite" = "${arg}Asleep" ] || [ "$suite" = "${arg}Off" ]; then
+      name=${suite#*:}
+      if [ "$name" = "$arg" ] || [ "$name" = "${arg}Online" ] || [ "$name" = "${arg}Asleep" ] || [ "$name" = "${arg}Off" ]; then
         suites+=("$suite")
         matched=1
       fi
@@ -60,23 +63,30 @@ fi
 mkdir -p "$dir"
 developer=$(xcode-select -p)
 helper=$developer/Toolchains/XcodeDefault.xctoolchain/usr/libexec/swift/pm/swiftpm-testing-helper
-bundle=$scratch/debug/ReTiCANodeTests.xctest/Contents/MacOS/ReTiCANodeTests
 export DYLD_FRAMEWORK_PATH=$developer/Platforms/MacOSX.platform/Developer/Library/Frameworks
 export DYLD_LIBRARY_PATH=$developer/Platforms/MacOSX.platform/Developer/usr/lib
-if [ ! -x "$bundle" ]; then echo "no test bundle at $bundle: build the tests first" >&2; exit 2; fi
+for target in ReTiCANodeTests ReTiCAInterfacesTests ReTiCATransportTests; do
+  bundle=$scratch/debug/$target.xctest/Contents/MacOS/$target
+  if [ ! -x "$bundle" ]; then echo "no test bundle at $bundle: build the tests first" >&2; exit 2; fi
+done
 
 start=$(date +%s)
-for suite in "${suites[@]}"; do
+for entry in "${suites[@]}"; do
   while [ "$(jobs -rp | wc -l)" -ge "$processes" ]; do sleep 5; done
+  suite=${entry#*:}
+  target=ReTiCANodeTests
+  case $entry in *:*) target=${entry%%:*} ;; esac
+  bundle=$scratch/debug/$target.xctest/Contents/MacOS/$target
   width=()
   case $suite in InterfaceTransitions*) width=(--experimental-maximum-parallelization-width "$workers") ;; esac
   ( s=$(date +%s)
-    "$helper" --test-bundle-path "$bundle" --filter "ReTiCANodeTests\.$suite/" "$bundle" --testing-library swift-testing \
+    "$helper" --test-bundle-path "$bundle" --filter "$target\.$suite/" "$bundle" --testing-library swift-testing \
        ${width[@]+"${width[@]}"} > "$dir/$suite.log" 2>&1
     echo "exit $? wall $(( $(date +%s) - s )) s" >> "$dir/$suite.log" ) &
 done
 wait
 echo "all done in $(( $(date +%s) - start )) s"
-for suite in "${suites[@]}"; do
+for entry in "${suites[@]}"; do
+  suite=${entry#*:}
   echo "$suite: $(grep -a -E 'Test run with' "$dir/$suite.log" | tail -1) $(tail -1 "$dir/$suite.log")"
 done

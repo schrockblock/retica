@@ -4,13 +4,15 @@ The library's tests run in two tiers.
 
 - **The main run** is a plain `swift test`. It keeps every unit and component test, the harness
   self-tests, and exactly one scenario per fixed user-visible regression: the scenario that fails
-  with the fix undone (testing philosophy rule 3). Its budget is 5 minutes.
+  with the fix undone (testing philosophy rule 3). Its target was 5 minutes; after the split and
+  the two slow unit suites below, the user accepted the time it measures (2026-11-30, below).
 - **The comprehensive run** adds the rest of each regression's family (rule 4): every
   interface-transition permutation, every size edge on every route and recipient state, every
   medium of a scenario after the first, the ladders, and the twins, guards and bounds of each fix.
   It is opt-in, behind `RETICA_COMPREHENSIVE=1`.
 
-The gate is one trait, `.comprehensive` (`Tests/ReTiCANodeTests/Comprehensive.swift`), an
+The gate is one trait, `.comprehensive` (`Tests/ReTiCANodeTests/Comprehensive.swift`, with a copy
+in each other target that uses it), an
 `.enabled(if:)` on the variable, written with the tag `.tags(.comprehensive)`. A gated test is
 listed as skipped in the main run, not dropped. A whole comprehensive suite carries it on its
 `@Suite`; a suite that mixes both kinds carries it per test. A parameterized scenario whose first
@@ -44,6 +46,21 @@ regression whose family it is. "Main" names what stays in the main run.
 | Time: the announce governor | restarts, quiet announces, a week | `AnnounceRateScenarioTests` (4 of 5) | the governor. Main: twenty reconnects flood one announce |
 | Failures before a send | topology, size, twins | `SendAfterFailureTests` (the relay topology, the other relaunch sizes, the recipient-relaunch Resource, the node-named-first and dropped-route twins) | `4d1d775`/`1b7cbd3`, `00cd77e`/`c004603` |
 | Pushed link requests | replay order | `PushedLinkRequestTests` (two of three orders) | `1d38170`, `dbf878c`. Main: the push wake (`beforeSocket`) |
+
+## Slow unit suites gated by decision
+
+Two unit suites are comprehensive because of their cost alone, by the user's decision of
+2026-11-30. They belong to no scenario family and expand no regression. Each test target defines
+its own copy of the trait (`Comprehensive.swift` in ReTiCAInterfacesTests and ReTiCATransportTests;
+the test targets share no support module), and `Scripts/comprehensive/run.sh` runs them from their
+own bundles (`<Bundle>:<Suite>` in its `units` list).
+
+| Suite | Target | Cost (last unsplit plain run) |
+|---|---|---|
+| `FCBDriverAdapterCBMTests` | ReTiCAInterfacesTests | about 140 s, serialized |
+| `ResourceTimerTests` | ReTiCATransportTests | about 74 s, serialized |
+
+No other unit suite is gated.
 
 Not gated, and why: the plain integration scenarios that belong to no regression's family
 (`MessagingIntegrationTests`, `AnnounceAndPathIntegrationTests`, `RestartIntegrationTests`,
