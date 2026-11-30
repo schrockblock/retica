@@ -28,7 +28,14 @@ import ComposableArchitecture
 // The cost guard: one link from bob to the node, one advertisement per segment, and no part sent
 // twice (the parts written equal the parts the advertisements declare).
 
-@Suite(.worldExclusive(minutes: 30)) @MainActor struct SplitResponseScenarioTests {
+//
+// The whole suite is comprehensive (docs/comprehensive-tests.md): each cell costs about 225 s, over
+// the main run's budget. The main-run guard for IS-31 is the unit
+// `LinkSessionSplitRequestResponseTests`, which fails with the receiver's reassembly or the sender's
+// split undone.
+
+@Suite(.comprehensive, .tags(.comprehensive), .worldExclusive(minutes: 30)) @MainActor
+struct SplitResponseScenarioTests {
 
     @Test(arguments: SplitEdge.all)
     func aMailboxAroundTheSplitArrivesOnceAndWhole(_ edge: SplitEdge) async {

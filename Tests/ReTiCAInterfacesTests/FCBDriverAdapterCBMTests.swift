@@ -55,7 +55,9 @@ func noopPeripheralClient() -> BluetoothPeripheralClient {
 }
 
 /// CBM simulation is process-global; keep this in its own serialized suite.
-@Suite(.serialized) @MainActor
+/// Comprehensive (about 140 s): a slow unit suite gated by the user's decision of 2026-11-30
+/// (docs/comprehensive-tests.md).
+@Suite(.comprehensive, .tags(.comprehensive), .serialized) @MainActor
 struct FCBDriverAdapterCBMTests {
     @Test func realCentralReadsIdentitySubscribesAndHandshakesAgainstMock() async throws {
         CBMCentralManagerMock.tearDownSimulation()

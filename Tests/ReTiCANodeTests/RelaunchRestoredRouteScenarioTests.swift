@@ -24,9 +24,19 @@ import Foundation
 //    test `aHubsOlderCopyIsTakenWhenTheRestoredRouteWasOnAConnectionIdIssuedAgain` and the app matrix
 //    (orphanKilledReusedConn, orphanKilledCarolFirst).
 
+//
+// The main run keeps `.tiny`, IS-30's regression scenario (the orphan resend was late); `.resource`
+// is the family, in the comprehensive run (docs/comprehensive-tests.md).
+private let restoredRouteSizes = mainRunSplit([MessageSize.tiny, .resource], keep: ["tiny"])
+
 @Suite(.worldExclusive(minutes: 10)) @MainActor struct RelaunchRestoredRouteScenarioTests {
 
-    @Test(arguments: [MessageSize.tiny, .resource])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: restoredRouteSizes.family)
+    func afterARelaunchASavedRouteOnALANPeerThatIsGoneDoesNotDelayTheMessageFamily(size: MessageSize) async throws {
+        try await afterARelaunchASavedRouteOnALANPeerThatIsGoneDoesNotDelayTheMessage(size: size)
+    }
+
+    @Test(arguments: restoredRouteSizes.main)
     func afterARelaunchASavedRouteOnALANPeerThatIsGoneDoesNotDelayTheMessage(size: MessageSize) async throws {
         let world = MessagingWorld()
         let net = await world.production(clientMedia: [.uplink, .lan])

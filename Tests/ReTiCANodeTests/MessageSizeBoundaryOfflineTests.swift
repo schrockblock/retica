@@ -8,8 +8,28 @@ import ComposableArchitecture
 
 // The size edges of the propagation-node path: the recipient is off, the message is left with the
 // node, and the recipient collects it later. The matrix is in MessageSizeBoundaryTests.swift.
+//
+// The main run keeps one edge per fixed regression, the side that failed before the fix: IS-11
+// (256,001 B, refused by the sender), IS-12 (69,871 B at bob's 70 KB, served though over the cap)
+// and IS-14 (69,872 B over the node's sync limit, explicit). Every other edge is the family, in the
+// comprehensive run (docs/comprehensive-tests.md).
+private let offlineEdges = mainRunSplit(OfflineEdge.all, keep: [
+    "PN transfer limit: 256001 incompressible fallback",
+    "pull cap: 69871 compressible explicit (bob 70 KB)",
+])
+private let uploadRefusals = mainRunSplit(UploadRefusal.all, keep: ["PN sync limit: 69872 compressible explicit (node 64/70 KB)"])
 
 @Suite(.worldExclusive(minutes: 30)) @MainActor struct MessageSizeBoundaryOfflineTests {
+
+    @Test(.comprehensive, .tags(.comprehensive), arguments: offlineEdges.family)
+    func eachSideOfAnEdgeIsLeftWithTheNodeOnceAndCollectedFamily(_ edge: OfflineEdge) async {
+        await eachSideOfAnEdgeIsLeftWithTheNodeOnceAndCollected(edge)
+    }
+
+    @Test(.comprehensive, .tags(.comprehensive), arguments: uploadRefusals.family)
+    func aCopyOverTheNodesSyncLimitIsRefusedRetriedAndFailsFamily(_ edge: UploadRefusal) async {
+        await aCopyOverTheNodesSyncLimitIsRefusedRetriedAndFails(edge)
+    }
 
     /// A message on one side of an edge, to a phone that is off: the node holds it once, the copy
     /// to the node went by the method the reference rules give for its container, and the phone
@@ -17,7 +37,7 @@ import ComposableArchitecture
     ///
     /// The node's per-sync limit and bob's pull cap run at configured 70 KB limits (the defaults'
     /// cells take minutes; see the matrix).
-    @Test(arguments: OfflineEdge.all)
+    @Test(arguments: offlineEdges.main)
     func eachSideOfAnEdgeIsLeftWithTheNodeOnceAndCollected(_ edge: OfflineEdge) async {
         let world = MessagingWorld()
         let net = await world.sizeProduction(recipientStampCost: edge.stamped ? 1 : nil,
@@ -103,7 +123,7 @@ import ComposableArchitecture
     /// (one link and one advertisement each, LXMFRouter.swift:245-246), where reference opens at most
     /// 4 fresh links (`delivery_attempts < 5`, LXMRouter.py:3282-3286). Pinned at exactly 5, so a
     /// change in the retry count either way fails here.
-    @Test(arguments: UploadRefusal.all)
+    @Test(arguments: uploadRefusals.main)
     func aCopyOverTheNodesSyncLimitIsRefusedRetriedAndFails(_ edge: UploadRefusal) async {
         let world = MessagingWorld()
         let net = await world.sizeProduction(recipientStampCost: nil, nodeLimitsKB: edge.nodeLimitsKB)

@@ -205,12 +205,22 @@ import ComposableArchitecture
 // - RNode fragment edge: an RNode carries whole packets (one frame each, up to the 500 B MTU).
 // - Radio rows through a relay, off or asleep: relays and nodes are TCP-only in MessagingWorld.
 
+// The main run keeps IS-10's refused side at the configured 70 KB limit on the shared segment (it was
+// delivered before the fix); every other edge is the family, in the comprehensive run
+// (docs/comprehensive-tests.md).
+private let onlineEdges = mainRunSplit(OnlineEdge.all, keep: ["delivery limit: 70001 incompressible sharedSegment (bob 70 KB)"])
+
 @Suite(.worldExclusive(minutes: 20)) @MainActor struct MessageSizeBoundaryTests {
+
+    @Test(.comprehensive, .tags(.comprehensive), arguments: onlineEdges.family)
+    func eachSideOfAnEdgeArrivesOnceByItsMethodFamily(_ edge: OnlineEdge) async {
+        await eachSideOfAnEdgeArrivesOnceByItsMethod(edge)
+    }
 
     /// A message on one side of an edge, to a recipient that is online: it arrives once, the sender
     /// is told so once, it went by the method the reference rules give for its size, and the wire
     /// shows that method's cost and nothing more for 90 s after.
-    @Test(arguments: OnlineEdge.all)
+    @Test(arguments: onlineEdges.main)
     func eachSideOfAnEdgeArrivesOnceByItsMethod(_ edge: OnlineEdge) async {
         let world = MessagingWorld()
         let (alice, bob) = await world.sizePair(on: edge.topology, recipientStampCost: edge.stamped ? 1 : nil,
@@ -271,7 +281,7 @@ import ComposableArchitecture
     /// filler, the random prefix searched at test time (bz2 is deterministic on the bytes it is
     /// given) so that the compressed stream is 74 parts on one side and 75 on the other. The
     /// exact message the search measured is the one sent.
-    @Test(arguments: [Topology.sharedSegment, .throughRelay, .lan], [74, 75])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [Topology.sharedSegment, .throughRelay, .lan], [74, 75])
     func theCompressedHashmapEdge(_ topology: Topology, parts expected: Int) async {
         let world = MessagingWorld()
         let (alice, bob) = await world.sizePair(on: topology)

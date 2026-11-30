@@ -5,9 +5,12 @@ tier against the reference implementation.
 
 The simulated scenarios run real `LXMFNode`, `LXMFServiceNode` and relaying `TransportEndpoint`
 stores on the `MessagingWorld` harness (`Tests/ReTiCANodeTests/MessagingWorld.swift`), in virtual
-time, as part of the ordinary `swift test`. The live tier runs one real `LXMFNode` over a loopback
-socket against reference RNS 1.6 / LXMF 1.3 processes, in real time, and is off unless its Python is
-named.
+time. Since 2026-11-29 the ordinary `swift test` runs only one scenario per fixed regression (the one
+that fails without the fix); the rest of each family, the matrices included, is the comprehensive run,
+behind `RETICA_COMPREHENSIVE=1` (`Scripts/comprehensive/run.sh`). Which scenario stays in the main
+run, and when to run the rest: [comprehensive-tests.md](comprehensive-tests.md). The live tier runs
+one real `LXMFNode` over a loopback socket against reference RNS 1.6 / LXMF 1.3 processes, in real
+time, and is off unless its Python is named.
 
 ## The size ladder
 
@@ -511,8 +514,8 @@ File `Tests/ReTiCANodeTests/InterfaceTransitionMatrixTests.swift`. 27 suites,
 `InterfaceTransitionsFrom<Medium>{Online,Asleep,Off}` for each of the 8 first media plus three for
 `changeNetwork` (`TransitionMatrix.Part`, ruling S21), and `InterfaceTransitionMatrixTests` (the
 header, partition and tie-order tests). `Scripts/transition-matrix/run.sh` runs them as separate
-processes, at most 9 at a time; each also runs alone (`swift test --filter
-InterfaceTransitionsFromHubOff`). Longest suite 42.7 min at load average 63.8 (Task 11c fix round
+processes, at most 9 at a time; each also runs alone (`RETICA_COMPREHENSIVE=1 swift test --filter
+InterfaceTransitionsFromHubOff`; every matrix suite is comprehensive, docs/comprehensive-tests.md). Longest suite 42.7 min at load average 63.8 (Task 11c fix round
 1). The quiet rule that makes two runs print the same CELL lines is below ("Harness determinism").
 
 The dimension, as the code defines it:

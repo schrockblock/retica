@@ -10,7 +10,11 @@
 # Env: SCRATCH  the build's --scratch-path (default: <package>/.build)
 #      PROCESSES suites at once (default 9); WORKERS cases at once per suite (default 6).
 #      T8_ONLY and any mutation switch pass through to the tests.
+# The matrix suites are comprehensive (docs/comprehensive-tests.md): this script sets
+# RETICA_COMPREHENSIVE=1, without which a plain run skips them. Scripts/comprehensive/run.sh runs them
+# with every other comprehensive suite.
 set -u
+export RETICA_COMPREHENSIVE=1
 dir=$1
 shift
 here=$(cd "$(dirname "$0")/../.." && pwd)

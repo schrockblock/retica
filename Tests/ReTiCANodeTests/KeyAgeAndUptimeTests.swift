@@ -9,6 +9,12 @@ import ComposableArchitecture
 // Time passing: a contact whose key of ours is long out of date, a route that went a week without
 // being used, mail that waited on the node while our keys rotated, an app relaunched after many
 // rotations.
+//
+// The main run keeps one scenario per fixed regression: an old key on the shared segment
+// (`d4fb807`, the bounded deep scan) and mail on the node after many rotations (`822a3ef`). The
+// other topology, the deep scan's burst and relaunch twins and the two week-long documented limits
+// are in the comprehensive run (docs/comprehensive-tests.md).
+private let oldKeyTopologies = mainRunSplit([Topology.sharedSegment, .throughRelay], keep: ["sharedSegment"])
 
 @Suite(.worldExclusive(minutes: 20)) @MainActor struct KeyAgeAndUptimeTests {
     private static let stale = Transport.ratchetShallowDepth + 4
@@ -27,7 +33,12 @@ import ComposableArchitecture
         return (alice, bob)
     }
 
-    @Test(arguments: [Topology.sharedSegment, .throughRelay])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: oldKeyTopologies.family)
+    func aSenderHoldingAnOldKeyOfOursStillGetsThroughFamily(topology: Topology) async {
+        await aSenderHoldingAnOldKeyOfOursStillGetsThrough(topology: topology)
+    }
+
+    @Test(arguments: oldKeyTopologies.main)
     func aSenderHoldingAnOldKeyOfOursStillGetsThrough(topology: Topology) async {
         let world = MessagingWorld()
         let (alice, bob) = await aliceHoldingAnOldKey(topology, world)
@@ -43,7 +54,7 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    @Test func moreOldKeyMessagesThanTheBurstAllArriveEventually() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func moreOldKeyMessagesThanTheBurstAllArriveEventually() async {
         let world = MessagingWorld()
         let (alice, bob) = await aliceHoldingAnOldKey(.throughRelay, world)
 
@@ -107,7 +118,7 @@ import ComposableArchitecture
     /// its announce probe asks the relay every 30 minutes once answered (`AnnounceProbe`), finds the
     /// relay silent within 30 minutes of the relay's path to it expiring, and repairs with one full
     /// announce, which the relay floods, so Alice holds a route to Bob again and the send arrives.
-    @Test func afterAWeekWithoutHostAnnouncesThroughOurOwnRelayTheLibrarysRepairLetsASendArrive() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func afterAWeekWithoutHostAnnouncesThroughOurOwnRelayTheLibrarysRepairLetsASendArrive() async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)
 
@@ -136,7 +147,7 @@ import ComposableArchitecture
 
     /// What the host app does: both phones announce every ten hours, so every route is refreshed
     /// long before it can expire, and a send after the week finds the contact.
-    @Test func afterAWeekInWhichPeersReannounceEveryTenHoursASendStillArrives() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func afterAWeekInWhichPeersReannounceEveryTenHoursASendStillArrives() async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)
 
@@ -163,7 +174,7 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    @Test func aRelaunchAfterManyRotationsStillOpensAMessageToAnOldKey() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aRelaunchAfterManyRotationsStillOpensAMessageToAnOldKey() async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .sharedSegment, ratchets: true)
 

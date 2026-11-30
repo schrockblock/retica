@@ -1334,7 +1334,9 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
 
 /// Serialized: run in parallel on the main actor, two of these stepping clocks at once hung (each
 /// passes alone in 0.3 s).
-@Suite(.serialized) @MainActor struct ResourceTimerTests {
+/// Comprehensive (about 74 s): a slow unit suite gated by the user's decision of 2026-11-30
+/// (docs/comprehensive-tests.md).
+@Suite(.comprehensive, .tags(.comprehensive), .serialized) @MainActor struct ResourceTimerTests {
 
 /// I1: reference's sender sets `self.rtt` at the first request to the time since the advertisement
 /// went out (Resource.py:553, :1011-1013) and waits `rtt · 3 + 10` for the proof (:661). On LongFast
