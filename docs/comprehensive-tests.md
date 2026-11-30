@@ -60,6 +60,13 @@ own bundles (`<Bundle>:<Suite>` in its `units` list).
 | `FCBDriverAdapterCBMTests` | ReTiCAInterfacesTests | about 140 s, serialized |
 | `ResourceTimerTests` | ReTiCATransportTests | about 74 s, serialized |
 
+`FCBDriverAdapterCBMTests` holds 11 nested suites, declared in `extension FCBDriverAdapterCBMTests`
+in their own files so that they share its serialization (the CoreBluetoothMock simulation is
+process-global): the CBM-driven BLE, MeshCore, Meshtastic and RNode live-driver, live-interface,
+coexistence and stop-ticket suites. The gate covers all of them, 152 tests; the 140 s is the
+parent suite's time with them. To keep one in the main run, it would have to leave the nest and
+keep its serialization some other way.
+
 No other unit suite is gated.
 
 Not gated, and why: the plain integration scenarios that belong to no regression's family
@@ -134,11 +141,25 @@ suite runs whole, so its main-run tests run again. Give suite names to run some
 suite alone: `RETICA_COMPREHENSIVE=1 swift test --filter <name>`. `Scripts/transition-matrix/run.sh`
 still runs the matrix alone, and sets the variable itself.
 
-Measured on this Mac (2026-11-29), nothing else running: {{COMPREHENSIVE_WALL}}.
+Measured on this Mac (2026-11-30), nothing else running before it: 2,521 s (42 minutes) for its 48
+processes. The longest are `SplitResponseScenarioTests` (1,327 s, run first),
+`InterfaceTransitionsFromLANAsleep` and `…FromLANOff` (about 1,045 s each) and
+`InterfaceTransitionsFromMeshCoreAsleep` (883 s).
 
-The main run's budget is checked with `Scripts/check-main-run-time.sh <scratch>` after a build: it
-prints the wall time and the 5 slowest suites and exits non-zero over 5 minutes. Measured
-2026-11-29: {{MAIN_WALLS}}.
+The main run's time is checked with `Scripts/check-main-run-time.sh <scratch>` after a build: it
+prints the wall time and the 5 slowest suites and exits non-zero over `BUDGET` (default 300 s, the
+original target). Measured 2026-11-30, load under 3, nothing else running: 635 s and 639 s
+(before the split, about 2,200 s). Of that, the ReTiCANodeTests bundle is about 525 s, almost all
+of it the kept world scenarios run one at a time under the world gate (each world suite's time
+includes that wait); ReTiCATransportTests about 80 s; the other bundles about 25 s. The user
+accepted this time (2026-11-30), so the check reports over 300 s until `BUDGET` is set to it.
+
+Both measured runs had the same pre-existing failures as the last unsplit plain runs, none of them
+gated or changed: `RehydrationScaleTests` (three linearity bounds, gap 27),
+`LXMFFallbackPhotoTests` (a 60 s limit, one of its two tests per run), and
+`AutoInterfaceDriverLiveTests.aHeldDeliveryKeepsOnePendingTaskPerSocketAndCoalescesUpToTheLimit`
+(load-only). The second run also failed `PathRequestStampTests.aStampedPathRequestIs64BytesAndValidates`
+once, a stamp search past its 30 s wait.
 
 ## When to run it
 
@@ -156,7 +177,14 @@ prints the wall time and the 5 slowest suites and exits non-zero over 5 minutes.
 - The matrix's CELL lines: `Scripts/transition-matrix/compare-runs.py <last-run-dir> <this-run-dir>
   [fast|all]` compares every cell's virtual time and costs; `Scripts/transition-matrix/failures.py
   <run-dir>` lists every failed clause.
-- The last recorded run: {{LAST_RUN}}.
+- The last recorded run: 2026-11-30, branch `test/comprehensive-split` at `fa75944`, logs in
+  `/tmp/ReTiCA/comprehensive-logs/comp` (not kept in the repo). All 48 suites passed
+  (`WorldDeterminismTests` with its 2 known issues). Its 4,706 CELL lines over 28 matrix suites
+  equal those of the 11e run A line for line, the baseline the final fix wave also matched at
+  `2caf485`.
+  The case counts reconcile: for each of the 156 world tests before the split, the cases the main
+  run ran plus the cases of its `…Family` twin, or of the test itself where it is gated whole,
+  equal the cases it had before.
 
 ## The rule for new tests
 
