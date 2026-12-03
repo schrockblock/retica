@@ -81,12 +81,15 @@ family and expand none. Each suite here is in `others` in `Scripts/comprehensive
 
 | Suite | Moved to the comprehensive run | Cases moved | Still in the main run |
 |---|---|---|---|
-| `PushedDeliveryTests` | `aPushedMessageIsShownBeforeTheSocketIsUp`, `aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry`, `aLongMessageToASleepingPhoneGoesToTheNodeNotThePush` | 3 | `aPushedMessageToAnOldKeyIsShown` (`1d2ec1b`) |
+| `PushedDeliveryTests` | `aPushedMessageIsShownBeforeTheSocketIsUp`, `aLongMessageToASleepingPhoneGoesToTheNodeNotThePush` (and `aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry`, since removed: below) | 3 | `aPushedMessageToAnOldKeyIsShown` (`1d2ec1b`) |
 | `MessagingWorldMediaTests` | the whole suite (harness self-test, 10 tests over the media) | 53 | none |
 | `InterfaceSwitchingHarnessTests` | the whole suite (harness self-test) | 5 | none |
 | `WorldDeterminismTests` | `aStepDoesNotEndWhileAStampSearchRuns` (a world with two messengers and a real stamp search) | 1 | the quiet's two tripwires; its two four-run repeats were already comprehensive |
 
-62 cases in all left the main run; each runs in the comprehensive run, and none was removed. Run
+62 cases in all left the main run, and the move removed none. One was removed after it, in the
+comprehensive run: `aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry` made a subset of the
+assertions of `aPushedMessageIsShownBeforeTheSocketIsUp` in the same world, and both fail when the
+router's `seen` check is dropped or a pushed packet is ignored. The other 61 run there. Run
 alone on 2026-12-03 (debug, after the test-context lookup fix, other builds running), the four
 suites took 25 s of CPU in the main run before the move (load average 16 to 20) and 9 s after it
 (load 31), nearly all of it `aPushedMessageToAnOldKeyIsShown`.
@@ -209,7 +212,8 @@ once, a stamp search past its 30 s wait.
   run ran plus the cases of its `…Family` twin, or of the test itself where it is gated whole,
   equal the cases it had before.
   The 2026-12-03 gating ("World tests gated by decision") moved cases and removed none:
-  `PushedDeliveryTests` 4 = 1 main + 3 gated, `MessagingWorldMediaTests` 53 = 0 + 53,
+  `PushedDeliveryTests` 4 = 1 main + 3 gated (of which 1 was then removed, so 1 + 2 now),
+  `MessagingWorldMediaTests` 53 = 0 + 53,
   `InterfaceSwitchingHarnessTests` 5 = 0 + 5, `WorldDeterminismTests` 5 = 2 + 3 (2 of the 3 were
   gated before).
 

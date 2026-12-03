@@ -37,6 +37,7 @@ import ComposableArchitecture
         await woken.drainPushInbox(pushed)
         #expect(woken.inbox.map(\.content) == [text])
 
+        // Her retry then arrives over the socket and is not shown a second time.
         await world.connect(woken)
         await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
         #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
@@ -79,31 +80,6 @@ import ComposableArchitecture
 
         await world.advance(seconds: 90, step: 5)
         #expect(woken.inbox.map(\.content) == [text])
-        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
-        await world.shutDown()
-    }
-
-    @Test(.comprehensive, .tags(.comprehensive)) func aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry() async {
-        let world = MessagingWorld()
-        let net = await world.production(ratchets: true)
-        let (alice, bob) = (net.alice, net.bob)
-
-        world.unplug(bob.port)
-        let text = alice.text(.tiny, to: bob)
-        let sent = await alice.send(text, to: bob)
-        await world.advance(seconds: 5)
-
-        let woken = await world.wake(bob, restoring: bob.saved())
-        await woken.drainPushInbox(world.pushedPackets(for: bob))
-        #expect(woken.inbox.map(\.content) == [text])
-
-        await world.connect(woken)
-        await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
-        #expect(woken.inbox.count == 1)
-        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
-
-        await world.advance(seconds: 90, step: 5)
-        #expect(woken.inbox.count == 1)
         #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
         await world.shutDown()
     }
