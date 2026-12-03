@@ -1,5 +1,6 @@
 import Foundation
 import ComposableArchitecture
+import ReTiCA
 #if canImport(Network)
 import Network
 #endif
@@ -90,26 +91,10 @@ public enum DialRoute: Sendable, Equatable {
         return .avoidWiFi
     }
 
-    /// `host` is a literal IP address only a local network reaches: IPv4 10/8, 172.16/12, 192.168/16,
-    /// 169.254/16 (link-local) and 127/8 (loopback); IPv6 fe80::/10 (link-local), fc00::/7 (unique
-    /// local) and ::1. Brackets and an IPv6 zone (`%en0`) are ignored. A hostname is not one.
+    /// `host` is a literal IP address only a local network reaches. Kept under this name because
+    /// the app's tests cite it; the body lives in `DialRace.isLocalAddress`.
     static func isLocalAddress(_ host: String) -> Bool {
-        var text = host
-        if text.hasPrefix("["), text.hasSuffix("]") { text = String(text.dropFirst().dropLast()) }
-        if let zone = text.firstIndex(of: "%") { text = String(text[..<zone]) }
-        var v4 = in_addr()
-        if inet_pton(AF_INET, text, &v4) == 1 {
-            let b = withUnsafeBytes(of: v4.s_addr) { Array($0) }   // network byte order
-            return b[0] == 10 || (b[0] == 172 && (b[1] & 0xF0) == 16) || (b[0] == 192 && b[1] == 168)
-                || (b[0] == 169 && b[1] == 254) || b[0] == 127
-        }
-        var v6 = in6_addr()
-        if inet_pton(AF_INET6, text, &v6) == 1 {
-            let b = withUnsafeBytes(of: v6) { Array($0) }
-            let loopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
-            return (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) || (b[0] & 0xFE) == 0xFC || loopback
-        }
-        return false
+        DialRace.isLocalAddress(host)
     }
 }
 
