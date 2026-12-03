@@ -58,8 +58,9 @@ import ComposableArchitecture
 // carries again, else fails after the 15 s connect timeout. A dial to a reachable listener that is
 // not listening is refused at once. What it does not do: the relay's end of an uplink is never told
 // of a drop or a death (it keeps its slot); `unplug` kills no connection; `DialRoute` (Wi-Fi versus
-// cellular dials) is not modelled; a dial's SYN retries are not timed (it connects at the first
-// carry after the network comes back).
+// cellular dials) is not modelled; nor is the off-Wi-Fi race inside the live `TCPConnection`
+// (`RacingNWDial`: a second leg kept off Wi-Fi after 2 s), and no `TCPEvent.path` is yielded; a
+// dial's SYN retries are not timed (it connects at the first carry after the network comes back).
 //
 // What the LAN model does not do: there is ONE LAN segment, and every node on it hears every other
 // (no partial reachability between three nodes: A hears B and B hears C but A does not hear C); a

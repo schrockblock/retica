@@ -153,6 +153,7 @@ struct TCPListenerLiveTests {
         defer { Task { await client.close() } }
         let clientEvents = client.open("127.0.0.1", port)
         #expect(await nextClient(clientEvents) == .connected)
+        #expect(await nextClient(clientEvents) == .path(TCPPath(interface: "loopback", viaFallback: false)))
 
         let id = try #require(await awaitAccepted(events), "listener never reported .accepted")
 

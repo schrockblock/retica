@@ -8,8 +8,24 @@ import Network
 /// Events emitted by a TCP connection.
 public enum TCPEvent: Sendable, Equatable {
     case connected
+    /// Where the connection came up. The live value yields it right after `.connected`.
+    case path(TCPPath)
     case data(Data)
     case disconnected(reason: String?)
+}
+
+/// The network a connected socket uses.
+public struct TCPPath: Sendable, Equatable {
+    /// `"wifi"`, `"cellular"`, `"wired"`, `"loopback"` or `"other"`, from the connection's path.
+    public var interface: String
+    /// True when the dial kept off Wi-Fi won the race (`RacingNWDial`): the Wi-Fi dial had not
+    /// connected within its head start.
+    public var viaFallback: Bool
+
+    public init(interface: String, viaFallback: Bool) {
+        self.interface = interface
+        self.viaFallback = viaFallback
+    }
 }
 
 /// TCP socket dependency. The live value wraps `NWConnection`; tests inject a mock, with ONE
@@ -143,9 +159,24 @@ enum TCPSocketOptions {
 }
 
 /// Holds the current NWConnection so `send`/`close` act on it. One active connection per instance.
-private actor NWConnectionActor {
+///
+/// A dial runs through a `RacingNWDial`: the primary leg on the current `route`, and, toward a
+/// host that is not a LAN address while the route is `.any`, a leg kept off Wi-Fi that starts if
+/// the primary has not connected over Wi-Fi within `RacingNWDial.fallbackDelay`. The winner is
+/// adopted here (`won`); `connection` is nil until then. Internal, not private, so
+/// `TCPConnectionReconnectTests` can order `start` and `close` and hand it a stale win.
+actor NWConnectionActor {
     private var connection: NWConnection?
     private var continuation: AsyncStream<TCPEvent>.Continuation?
+    /// The dial in flight, until it is won or fails. `close` and a superseding `start` cancel it.
+    private var race: RacingNWDial?
+    /// Whether the current dial's primary leg may have been over Wi-Fi, as the race last judged it
+    /// (at its fallback delay, and when it failed). Read by `endOfDial` when the race fails. It
+    /// cannot be read from the primary then: the race cancels a failed leg before reporting, and a
+    /// cancelled NWConnection's `currentPath` is nil. nil: the race never judged it.
+    private var primaryOverWiFi: LockIsolated<Bool?>?
+    /// Where every leg runs and the race delivers its outcome. The race needs a serial queue.
+    private let queue = DispatchQueue(label: "ReTiCA.NWConnectionActor.dial")
 
     /// Identifies which connection a callback belongs to.
     ///
@@ -179,33 +210,123 @@ private actor NWConnectionActor {
         route = nextRoute
         nextRoute = .any
         connected = false
-        // Tear down any prior connection/stream so a reused actor never leaks a continuation.
+        // Tear down any prior dial, connection and stream so a reused actor never leaks a
+        // continuation. `race.cancel()` is final: the superseded race reports nothing after it.
         self.continuation?.finish()
+        self.race?.cancel()
+        self.race = nil
+        self.primaryOverWiFi = nil
         self.connection?.cancel()
+        self.connection = nil
         self.continuation = continuation
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             continuation.yield(.disconnected(reason: "invalid port")); continuation.finish()
             self.continuation = nil
             return
         }
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort,
-                                using: TCPSocketOptions.clientParameters(route: route))
-        self.connection = conn
-        conn.stateUpdateHandler = { [weak self] state in
-            Task { await self?.handleState(state, generation: gen) }
-        }
-        conn.start(queue: .global(qos: .userInitiated))
+        let endpointHost = NWEndpoint.Host(host)
+        let primaryRoute = route
+        // The primary is built here, not inside the race, so the race's judgement of whether it
+        // is over Wi-Fi can be kept for `endOfDial`.
+        let primary = NWConnection(host: endpointHost, port: nwPort,
+                                   using: TCPSocketOptions.clientParameters(route: primaryRoute))
+        let primaryOverWiFi = LockIsolated<Bool?>(nil)
+        self.primaryOverWiFi = primaryOverWiFi
+        let race = RacingNWDial(
+            makeConnection: { leg in
+                switch leg {
+                case .primary:
+                    primary
+                case .offWiFi:
+                    NWConnection(host: endpointHost, port: nwPort,
+                                 using: TCPSocketOptions.clientParameters(route: .avoidWiFi))
+                }
+            },
+            fallbackAllowed: primaryRoute == .any && !DialRace.isLocalAddress(host),
+            isOverWiFi: { connection in
+                let overWiFi = RacingNWDial.pathMayBeWiFi(connection)
+                if connection === primary { primaryOverWiFi.setValue(overWiFi) }
+                return overWiFi
+            },
+            queue: queue
+        )
+        self.race = race
+        race.start(
+            onWon: { [weak self] connection, leg in
+                Task { await self?.won(connection, leg: leg, generation: gen) }
+            },
+            onFailed: { [weak self] reason in
+                Task { await self?.dialFailed(reason, generation: gen) }
+            }
+        )
     }
 
+    /// Adopts the race's winner. `generation` is the dial's: a win that hops onto the actor after
+    /// a later `start` or a `close` belongs to a superseded dial and is cancelled, never adopted
+    /// (it would announce a second `.connected` on the current stream).
+    func won(_ winner: NWConnection, leg: DialLeg, generation gen: UInt64) {
+        guard gen == generation else {
+            winner.stateUpdateHandler = nil
+            winner.cancel()
+            return
+        }
+        race = nil
+        primaryOverWiFi = nil
+        connection = winner
+        winner.stateUpdateHandler = { [weak self] state in
+            Task { await self?.handleState(state, generation: gen) }
+        }
+        connected = true
+        // The race cleared its handler on handover, so a state change between then and the line
+        // above reached no handler and is not replayed: look for one now.
+        switch winner.state {
+        case .failed, .cancelled, .waiting:
+            handleState(winner.state, generation: gen)
+            return
+        default:
+            break
+        }
+        continuation?.yield(.connected)
+        continuation?.yield(.path(Self.path(of: winner, leg: leg)))
+        receiveNext(generation: gen)
+    }
+
+    /// Every leg of the dial failed before connecting.
+    private func dialFailed(_ reason: String, generation gen: UInt64) {
+        guard gen == generation else { return }
+        race = nil
+        continuation?.yield(.disconnected(reason: endOfDial(reason)))
+        continuation?.finish()
+        primaryOverWiFi = nil
+    }
+
+    /// Where `connection` came up, for `TCPEvent.path`.
+    private static func path(of connection: NWConnection, leg: DialLeg) -> TCPPath {
+        let interface: String
+        if let path = connection.currentPath {
+            if path.usesInterfaceType(.wifi) {
+                interface = "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                interface = "cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                interface = "wired"
+            } else if path.usesInterfaceType(.loopback) {
+                interface = "loopback"
+            } else {
+                interface = "other"
+            }
+        } else {
+            interface = "other"
+        }
+        return TCPPath(interface: interface, viaFallback: leg == .offWiFi)
+    }
+
+    /// The adopted connection's state after the dial. `.ready` was handled by `won`.
     private func handleState(_ state: NWConnection.State, generation gen: UInt64) {
         // A callback from a superseded connection. Its stream was already finished by `start`;
         // acting on it here would corrupt the CURRENT connection's stream.
         guard gen == generation else { return }
         switch state {
-        case .ready:
-            connected = true
-            continuation?.yield(.connected)
-            receiveNext(generation: gen)
         case let .failed(error):
             continuation?.yield(.disconnected(reason: endOfDial(error.localizedDescription)))
             continuation?.finish()
@@ -230,8 +351,17 @@ private actor NWConnectionActor {
 
     /// Sets the next dial's route from how this one ended and says so in the drop's reason, which
     /// the app's dial history records.
+    ///
+    /// Before connecting, `overWiFi` is whether the primary leg's path may have been Wi-Fi, as the
+    /// race judged it when the leg failed (`RacingNWDial.pathMayBeWiFi`: no path yet counts as
+    /// Wi-Fi); after, it is not read (`DialRoute.next` returns `.any`).
     private func endOfDial(_ reason: String) -> String {
-        let overWiFi = connection?.currentPath?.usesInterfaceType(.wifi) ?? false
+        let overWiFi: Bool
+        if connected {
+            overWiFi = connection?.currentPath?.usesInterfaceType(.wifi) ?? false
+        } else {
+            overWiFi = primaryOverWiFi?.value ?? true
+        }
         nextRoute = DialRoute.next(after: route, connected: connected, overWiFi: overWiFi, host: host)
         var text = route == .avoidWiFi ? "\(reason) (off Wi-Fi)" : reason
         if nextRoute == .avoidWiFi { text += "; next dial avoids Wi-Fi" }
@@ -266,6 +396,9 @@ private actor NWConnectionActor {
         // Bump the generation so any callback still in flight for the connection being closed is
         // rejected rather than acting on a later connection's stream.
         generation &+= 1
+        race?.cancel()
+        race = nil
+        primaryOverWiFi = nil
         connection?.cancel()
         continuation?.finish()
         continuation = nil

@@ -116,6 +116,7 @@ struct TCPConnectionReconnectTests {
 
         let second = tcp.open("127.0.0.1", port)
         #expect(await next(second) == .connected)
+        #expect(await next(second) == .path(TCPPath(interface: "loopback", viaFallback: false)))
 
         // Wait for the listener to accept the SECOND connection before pushing to it.
         for _ in 0..<200 where loopback.acceptedCount() < 2 {
@@ -152,6 +153,120 @@ struct TCPConnectionReconnectTests {
             return
         }
         await tcp.close()
+    }
+
+    /// Every event `stream` yields until it finishes, or nil if it has not finished within
+    /// `timeout`.
+    private func drain(
+        _ stream: AsyncStream<TCPEvent>,
+        timeout: Duration = .seconds(3)
+    ) async -> [TCPEvent]? {
+        await withTaskGroup(of: [TCPEvent]?.self) { group in
+            group.addTask {
+                var events: [TCPEvent] = []
+                for await event in stream { events.append(event) }
+                return events                               // stream finished
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return nil                                  // timed out
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    /// A loopback port nothing listens on: bound by a listener, then released.
+    private func deadPort() async throws -> UInt16 {
+        let loopback = try Loopback()
+        let port = try await loopback.port()
+        loopback.cancel()
+        try await Task.sleep(for: .milliseconds(50))
+        return port
+    }
+
+    // The dial now runs through `RacingNWDial`, which hands over the winning connection; the
+    // actor adopts it and says where it came up. Loopback is a LAN address, so no off-Wi-Fi leg
+    // races and the primary wins.
+    @Test func liveDialYieldsConnectedThenPath() async throws {
+        let loopback = try Loopback()
+        defer { loopback.cancel() }
+        let port = try await loopback.port()
+        let tcp = TCPConnection.liveValue
+
+        let stream = tcp.open("127.0.0.1", port)
+        #expect(await next(stream) == .connected)
+        #expect(await next(stream) == .path(TCPPath(interface: "loopback", viaFallback: false)))
+
+        await tcp.close()
+    }
+
+    // `close()` while the dial is still in the race cancels the race: whatever the dial would
+    // have reported (here a refusal) never reaches the stream, and the stream ends.
+    //
+    // Drives the actor directly so the dial has certainly started before `close()`: through
+    // `liveValue.open` the start hops onto the actor from an unstructured Task, in no fixed
+    // order with the test's `close()`.
+    @Test func closeWhileDialingYieldsNothingFurther() async throws {
+        let port = try await deadPort()
+        let actor = NWConnectionActor()
+        let (stream, continuation) = AsyncStream<TCPEvent>.makeStream()
+
+        await actor.start(host: "127.0.0.1", port: port, continuation: continuation)
+        await actor.close()
+
+        #expect(await drain(stream) == [])
+    }
+
+    // A dial that failed off Wi-Fi does not send the next dial off Wi-Fi. `localhost` is a
+    // hostname, not a LAN literal, so the LAN exemption does not apply: only the primary's path
+    // (loopback) keeps the route. The race cancels a failed leg before reporting, and a cancelled
+    // NWConnection has no `currentPath` (probed 2026-12-03), so reading it then always said
+    // "may be Wi-Fi".
+    @Test func aRefusedDialNotOverWiFiLeavesTheNextDialOnAnyRoute() async throws {
+        let port = try await deadPort()
+        let tcp = TCPConnection.liveValue
+
+        let event = await next(tcp.open("localhost", port))
+        guard case let .disconnected(reason?) = event else {
+            Issue.record("expected a refusal, got \(String(describing: event))")
+            await tcp.close()
+            return
+        }
+        #expect(!reason.contains("next dial avoids Wi-Fi"), "reason: \(reason)")
+        await tcp.close()
+    }
+
+    // A win handed over by a superseded dial arrives on the actor after the next dial started
+    // (`onWon` hops from the dial queue in a Task). It must not be adopted: it would announce a
+    // second `.connected` on the current stream and replace the current connection.
+    @Test func winFromASupersededDialIsIgnored() async throws {
+        let loopback = try Loopback()
+        defer { loopback.cancel() }
+        let port = try await loopback.port()
+        let actor = NWConnectionActor()
+        let (stream, continuation) = AsyncStream<TCPEvent>.makeStream()
+
+        await actor.start(host: "127.0.0.1", port: port, continuation: continuation)
+        #expect(await next(stream) == .connected)
+        #expect(await next(stream) == .path(TCPPath(interface: "loopback", viaFallback: false)))
+
+        // A late win from the dial before this one (generation 0 is never current after a start).
+        let stray = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+        defer { stray.cancel() }
+        await actor.won(stray, leg: .primary, generation: 0)
+
+        // The current connection still carries: the next event is its data, not a stray
+        // `.connected`.
+        for _ in 0..<200 where loopback.acceptedCount() < 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let payload = Data([0x01, 0x02, 0x03])
+        loopback.sendToLatest(payload)
+        #expect(await next(stream) == .data(payload))
+
+        await actor.close()
     }
 }
 #endif
