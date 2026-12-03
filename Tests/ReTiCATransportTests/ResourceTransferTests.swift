@@ -1343,10 +1343,12 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
 }
 
 /// Serialized: run in parallel on the main actor, two of these stepping clocks at once hung (each
-/// passes alone in 0.3 s).
-/// Comprehensive (about 74 s): a slow unit suite gated by the user's decision of 2026-11-30
-/// (docs/comprehensive-tests.md).
-@Suite(.comprehensive, .tags(.comprehensive), .serialized) @MainActor struct ResourceTimerTests {
+/// passed alone in 0.3 s, stepping one second at a time). Kept: 20 unserialized runs alone and three
+/// in the bundle did not hang on 2026-12-03, but nothing found explains the old hang.
+/// In the main run again by the user's decision of 2026-12-03 (comprehensive from 2026-11-30, when it
+/// was recorded at 74 s inside its bundle). Alone it takes 0.05 s; its tests' durations inside the
+/// bundle are mostly waits for the shared main actor (docs/comprehensive-tests.md).
+@Suite(.serialized) @MainActor struct ResourceTimerTests {
 
 /// I1: reference's sender sets `self.rtt` at the first request to the time since the advertisement
 /// went out (Resource.py:553, :1011-1013) and waits `rtt · 3 + 10` for the proof (:661). On LongFast

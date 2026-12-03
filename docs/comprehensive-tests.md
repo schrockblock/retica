@@ -5,7 +5,7 @@ The library's tests run in two tiers.
 - **The main run** is a plain `swift test`. It keeps every unit and component test, the harness
   self-tests, and exactly one scenario per fixed user-visible regression: the scenario that fails
   with the fix undone (testing philosophy rule 3). Its target was 5 minutes; after the split and
-  the two slow unit suites below, the user accepted the time it measures (2026-11-30, below).
+  gating the slow unit suites below, the user accepted the time it measures (2026-11-30, below).
 - **The comprehensive run** adds the rest of each regression's family (rule 4): every
   interface-transition permutation, every size edge on every route and recipient state, every
   medium of a scenario after the first, the ladders, and the twins, guards and bounds of each fix.
@@ -49,16 +49,17 @@ regression whose family it is. "Main" names what stays in the main run.
 
 ## Slow unit suites gated by decision
 
-Two unit suites are comprehensive because of their cost alone, by the user's decision of
-2026-11-30. They belong to no scenario family and expand no regression. Each test target defines
+One unit suite is comprehensive because of its cost alone, by the user's decision of
+2026-11-30. It belongs to no scenario family and expands no regression. Each test target defines
 its own copy of the trait (`Comprehensive.swift` in ReTiCAInterfacesTests and ReTiCATransportTests;
-the test targets share no support module), and `Scripts/comprehensive/run.sh` runs them from their
-own bundles (`<Bundle>:<Suite>` in its `units` list).
+the test targets share no support module), and `Scripts/comprehensive/run.sh` runs it from its
+own bundle (`<Bundle>:<Suite>` in its `units` list). `ResourceTimerTests` (ReTiCATransportTests),
+gated by the same decision, is back in the main run by the user's decision of 2026-12-03: alone it
+takes 0.05 s, and inside its bundle the difference it makes was within run-to-run noise.
 
 | Suite | Target | Cost (last unsplit plain run) |
 |---|---|---|
 | `FCBDriverAdapterCBMTests` | ReTiCAInterfacesTests | about 140 s, serialized |
-| `ResourceTimerTests` | ReTiCATransportTests | about 74 s, serialized |
 
 `FCBDriverAdapterCBMTests` holds 11 nested suites, declared in `extension FCBDriverAdapterCBMTests`
 in their own files so that they share its serialization (the CoreBluetoothMock simulation is
