@@ -29,6 +29,23 @@ private func nextFrame(_ sent: LockIsolated<[Data]>, after count: Int) async -> 
     return sent.value.last ?? Data()
 }
 
+/// A stamp generator that searches nothing: every stamp is 32 fixed bytes, and a propagation pack is
+/// the real encrypted entry with that stamp in the real container. It records the propagation cost
+/// each pack was asked for. For a test about when a propagated copy starts, not about stamps (the
+/// real searches are tested in the stamp suites).
+private func fixedStampGenerator(propagationCosts: LockIsolated<[Double]>) -> LXMFStampGenerator {
+    let stamp = Data(repeating: 0x5D, count: LXStamper.stampSize)
+    return LXMFStampGenerator(
+        deliveryStamp: { _, _ in stamp },
+        propagationPack: { message, recipient, ratchet, timestamp, cost in
+            propagationCosts.withValue { $0.append(cost) }
+            let entry = LXMFPropagation.stamplessEntry(message: message, recipientIdentity: recipient, ratchet: ratchet,
+                                                       ephemeralPrivateKey: SecureRandom.bytes(32), iv: SecureRandom.bytes(16))
+            return LXMFPropagation.container(timestamp: timestamp, entries: [entry + stamp])
+        },
+        peeringKey: { _, _ in stamp })
+}
+
 private func isTCPSend(_ action: LXMFNode.Action) -> Bool {
     if case .endpoint(.tcpClients(.element(id: _, action: .interface(.send)))) = action { return true }
     return false
@@ -51,18 +68,21 @@ private final class TransferPair {
 
     var bDeliveryHash: Data { LXMessage.deliveryHash(identityHash: bIdentity.hash) }
 
+    /// `stampGeneratorA`: A's stamp searches, when a test wants other than the dependency's default.
     init(configureA: (inout LXMFNode.State) -> Void = { _ in },
-         configureB: (inout LXMFNode.State) -> Void = { _ in }) {
-        let nodeA = TransferPair.makeNode("a", aIdentity, sentA, clock, configureA)
+         configureB: (inout LXMFNode.State) -> Void = { _ in },
+         stampGeneratorA: LXMFStampGenerator? = nil) {
+        let nodeA = TransferPair.makeNode("a", aIdentity, sentA, clock, configureA, stampGeneratorA)
         a = nodeA.0
         eventsA = nodeA.1
-        let nodeB = TransferPair.makeNode("b", bIdentity, sentB, clock, configureB)
+        let nodeB = TransferPair.makeNode("b", bIdentity, sentB, clock, configureB, nil)
         b = nodeB.0
         eventsB = nodeB.1
     }
 
     private static func makeNode(_ host: String, _ identity: Identity, _ sent: LockIsolated<[Data]>,
-                                 _ clock: TestClock<Duration>, _ configure: (inout LXMFNode.State) -> Void)
+                                 _ clock: TestClock<Duration>, _ configure: (inout LXMFNode.State) -> Void,
+                                 _ stampGenerator: LXMFStampGenerator?)
         -> (TestStore<LXMFNode.State, LXMFNode.Action>, AsyncStream<TCPEvent>.Continuation) {
         let events = AsyncStream<TCPEvent>.makeStream()
         var state = LXMFNode.State(identity: identity,
@@ -79,6 +99,7 @@ private final class TransferPair {
                 return Date(timeIntervalSince1970: 1700000000.5 + Double(seconds) + Double(attoseconds) / 1e18)
             }
             $0.uuid = .incrementing
+            if let stampGenerator { $0.lxmfStampGenerator = stampGenerator }
         }
         store.exhaustivity = .off
         return (store, events.continuation)
@@ -399,6 +420,7 @@ private final class TransferPair {
 @Test(.timeLimit(.minutes(5))) @MainActor func transferEndToEndWithAPropagationNodeFallsBackAfterTheThirdAttempt() async {
     let pn = Data(repeating: 0xBB, count: 16)
     let pnLink = Data(repeating: 0xC0, count: 16)
+    let propagationCosts = LockIsolated<[Double]>([])
     let p = TransferPair(configureA: { state in
         state.router.outboundPropagationNode = pn
         state.router.directLinks[pn] = .active(linkID: pnLink)
@@ -408,7 +430,7 @@ private final class TransferPair {
             appData: PNAnnounce(timebase: 0, nodeState: true, perTransferLimit: 1000, perSyncLimit: 1000,
                                 targetStampCost: 4, stampCostFlexibility: 0, peeringCost: 0).packed,
             ratchet: nil, interfaceID: InterfaceID("pn"), hops: 1, nextHop: nil, announceEmitted: 0)
-    })
+    }, stampGeneratorA: fixedStampGenerator(propagationCosts: propagationCosts))
     await p.connectAndIntroduce()
     let msg = p.attachmentMessage(bytes: transferIncompressible(count: 100_000))
     let bDest = p.bDeliveryHash
@@ -431,12 +453,13 @@ private final class TransferPair {
     #expect(handedOff, "the delivery copy never handed off")
     #expect(spentWhileEligible == LXMFDelivery.propagationFallbackAfterAttempts - 1)
     #expect(p.a.state.router.establishAttempts[bDest] == LXMFDelivery.propagationFallbackAfterAttempts)
-    // The propagated copy's stamp search runs off the main actor; wait for its hand-over.
+    // The propagated copy's stamp job runs in an effect; wait for its hand-over.
     for _ in 0..<1_000 where p.a.state.router.linkResourceInFlight[pnLink] != .propagated(msg.hash) {
         await Task.megaYield()
         await p.a.skipReceivedActions(strict: false)
     }
     #expect(p.a.state.router.linkResourceInFlight[pnLink] == .propagated(msg.hash))
+    #expect(propagationCosts.value == [4], "packed once, at the node's advertised stamp cost")
     let pnResource = Data(repeating: 0x9C, count: 32)
     await p.a.send(.endpoint(.delegate(.resourceProgress(linkID: pnLink, resourceHash: pnResource, role: .sender,
                                                          bytesDone: 0, bytesTotal: 10, segment: 1, segments: 1))))

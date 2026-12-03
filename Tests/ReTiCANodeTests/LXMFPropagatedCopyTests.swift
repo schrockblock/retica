@@ -158,6 +158,8 @@ private func pnNode(limitKB: Int, stampCost: Double, clock: TestClock<Duration> 
         $0.date = .constant(Date(timeIntervalSince1970: 1700000000.5))
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        // The copies are opened as the recipient would and their stamps validated: the live searches.
+        $0.lxmfStampGenerator = .liveValue
         if parkDeliveryStamps {
             // A delivery-stamp search that cannot finish: it suspends until its task is cancelled (the
             // generator contract), then returns nil. A real cost-20 search is only unlikely to finish.

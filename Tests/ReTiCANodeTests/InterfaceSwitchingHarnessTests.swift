@@ -6,9 +6,12 @@ import Foundation
 
 // The per-medium faults of `MessagingWorld` (`leaveLAN`, `rejoinLAN`, `dropUplink`), checked on
 // their own so a scenario that uses them cannot pass because the fault did nothing.
+//
+// Comprehensive, as a harness self-test that builds a world (docs/comprehensive-tests.md, the user's
+// decision of 2026-12-03): run it with the comprehensive run after any change to `MessagingWorld`.
 
 @MainActor
-@Suite(.worldExclusive) struct InterfaceSwitchingHarnessTests {
+@Suite(.comprehensive, .tags(.comprehensive), .worldExclusive) struct InterfaceSwitchingHarnessTests {
     /// Alice and bob on the LAN and on a hub uplink, the relay online, everyone introduced.
     private func twoOnBothMedia(reconnectingUplinks: Bool = false)
         async -> (world: MessagingWorld, alice: Messenger, bob: Messenger, relay: RelayHub) {

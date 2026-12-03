@@ -54,6 +54,7 @@ private func makeNode(_ me: Identity, _ recorded: Recorded, clock: TestClock<Dur
         $0.continuousClock = clock
         $0.date = .constant(Date(timeIntervalSince1970: now))
         $0.uuid = .incrementing
+        $0.lxmfStampGenerator = .liveValue      // a ticket stamp against a proof-of-work stamp, validated
     }
     store.exhaustivity = .off
     await store.send(.endpoint(.transport(.interfaceConnected(iface, .tcp))))
@@ -348,6 +349,7 @@ private func makePropagationNode(recipient: Identity, recorded: Recorded, clock:
         $0.continuousClock = clock
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.lxmfStampGenerator = .liveValue      // the copy is opened as the recipient would and its stamp checked
     }
     store.exhaustivity = .off
     return store

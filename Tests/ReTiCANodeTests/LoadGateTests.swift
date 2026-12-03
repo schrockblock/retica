@@ -40,7 +40,8 @@ private func send(_ store: TestStoreOf<LXMFNode>, to hash: Data, _ text: String)
         let ratchet = Curve25519.KeyAgreement.PrivateKey()
         await destinations.save([wsDeliveryRecord(of: x, stampCost: 8, ratchet: ratchet.publicKey.rawRepresentation)])
         let actions = WSActionLog()
-        let store = await wsNode(destinations, recordingActionsIn: actions)
+        // The stamp on the wire is checked at the stored cost: the live search.
+        let store = await wsNode(destinations, recordingActionsIn: actions, stamps: .liveValue)
 
         await send(store, to: xHash, "hello")
         #expect(store.state.heldForLoad[xHash]?.count == 1)

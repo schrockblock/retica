@@ -38,6 +38,7 @@ private func makeRehydrationStore() -> TestStore<LXMFNode.State, LXMFNode.Action
         $0.continuousClock = TestClock()
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.lxmfStampGenerator = .liveValue      // the stamp is validated at the rehydrated cost
     }
     store.exhaustivity = .off
     return store

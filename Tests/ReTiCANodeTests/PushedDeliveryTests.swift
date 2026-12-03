@@ -14,47 +14,38 @@ import ComposableArchitecture
 // interface up and the packets are handed over on an interface id that has no slot. The shipped
 // app's own sequence differs: it registers delivery at the first interface-connected event and
 // defers the inbox drain until then (ReTiCAMsgr AppFeature.swift:1343, 1616-1624).
+//
+// The main run keeps `aPushedMessageToAnOldKeyIsShown`, the regression scenario of `1d2ec1b` (pushed
+// packets opened with the whole ratchet ring). The others are no fix's regression scenario and are
+// in the comprehensive run, by the user's decision of 2026-12-03 (docs/comprehensive-tests.md).
 
 @Suite(.worldExclusive(minutes: 20)) @MainActor struct PushedDeliveryTests {
 
-    @Test func aPushedMessageIsShownBeforeTheSocketIsUp() async {
-        let world = MessagingWorld()
-        let net = await world.production(ratchets: true)
-        let (alice, bob) = (net.alice, net.bob)
-
-        world.unplug(bob.port)
-        let text = alice.text(.tiny, to: bob)
-        let sent = await alice.send(text, to: bob)
-        await world.advance(seconds: 5)
-
-        let woken = await world.wake(bob, restoring: bob.saved())
-        let pushed = world.pushedPackets(for: bob)
-        #expect(!pushed.isEmpty)
-        await woken.drainPushInbox(pushed)
-        #expect(woken.inbox.map(\.content) == [text])
-
-        await world.connect(woken)
-        await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
-        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
-        #expect(woken.inbox.count == 1)
-
-        await world.advance(seconds: 90, step: 5)
-        #expect(woken.inbox.map(\.content) == [text])
-        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
-        await world.shutDown()
+    @Test(.comprehensive, .tags(.comprehensive)) func aPushedMessageIsShownBeforeTheSocketIsUp() async {
+        await aPushedMessageIsShownOnce(toAnOldKey: false)
     }
 
     /// The 2026-11-17 device case: the sender holds an old key of the phone's, so the pushed packet
     /// is sealed to a ratchet deep in its ring.
     @Test func aPushedMessageToAnOldKeyIsShown() async {
+        await aPushedMessageIsShownOnce(toAnOldKey: true)
+    }
+
+    /// Alice sends a short message while bob's socket is closed; the woken app is shown it from the
+    /// push before its socket is up, and her retry over the socket is not shown a second time.
+    /// `toAnOldKey`: bob first rotates his ratchets past the shallow depth while alice is away, so
+    /// she still holds a key that is now deep in his ring.
+    private func aPushedMessageIsShownOnce(toAnOldKey: Bool) async {
         let world = MessagingWorld()
         let net = await world.production(ratchets: true)
         let (alice, bob) = (net.alice, net.bob)
 
-        world.unplug(alice.port)
-        await bob.rotateRatchets(Transport.ratchetShallowDepth + 4)
-        #expect(bob.ratchetRingCount > Transport.ratchetShallowDepth)
-        world.plug(alice.port)
+        if toAnOldKey {
+            world.unplug(alice.port)
+            await bob.rotateRatchets(Transport.ratchetShallowDepth + 4)
+            #expect(bob.ratchetRingCount > Transport.ratchetShallowDepth)
+            world.plug(alice.port)
+        }
         world.unplug(bob.port)
 
         let text = alice.text(.tiny, to: bob)
@@ -79,32 +70,7 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    @Test func aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry() async {
-        let world = MessagingWorld()
-        let net = await world.production(ratchets: true)
-        let (alice, bob) = (net.alice, net.bob)
-
-        world.unplug(bob.port)
-        let text = alice.text(.tiny, to: bob)
-        let sent = await alice.send(text, to: bob)
-        await world.advance(seconds: 5)
-
-        let woken = await world.wake(bob, restoring: bob.saved())
-        await woken.drainPushInbox(world.pushedPackets(for: bob))
-        #expect(woken.inbox.map(\.content) == [text])
-
-        await world.connect(woken)
-        await world.advance(upTo: 120, until: { !alice.outcomes(of: sent).isEmpty })
-        #expect(woken.inbox.count == 1)
-        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
-
-        await world.advance(seconds: 90, step: 5)
-        #expect(woken.inbox.count == 1)
-        #expect(alice.outcomes(of: sent) == [.confirmed(sent)])
-        await world.shutDown()
-    }
-
-    @Test func aLongMessageToASleepingPhoneGoesToTheNodeNotThePush() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aLongMessageToASleepingPhoneGoesToTheNodeNotThePush() async {
         let world = MessagingWorld()
         let net = await world.production(ratchets: true)
         let (alice, bob) = (net.alice, net.bob)

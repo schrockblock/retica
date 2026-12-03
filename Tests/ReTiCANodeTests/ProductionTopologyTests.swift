@@ -12,11 +12,12 @@ import ComposableArchitecture
 // The main run keeps one scenario per fixed regression: a tiny message to a phone that is on
 // (`0ea2a3f`, a relay returns single-packet proofs), the link to the node dying while it opens
 // (`cc05764`, `3409554`, `f2585c5`), and the third link request's hand-off for a link-packet message
-// (R58), plus the scenarios that are no regression's family (a tiny message arriving both ways is
-// shown once; switching nodes). The rest is the family, in the comprehensive run
-// (docs/comprehensive-tests.md).
+// (R58). The rest is the family, in the comprehensive run (docs/comprehensive-tests.md), and so are
+// the scenarios that are no fix's regression scenario (a message arriving both ways is shown once;
+// switching nodes), by the user's decision of 2026-12-03.
 private let onSizes = mainRunSplit(MessageSize.allCases, keep: ["tiny"])
 private let thirdRequestSizes = mainRunSplit([MessageSize.fillsALinkPacket, .resource], keep: ["fillsALinkPacket (431)"])
+/// Both halves are comprehensive since 2026-12-03; the split keeps the tests' names.
 private let bothWaysSizes = mainRunSplit([MessageSize.tiny, .resource], keep: ["tiny"])
 
 @Suite(.worldExclusive(minutes: 15)) @MainActor struct ProductionTopologyTests {
@@ -117,7 +118,7 @@ private let bothWaysSizes = mainRunSplit([MessageSize.tiny, .resource], keep: ["
         await aMessageThatArrivesBothWaysIsShownOnce(size: size)
     }
 
-    @Test(arguments: bothWaysSizes.main)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: bothWaysSizes.main)
     func aMessageThatArrivesBothWaysIsShownOnce(size: MessageSize) async {
         let world = MessagingWorld()
         let net = await world.production()
@@ -247,7 +248,7 @@ private let bothWaysSizes = mainRunSplit([MessageSize.tiny, .resource], keep: ["
         await world.shutDown()
     }
 
-    @Test func afterSwitchingNodesMailGoesToTheNewOneAndOldMailIsStillCollectable() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func afterSwitchingNodesMailGoesToTheNewOneAndOldMailIsStillCollectable() async {
         let world = MessagingWorld()
         let alice = world.messenger("alice", on: [.uplink], ratchets: true)
         let bob = world.messenger("bob", on: [.uplink], ratchets: true)

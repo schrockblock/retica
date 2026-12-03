@@ -722,9 +722,9 @@ struct Wiring: Sendable {
         values.transportDate = now
         // Stamp searches run in real time; the world waits for each to end before a step does
         // (WorldQuiet.swift), so a search takes no virtual time.
-        values.lxmfStampGenerator = WorldActivity.counting(values.lxmfStampGenerator, activity)
-        values.pathRequestStampGenerator = WorldActivity.counting(values.pathRequestStampGenerator, activity)
-        values.destinationStampGenerator = WorldActivity.counting(values.destinationStampGenerator, activity)
+        values.lxmfStampGenerator = WorldActivity.counting(LXMFStampGenerator.liveValue, activity)
+        values.pathRequestStampGenerator = WorldActivity.counting(PathRequestStampGenerator.liveValue, activity)
+        values.destinationStampGenerator = WorldActivity.counting(DestinationStampGenerator.liveValue, activity)
         values.uuid = .incrementing
         values.withRandomNumberGenerator = WithRandomNumberGenerator(SystemRandomNumberGenerator())
         // The test default is a fixed ramp, which gives every path request the same tag, and a hub

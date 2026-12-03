@@ -18,6 +18,8 @@ import ComposableArchitecture
 ///
 /// The two four-run repeats of the sensitive cell (about 60 s each) are comprehensive
 /// (docs/comprehensive-tests.md); the main run keeps the quiet's tripwires, which take a second.
+/// The stamp-search step check builds a world with two messengers and is comprehensive too, by the
+/// user's decision of 2026-12-03.
 @MainActor
 @Suite(.serialized, .worldExclusive) struct WorldDeterminismTests {
     static let sensitive = "meshCore→lan take asleepUnregistered 2000"
@@ -160,7 +162,7 @@ import ComposableArchitecture
     /// cost 8 after a 300 ms wait, so its length does not depend on luck). On the shared segment a
     /// stamped message is sent, proved and confirmed with no virtual time passing, so the settle
     /// after each send must see it confirmed.
-    @Test func aStepDoesNotEndWhileAStampSearchRuns() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aStepDoesNotEndWhileAStampSearchRuns() async {
         let world = MessagingWorld()
         let live = LXMFStampGenerator.liveValue
         world.stampGenerator = LXMFStampGenerator(

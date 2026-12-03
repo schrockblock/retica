@@ -169,9 +169,10 @@ private func isPathResponse(_ raw: Data, for dest: Data) -> Bool {
         initial.stampPathRequests = true
         initial.pathRequestValue = 100
         let draws = LockIsolated(0)
+        let neverFinds = SearchGate()           // both searches run until cancelled or timed out
         let store = makeStore(initial, clock: clock, recorder: recorder, randomBytes: RandomBytesGenerator { n in
             Data(repeating: UInt8(draws.withValue { $0 += 1; return $0 }), count: n)
-        })
+        }, pathRequestStampGenerator: neverFinds.pathRequest)
         await store.send(.interfaceConnected(InterfaceID("i0")))
         await store.send(.requestPath(destinationHash: destHash))
         let oldTag = try #require(store.state.stampingPathRequests[destHash])
@@ -189,7 +190,7 @@ private func isPathResponse(_ raw: Data, for dest: Data) -> Bool {
         await store.skipReceivedActions(strict: false)
         #expect(store.state.stampingPathRequests.isEmpty)
         #expect(recorder.payloads == [newRequest], "the new search transmits its own request, once")
-        // Let the still-running (cost 100) search time out.
+        // Let the still-running search time out.
         await Task.megaYield()
         await clock.advance(by: .seconds(15))
         store.exhaustivity = .off
@@ -235,7 +236,8 @@ private func isPathResponse(_ raw: Data, for dest: Data) -> Bool {
         var initial = Transport.State()
         initial.stampPathRequests = true
         #expect(initial.pathRequestValue == 15.8)
-        let store = makeStore(initial)
+        // The stamp is the subject: the live search, at the default value.
+        let store = makeStore(initial, pathRequestStampGenerator: .liveValue)
         await store.send(.interfaceConnected(InterfaceID("i0")))
         await store.send(.requestPath(destinationHash: destHash))
         let request = try #require(await nextPathRequest(store))
@@ -259,8 +261,9 @@ private func isPathResponse(_ raw: Data, for dest: Data) -> Bool {
         let recorder = Recorder()
         var initial = Transport.State()
         initial.stampPathRequests = true
-        initial.pathRequestValue = 100        // about 2^100 rounds: it cannot finish here
-        let store = makeStore(initial, clock: clock, recorder: recorder)
+        initial.pathRequestValue = 100
+        let neverFinds = SearchGate()         // the search cannot finish; only the timeout ends it
+        let store = makeStore(initial, clock: clock, recorder: recorder, pathRequestStampGenerator: neverFinds.pathRequest)
         await store.send(.interfaceConnected(InterfaceID("i0")))
         await store.send(.requestPath(destinationHash: destHash))
         #expect(store.state.pathRequests[destHash] != nil,
@@ -285,7 +288,8 @@ private func isPathResponse(_ raw: Data, for dest: Data) -> Bool {
         var initial = Transport.State()
         initial.stampPathRequests = true
         initial.pathRequestValue = 100
-        let store = makeStore(initial, clock: clock, recorder: recorder)
+        let neverFinds = SearchGate()
+        let store = makeStore(initial, clock: clock, recorder: recorder, pathRequestStampGenerator: neverFinds.pathRequest)
         await store.send(.interfaceConnected(InterfaceID("i0")))
         await store.send(.requestPath(destinationHash: destHash))
         await store.send(.requestPath(destinationHash: destHash))
@@ -296,6 +300,7 @@ private func isPathResponse(_ raw: Data, for dest: Data) -> Bool {
         store.exhaustivity = .on
         await store.finish()
         #expect(recorder.searchesEnded.value == 1)
+        #expect(neverFinds.started.value.count == 1, "one search for both requests")
     }
 
     @Test func cancellingStopsTheSearchAndSendsNothing() async {
@@ -303,15 +308,18 @@ private func isPathResponse(_ raw: Data, for dest: Data) -> Bool {
         var initial = Transport.State()
         initial.stampPathRequests = true
         initial.pathRequestValue = 100
-        let store = makeStore(initial, recorder: recorder)
+        let neverFinds = SearchGate()
+        let store = makeStore(initial, recorder: recorder, pathRequestStampGenerator: neverFinds.pathRequest)
         await store.send(.interfaceConnected(InterfaceID("i0")))
         await store.send(.requestPath(destinationHash: destHash))
         #expect(Set(store.state.stampingPathRequests.keys) == [destHash])
+        await neverFinds.waitForStarts(1)
         await store.send(.cancelPathRequestStamps)
         #expect(store.state.stampingPathRequests.isEmpty)
-        // A search still running (cost 100) would keep its effect alive past `finish`.
+        // A search still running (it never finds) would keep its effect alive past `finish`.
         store.exhaustivity = .on
         await store.finish()
+        #expect(neverFinds.cancelled.value == neverFinds.started.value, "the search was cancelled")
         #expect(recorder.transmits.value.isEmpty)
     }
 
