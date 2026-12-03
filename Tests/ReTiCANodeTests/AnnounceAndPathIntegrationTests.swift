@@ -12,6 +12,9 @@ import ComposableArchitecture
 // or a contact by hand: whatever a node knows it heard in an announce carried by the network, or
 // was handed back at launch out of what an earlier process of the same node had heard. Each test
 // then proves the knowledge is usable, by sending a message through it.
+//
+// None of these is a fix's regression scenario, so both suites are in the comprehensive run (the
+// user's decision of 2026-12-03, docs/comprehensive-tests.md, "World tests gated by decision").
 
 private let longText = String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 40)
 
@@ -21,7 +24,7 @@ private func named(_ name: String) -> (inout LXMFNode.State) -> Void {
 
 // MARK: - Through a relay
 
-@Suite(.worldExclusive(minutes: 5)) @MainActor struct AnnounceAndPathIntegrationTests {
+@Suite(.comprehensive, .tags(.comprehensive), .worldExclusive(minutes: 5)) @MainActor struct AnnounceAndPathIntegrationTests {
 
     /// Two clients that only share a relay learn of each other from its rebroadcast.
     @Test func anAnnounceCrossesTheRelayAndMakesItsSenderReachable() async {
@@ -169,7 +172,7 @@ private func named(_ name: String) -> (inout LXMFNode.State) -> Void {
 
 // The limit is generous on purpose: the propagation test takes about 15 s alone and several minutes
 // when the whole package's tests run beside it.
-@Suite(.worldExclusive(minutes: 15)) @MainActor struct RestartIntegrationTests {
+@Suite(.comprehensive, .tags(.comprehensive), .worldExclusive(minutes: 15)) @MainActor struct RestartIntegrationTests {
 
     /// Alice heard Bob, quit, and came back with what she had saved. Bob says nothing new. Her send
     /// goes out at once, stamped at the cost Bob announced before she quit.

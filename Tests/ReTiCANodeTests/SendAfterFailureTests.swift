@@ -12,11 +12,14 @@ import ComposableArchitecture
 //
 // The main run keeps one scenario per fixed regression (`7a00261`: the next stored message after the
 // node's link died; `4d1d775` with `1b7cbd3`: a 400 B send after a relaunch, `.tiny` being the
-// control case that never parks; `00cd77e`, `c004603`: a contact who is gone) and the first case of
-// each other scenario. The other sizes and topologies, and the twin scenarios of the same fixes, are
-// the family, in the comprehensive run (docs/comprehensive-tests.md).
+// control case that never parks; `00cd77e`, `c004603`: a contact who is gone). The other sizes and
+// topologies, and the twin scenarios of the same fixes, are the family, in the comprehensive run
+// (docs/comprehensive-tests.md). So, by the user's decision of 2026-12-03, are the scenarios that are
+// no fix's regression scenario, every case of them.
+/// Both halves are comprehensive since 2026-12-03; the split keeps the tests' names.
 private let contactLinkTopologies = mainRunSplit([Topology.sharedSegment, .throughRelay], keep: ["sharedSegment"])
 private let relaunchSizes = mainRunSplit([MessageSize.tiny, .oneOverAnyHeader, .resource], keep: ["oneOverAnyHeader (400)"])
+/// Both halves are comprehensive since 2026-12-03; the split keeps the tests' names.
 private let recipientRelaunchSizes = mainRunSplit([MessageSize.tiny, .resource], keep: ["tiny"])
 
 @Suite(.worldExclusive(minutes: 15)) @MainActor struct SendAfterFailureTests {
@@ -64,7 +67,7 @@ private let recipientRelaunchSizes = mainRunSplit([MessageSize.tiny, .resource],
         await afterTheLinkToAContactDiesTheNextLongMessageStillArrives(topology: topology)
     }
 
-    @Test(arguments: contactLinkTopologies.main)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: contactLinkTopologies.main)
     func afterTheLinkToAContactDiesTheNextLongMessageStillArrives(topology: Topology) async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: topology)
@@ -205,7 +208,7 @@ private let recipientRelaunchSizes = mainRunSplit([MessageSize.tiny, .resource],
         await world.shutDown()
     }
 
-    @Test func aContactWhoComesBackAfterAFailedSendIsReachableAgain() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aContactWhoComesBackAfterAFailedSendIsReachableAgain() async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)
 
@@ -232,7 +235,7 @@ private let recipientRelaunchSizes = mainRunSplit([MessageSize.tiny, .resource],
 
     /// The phone's connection to the hub drops while it sends; the message waits and goes out when
     /// the connection is back, with nobody announcing in between.
-    @Test func aSendParkedWhileTheSocketWasDownGoesOutWhenItReconnects() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aSendParkedWhileTheSocketWasDownGoesOutWhenItReconnects() async {
         let world = MessagingWorld()
         // A silent host: the point is that the send goes out although nobody announces.
         let (alice, bob, _) = await world.pair(on: .throughRelay, reconnectingUplinks: true,
@@ -260,7 +263,7 @@ private let recipientRelaunchSizes = mainRunSplit([MessageSize.tiny, .resource],
 
     /// The node was away long enough for the first message to give up; once it is back the next
     /// message reaches it, though the node announces nothing.
-    @Test func aSendToTheNodeAfterItsParkGaveUpStillGoesOutOnceTheNodeIsBack() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aSendToTheNodeAfterItsParkGaveUpStillGoesOutOnceTheNodeIsBack() async {
         let world = MessagingWorld()
         let net = await world.production()
         let (alice, bob, node) = (net.alice, net.bob, net.node)
@@ -291,7 +294,7 @@ private let recipientRelaunchSizes = mainRunSplit([MessageSize.tiny, .resource],
         await aConfirmedMessageIsStillThereAfterTheRecipientRelaunches(size: size)
     }
 
-    @Test(arguments: recipientRelaunchSizes.main)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: recipientRelaunchSizes.main)
     func aConfirmedMessageIsStillThereAfterTheRecipientRelaunches(size: MessageSize) async {
         let world = MessagingWorld()
         let (alice, bob, _) = await world.pair(on: .throughRelay)

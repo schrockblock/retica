@@ -12,11 +12,14 @@ import ComposableArchitecture
 // with `.sendMessage` (what the app calls) and asserts only on what the app is told: what arrived
 // in the recipient's inbox, and which outcome the sender got. How the node got there (packets,
 // links, resources, internal actions) is deliberately not asserted.
+//
+// None of these is a fix's regression scenario, so the whole suite is in the comprehensive run (the
+// user's decision of 2026-12-03, docs/comprehensive-tests.md, "World tests gated by decision").
 
 /// Longer than one packet can carry, so it cannot go as a single opportunistic packet.
 private let longText = String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 40)
 
-@Suite(.worldExclusive(minutes: 5)) @MainActor struct MessagingIntegrationTests {
+@Suite(.comprehensive, .tags(.comprehensive), .worldExclusive(minutes: 5)) @MainActor struct MessagingIntegrationTests {
 
     // MARK: First try
 

@@ -7,7 +7,7 @@ The library's tests run in two tiers.
   scenario that fails with the fix undone (testing philosophy rule 3). Its target was 5 minutes;
   after the split and gating the slow unit suites below, the user accepted the time it measures
   (2026-11-30, below). By the user's decision of 2026-12-03 the world tests that are no fix's
-  regression scenario leave it too; "World tests gated by decision" below says which have so far.
+  regression scenario left it too ("World tests gated by decision" below).
 - **The comprehensive run** adds the rest of each regression's family (rule 4): every
   interface-transition permutation, every size edge on every route and recipient state, every
   medium of a scenario after the first, the ladders, and the twins, guards and bounds of each fix.
@@ -39,7 +39,7 @@ regression whose family it is. "Main" names what stays in the main run.
 | Sizes: asleep (pushed) | each side of the push edge, batches | `MessageSizeBoundaryPushTests` | no fixed regression |
 | Sizes: radio fragments | message and announce fragments on each paced medium | `MessageSizeBoundaryRadioTests` | no fixed regression |
 | Sizes: split response | the response's `d` at and over the split, a two-message bundle, a node over the client's limit | `SplitResponseScenarioTests` (all four edges) | IS-31. Main-run guard: `LinkSessionSplitRequestResponseTests`; scenario: comprehensive |
-| Sizes: the production topology | sizes off and on | `ProductionTopologyTests` off (all sizes), on (all but tiny), the third request's Resource, a message both ways as a Resource | `0ea2a3f`, R58. Main: tiny on, 431 B at the third request, tiny both ways |
+| Sizes: the production topology | sizes off and on | `ProductionTopologyTests` off (all sizes), on (all but tiny), the third request's Resource | `0ea2a3f`, R58. Main: tiny on, 431 B at the third request |
 | Media: a half-open delivery link | every medium kind plus LongFast | `HalfOpenDeliveryLinkScenarioTests` (8 of 9 media) | IS-32. Main: the hub |
 | Media: a silent receiver mid-transfer | LongFast, MeshCore | `SilentReceiverMidTransferTests` | a documented limit, no fix |
 | Recipient and node states: hub faults | restarts, deaf hubs, flaps, reconnect rates, culls, node announces | the twins, guards and bounds in `HubFaultTests` (14 of 27 tests) | the announce probe, governor and node-announce rows of the history table. Main: one test per row (below) |
@@ -85,23 +85,29 @@ family and expand none. Each suite here is in `others` in `Scripts/comprehensive
 | `MessagingWorldMediaTests` | the whole suite (harness self-test, 10 tests over the media) | 53 | none |
 | `InterfaceSwitchingHarnessTests` | the whole suite (harness self-test) | 5 | none |
 | `WorldDeterminismTests` | `aStepDoesNotEndWhileAStampSearchRuns` (a world with two messengers and a real stamp search) | 1 | the quiet's two tripwires; its two four-run repeats were already comprehensive |
+| `MessagingIntegrationTests` | the whole suite (12 tests) | 12 | none |
+| `AnnounceAndPathIntegrationTests` | the whole suite (7 tests) | 7 | none |
+| `RestartIntegrationTests` | the whole suite (10 tests) | 10 | none |
+| `ProductionTopologyTests` | `aMessageThatArrivesBothWaysIsShownOnce(.tiny)` (its `…Family` twin, the Resource case, was already comprehensive; the split stays so the names do not change), `afterSwitchingNodesMailGoesToTheNewOneAndOldMailIsStillCollectable` | 2 | the three regression scenarios in the table below |
+| `SendAfterFailureTests` | `afterTheLinkToAContactDiesTheNextLongMessageStillArrives(.sharedSegment)`, `aConfirmedMessageIsStillThereAfterTheRecipientRelaunches(.tiny)` (each `…Family` twin was already comprehensive; the splits stay so the names do not change), `aContactWhoComesBackAfterAFailedSendIsReachableAgain`, `aSendParkedWhileTheSocketWasDownGoesOutWhenItReconnects`, `aSendToTheNodeAfterItsParkGaveUpStillGoesOutOnceTheNodeIsBack` | 5 | the three regression scenarios in the table below |
 
-62 cases in all left the main run, and the move removed none. One was removed after it, in the
-comprehensive run: `aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry` made a subset of the
-assertions of `aPushedMessageIsShownBeforeTheSocketIsUp` in the same world, and both fail when the
-router's `seen` check is dropped or a pushed packet is ignored. The other 61 run there. Run
-alone on 2026-12-03 (debug, after the test-context lookup fix, other builds running), the four
-suites took 25 s of CPU in the main run before the move (load average 16 to 20) and 9 s after it
-(load 31), nearly all of it `aPushedMessageToAnOldKeyIsShown`.
+98 cases in all left the main run (62 in a first step, 36 in a second), and the move removed none.
+One was removed after it, in the comprehensive run: `aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry`
+made a subset of the assertions of `aPushedMessageIsShownBeforeTheSocketIsUp` in the same world,
+and both fail when the router's `seen` check is dropped or a pushed packet is ignored. The other 97
+run there. Run alone on 2026-12-03 (debug, after the test-context lookup fix, other builds
+running), the first step's four suites took 25 s of CPU in the main run before the move (load
+average 16 to 20) and 9 s after it (load 31), nearly all of it `aPushedMessageToAnOldKeyIsShown`.
+The second step's five suites took 25 s of CPU in the main run before (load 33 to 24, falling
+from 200) and 6 s after (load 9). The main run's world scenarios, run alone in one process, went
+from 110 s of CPU (119 s wall, load 205 falling to 36) to 99 s (111 s wall, load 41 falling to 14).
 
 Not gated, and why: `WorldExclusiveTests` builds no world (0.2 s), and the two tripwires of
 `WorldDeterminismTests` build an empty `MessagingWorld` only to drive its quiet (about a second);
-they stay as harness self-tests. The plain integration scenarios that belong to no regression's
-family are still in the main run for now (`MessagingIntegrationTests`,
-`AnnounceAndPathIntegrationTests`, `RestartIntegrationTests`, the first case of each other
-`SendAfterFailureTests` and `ProductionTopologyTests` scenario): the same decision moves them, in
-a later step. The live tier keeps its own gate (`Scripts/run-live-tests.sh`,
-docs/messaging-scenarios.md).
+they stay as harness self-tests, as do the header and partition checks that build no node
+(`MessageSizeLadderTests.theLadderSizesAreWhatTheyClaim` makes two messengers to pack messages and
+never brings them online). Every other world test in the main run is in the table below. The live
+tier keeps its own gate (`Scripts/run-live-tests.sh`, docs/messaging-scenarios.md).
 
 ## The one regression scenario per fix in the main run
 
@@ -215,7 +221,10 @@ once, a stamp search past its 30 s wait.
   `PushedDeliveryTests` 4 = 1 main + 3 gated (of which 1 was then removed, so 1 + 2 now),
   `MessagingWorldMediaTests` 53 = 0 + 53,
   `InterfaceSwitchingHarnessTests` 5 = 0 + 5, `WorldDeterminismTests` 5 = 2 + 3 (2 of the 3 were
-  gated before).
+  gated before); and in its second step `MessagingIntegrationTests` 12 = 0 + 12,
+  `AnnounceAndPathIntegrationTests` 7 = 0 + 7, `RestartIntegrationTests` 10 = 0 + 10,
+  `ProductionTopologyTests` 24 = 3 main + 21 gated (19 of the 21 were gated before),
+  `SendAfterFailureTests` 14 = 3 + 11 (6 of the 11 were gated before).
 
 ## The rule for new tests
 
