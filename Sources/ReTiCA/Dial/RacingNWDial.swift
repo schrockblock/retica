@@ -6,14 +6,16 @@ import Network
 /// after `fallbackDelay` (or as soon as the primary fails over Wi-Fi), and hands the caller the
 /// first connection to reach `.ready`.
 ///
-/// All state lives on `queue`. Every leg is started on `queue`, and its state handler carries its
-/// leg and hops onto `queue`; once a leg has won, the dial has failed or `cancel()` was called,
-/// every later callback is ignored. `onWon` and `onFailed` run on `queue`, at most one of them,
-/// at most once. The winner keeps running on `queue` with its state handler cleared, so the caller
-/// installs its own; a loser is cancelled.
+/// All state lives on `queue`. Every leg is started on `queue`, so its state handler, which carries
+/// its leg, runs there and is handled at once, with no further hop that could reorder it. Once a
+/// leg has won, the dial has failed or `cancel()` was called, every later callback is ignored.
+/// `onWon` and `onFailed` run on `queue`, at most one of them, at most once, and never after
+/// `cancel()` has returned unless the race was decided before `cancel()` was called. The winner
+/// keeps running on `queue` with its state handler cleared, so the caller installs its own; a
+/// loser is cancelled.
 ///
 /// A leg reporting `.waiting` (connection refused, no route: NWConnection would keep retrying)
-/// counts as failed, as `.failed` does, and is cancelled at once.
+/// counts as failed, as `.failed` does, and is cancelled and forgotten at once.
 public final class RacingNWDial: @unchecked Sendable {
     /// How long the primary may stay unconnected over Wi-Fi before the off-Wi-Fi leg starts.
     public static let fallbackDelay: Duration = .seconds(2)
@@ -30,6 +32,14 @@ public final class RacingNWDial: @unchecked Sendable {
     private var done = false
     private var onWon: (@Sendable (NWConnection, DialLeg) -> Void)?
     private var onFailed: (@Sendable (String) -> Void)?
+
+    /// Whether the outcome is still open, read and written from any thread under `lock`.
+    /// `cancel()` closes it synchronously, so a `.ready` already queued when `cancel()` is called
+    /// cannot hand over its connection afterwards; delivering an outcome closes it too, so
+    /// a `cancel()` after that does nothing.
+    private enum Outcome { case open, cancelled, delivered }
+    private let lock = NSLock()
+    private var outcome = Outcome.open
 
     /// - Parameters:
     ///   - makeConnection: builds a leg's connection, not yet started. For `.offWiFi` it must
@@ -52,12 +62,19 @@ public final class RacingNWDial: @unchecked Sendable {
     }
 
     /// Starts the race. A second call, or one after `cancel()`, does nothing.
+    ///
+    /// - Parameters:
+    ///   - onWon: the first leg to connect, with its state handler cleared, still running on
+    ///     `queue`. The caller installs its own `stateUpdateHandler` and must then check
+    ///     `connection.state`: a change that happened before its handler was installed (for
+    ///     instance if it installs it after hopping off `queue`) reaches no handler.
+    ///   - onFailed: every started leg failed; the reason names each leg's failure.
     public func start(
         onWon: @escaping @Sendable (NWConnection, DialLeg) -> Void,
         onFailed: @escaping @Sendable (String) -> Void
     ) {
         queue.async { [self] in
-            guard !started, !done else { return }
+            guard !started, !done, isOpen else { return }
             started = true
             self.onWon = onWon
             self.onFailed = onFailed
@@ -70,9 +87,16 @@ public final class RacingNWDial: @unchecked Sendable {
         }
     }
 
-    /// Cancels every started leg; neither callback runs afterwards. After a leg has won this does
-    /// nothing: the winner belongs to the caller.
+    /// Cancels every started leg. Once this returns neither callback runs, unless a leg had
+    /// already won or the dial had already failed before the call: then this does nothing, and
+    /// the winner belongs to the caller.
     public func cancel() {
+        let closed: Bool = lock.withLock {
+            guard outcome == .open else { return false }
+            outcome = .cancelled
+            return true
+        }
+        guard closed else { return }
         queue.async { [self] in
             guard !done else { return }
             finish()
@@ -84,11 +108,26 @@ public final class RacingNWDial: @unchecked Sendable {
         c.currentPath?.usesInterfaceType(.wifi) ?? true
     }
 
+    private var isOpen: Bool { lock.withLock { outcome == .open } }
+
+    /// Claims the right to deliver the outcome; false once `cancel()` has been called.
+    private func claimDelivery() -> Bool {
+        lock.withLock {
+            guard outcome == .open else { return false }
+            outcome = .delivered
+            return true
+        }
+    }
+
     private func startLeg(_ leg: DialLeg) {
         let connection = makeConnection(leg)
         connections[leg] = connection
+        // The connection runs on `queue`, so this handler does too: handle the state now. A
+        // second hop would let the caller's handler, installed in `onWon`, run before a state
+        // change this one had already seen, and lose it.
         connection.stateUpdateHandler = { [self] state in
-            queue.async { self.handle(state, of: leg) }
+            dispatchPrecondition(condition: .onQueue(queue))
+            handle(state, of: leg)
         }
         connection.start(queue: queue)
     }
@@ -109,9 +148,11 @@ public final class RacingNWDial: @unchecked Sendable {
 
     private func legFailed(_ leg: DialLeg, _ connection: NWConnection, reason: String) {
         let overWiFi = isOverWiFi(connection)
-        // Stop NWConnection retrying a `.waiting` leg; the race has given up on it.
+        // Stop NWConnection retrying a `.waiting` leg, and forget it: the race has given up on it,
+        // so nothing it reports later (a `.ready` after a retry) may win.
         connection.stateUpdateHandler = nil
         connection.cancel()
+        connections[leg] = nil
         apply(race.handle(.failed(leg, reason: reason, overWiFi: overWiFi)))
     }
 
@@ -129,10 +170,15 @@ public final class RacingNWDial: @unchecked Sendable {
                 winner.stateUpdateHandler = nil
                 let onWon = self.onWon
                 finish()
+                guard claimDelivery() else {
+                    winner.cancel()   // cancelled while this leg's `.ready` was in flight
+                    continue
+                }
                 onWon?(winner, leg)
             case let .failed(reason):
                 let onFailed = self.onFailed
                 finish()
+                guard claimDelivery() else { continue }
                 onFailed?(reason)
             }
         }

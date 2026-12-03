@@ -158,28 +158,122 @@ struct RacingNWDialLoopbackTests {
     }
 
     /// Cancelling before any leg connects fires neither callback, and the fallback timer that
-    /// fires afterwards starts nothing (the off-Wi-Fi leg would reach a live listener).
+    /// fires afterwards starts nothing (the off-Wi-Fi leg would reach a live listener). The cancel
+    /// is made from `makeConnection(.primary)`, so the start is under way and the timer armed.
     @Test func cancelBeforeReadyFiresNothing() async throws {
         let refused = try await closedPort()
         let live = try CountingListener()
         let livePort = try await live.port()
         let recorder = Recorder()
+        let box = DialBox()
         let dial = RacingNWDial(
-            makeConnection: { recorder.make($0, port: $0 == .primary ? refused : livePort) },
+            makeConnection: { leg in
+                let connection = recorder.make(leg, port: leg == .primary ? refused : livePort)
+                if leg == .primary { box.dial?.cancel() }
+                return connection
+            },
             fallbackAllowed: true,
             fallbackDelay: .milliseconds(200),
             isOverWiFi: { _ in true },
             queue: DispatchQueue(label: "dial")
         )
+        box.dial = dial
         dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed)
-        dial.cancel()
         try await Task.sleep(for: .seconds(1))
         #expect(recorder.won.isEmpty)
         #expect(recorder.failed.isEmpty)
         #expect(recorder.made == [.primary])
         #expect(live.acceptedCount == 0)
         recorder.cancelWinners()
+        box.dial = nil
         live.stop()
     }
+
+    /// `cancel()` before the start has run starts nothing at all.
+    @Test func cancelRightAfterStartBuildsNoLeg() async throws {
+        let live = try CountingListener()
+        let port = try await live.port()
+        let recorder = Recorder()
+        let dial = RacingNWDial(
+            makeConnection: { recorder.make($0, port: port) },
+            fallbackAllowed: true,
+            fallbackDelay: .milliseconds(100),
+            isOverWiFi: { _ in true },
+            queue: DispatchQueue(label: "dial")
+        )
+        dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed)
+        dial.cancel()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(recorder.made.isEmpty)
+        #expect(recorder.won.isEmpty)
+        #expect(recorder.failed.isEmpty)
+        #expect(live.acceptedCount == 0)
+        recorder.cancelWinners()
+        live.stop()
+    }
+
+    /// `cancel()` called while the primary's `.ready` is already on its way hands nothing over:
+    /// no callback, and the connection that would have won is cancelled. The dial's queue is held
+    /// by a block queued from `makeConnection` (so it runs right after the start) until the
+    /// listener has accepted and the `.ready` has had time to queue behind it; that block then
+    /// calls `cancel()` from the queue itself.
+    @Test func cancelWhileReadyIsQueuedHandsNothingOver() async throws {
+        let live = try CountingListener()
+        let port = try await live.port()
+        let recorder = Recorder()
+        let queue = DispatchQueue(label: "dial")
+        let box = DialBox()
+        let dial = RacingNWDial(
+            makeConnection: { leg in
+                let connection = recorder.make(leg, port: port)
+                box.connection = connection
+                queue.async {
+                    let deadline = Date().addingTimeInterval(5)
+                    while live.acceptedCount == 0, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+                    Thread.sleep(forTimeInterval: 0.2)
+                    box.dial?.cancel()
+                }
+                return connection
+            },
+            fallbackAllowed: false,
+            queue: queue
+        )
+        box.dial = dial
+        dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed)
+        try await waitUntil { live.acceptedCount > 0 }
+        try await Task.sleep(for: .seconds(1))
+        #expect(live.acceptedCount == 1)
+        #expect(recorder.won.isEmpty)
+        #expect(recorder.failed.isEmpty)
+        let state = box.connection?.state
+        #expect(state == .cancelled, "would-be winner left \(String(describing: state))")
+        recorder.cancelWinners()
+        box.connection?.cancel()
+        box.dial = nil   // breaks dial -> makeConnection -> box -> dial
+        live.stop()
+    }
+}
+
+/// Lets `makeConnection` reach the dial it belongs to and the connection it made.
+private final class DialBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _dial: RacingNWDial?
+    private var _connection: NWConnection?
+    var dial: RacingNWDial? {
+        get { lock.withLock { _dial } }
+        set { lock.withLock { _dial = newValue } }
+    }
+    var connection: NWConnection? {
+        get { lock.withLock { _connection } }
+        set { lock.withLock { _connection = newValue } }
+    }
+}
+
+/// A connection that has not started has no path yet; it may come to use Wi-Fi, so it counts as
+/// over Wi-Fi.
+@Test func pathMayBeWiFiIsTrueBeforeAConnectionHasAPath() {
+    let connection = NWConnection(host: "127.0.0.1", port: 9, using: .tcp)
+    #expect(connection.currentPath == nil)
+    #expect(RacingNWDial.pathMayBeWiFi(connection))
 }
 #endif

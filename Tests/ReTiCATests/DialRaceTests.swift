@@ -65,6 +65,11 @@ let dialRaceRows: [DialRaceRow] = [
         (.fallbackTimerFired(primaryOverWiFi: viaWiFi), []),
         (.ready(.offWiFi), [.cancel(.primary), .won(.offWiFi)]),
     ]),
+    DialRaceRow(name: "a failed primary that then readies does not win", fallbackAllowed: true, steps: [
+        (.failed(.primary, reason: "refused", overWiFi: viaWiFi), [.startOffWiFi]),
+        (.ready(.primary), []),
+        (.ready(.offWiFi), [.cancel(.primary), .won(.offWiFi)]),
+    ]),
     DialRaceRow(name: "primary fails over Wi-Fi after the fallback started, wait for it", fallbackAllowed: true, steps: [
         (.fallbackTimerFired(primaryOverWiFi: viaWiFi), [.startOffWiFi]),
         (.failed(.primary, reason: "refused", overWiFi: viaWiFi), []),

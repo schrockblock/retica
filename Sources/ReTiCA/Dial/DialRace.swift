@@ -61,6 +61,9 @@ public struct DialRace: Sendable, Equatable {
         guard !done else { return [] }
         switch event {
         case let .ready(leg):
+            // Only a leg still racing can win: a stale `.ready` from a leg already counted as
+            // failed (NWConnection retries a `.waiting` leg) or never started is ignored.
+            guard phase(of: leg) == .pending else { return [] }
             done = true
             let other: DialLeg = leg == .primary ? .offWiFi : .primary
             let cancel: [Command] = phase(of: other) == .notStarted ? [] : [.cancel(other)]
