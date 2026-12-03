@@ -35,6 +35,7 @@ import ComposableArchitecture
             $0.continuousClock = clock
             $0.date = .constant(Date(timeIntervalSince1970: 1700000000.5))
             $0.uuid = .incrementing
+            $0.lxmfStampGenerator = .liveValue      // sender, node and recipient end to end: the real stamps
         }
         store.exhaustivity = .off
         return (store, events.continuation)

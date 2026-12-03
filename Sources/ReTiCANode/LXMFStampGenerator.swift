@@ -44,8 +44,21 @@ extension LXMFStampGenerator: DependencyKey {
         peeringKey: { id, cost in
             await LXStamper.generatePeeringKey(peeringId: id, targetCost: cost)
         })
-    /// The real searches: tests that do not care which generator runs get the live behaviour.
-    public static let testValue = liveValue
+    /// No search: a test names the generator it wants, `LXMFStampGenerator.liveValue` where the stamp
+    /// is the subject and a controlled one where it is incidental. A test that reaches a search
+    /// without naming one fails with an issue that says so: a real search would spend real seconds
+    /// of CPU in a test that is not about it, and a quiet nil or fixed bytes would change what a
+    /// receiver validates without telling anyone.
+    public static let testValue = LXMFStampGenerator(
+        deliveryStamp: unimplemented(
+            "LXMFStampGenerator.deliveryStamp: this test names no stamp generator. Set $0.lxmfStampGenerator to .liveValue where the stamp is the subject, or to a controlled generator where it is incidental",
+            placeholder: nil),
+        propagationPack: unimplemented(
+            "LXMFStampGenerator.propagationPack: this test names no stamp generator. Set $0.lxmfStampGenerator to .liveValue where the stamp is the subject, or to a controlled generator where it is incidental",
+            placeholder: nil),
+        peeringKey: unimplemented(
+            "LXMFStampGenerator.peeringKey: this test names no stamp generator. Set $0.lxmfStampGenerator to .liveValue where the key is the subject, or to a controlled generator where it is incidental",
+            placeholder: nil))
 }
 
 extension DependencyValues {

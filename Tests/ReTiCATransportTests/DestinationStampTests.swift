@@ -155,10 +155,10 @@ private struct Fixtures: Decodable {
         #expect(unstamped.payload.count == 148 + appData.count, "no extension")
         #expect(offStore.state.stampingDestinations.isEmpty)
 
-        // On.
+        // On. The stamp is the subject: the live search, at value 8.
         let dest = newDestination()
         let recorder = Recorder()
-        let store = makeStore(stamping(value: 8), recorder: recorder)
+        let store = makeStore(stamping(value: 8), recorder: recorder, generator: .liveValue)
         await store.send(.interfaceConnected(i0))
         await store.send(.registerLocalDestination(dest, linkCost: 3.25))
         await store.send(.announce(destinationHash: dest.hash, appData: appData))

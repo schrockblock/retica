@@ -99,7 +99,7 @@ private let day: TimeInterval = 24 * 60 * 60
         // Normal mode, empty store: a send to x parks waiting for x's cost, and its path request
         // loads x (nothing found). Then the store learns x and the full tables load.
         let destinations = DestinationStore.inMemory()
-        let store = await wsNode(destinations)
+        let store = await wsNode(destinations, stamps: .instantDelivery)     // the release is the subject
         let x = Identity()
         let xHash = wsHash(x)
         let m = LXMessage.create(source: store.state.identity, destinationHash: xHash,

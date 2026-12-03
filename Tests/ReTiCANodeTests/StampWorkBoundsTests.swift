@@ -61,6 +61,8 @@ private func makePropagationClient(advertisedStampCost: Double) -> TestStore<LXM
         $0.continuousClock = TestClock()
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        // Controlled: what is asserted is whether a search starts and whether it is torn down.
+        $0.lxmfStampGenerator = .instantBelowTheCeiling()
     }
     store.exhaustivity = .off
     return store

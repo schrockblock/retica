@@ -103,6 +103,7 @@ private func serviceState(_ identity: Identity, _ endpoint: TransportEndpoint.St
         d.transportDate = .constant(t0)
         d.uuid = .incrementing
         d.withRandomNumberGenerator = WithRandomNumberGenerator(Seeded(state: 3))
+        d.lxmfStampGenerator = .liveValue       // two real nodes: each validates the other's keys and stamps
     }
 
     let aDelivered = LockIsolated<[Data]>([])
@@ -251,6 +252,7 @@ private func serviceState(_ identity: Identity, _ endpoint: TransportEndpoint.St
         d.transportDate = .constant(t0)
         d.uuid = .incrementing
         d.withRandomNumberGenerator = WithRandomNumberGenerator(Seeded(state: 3))
+        d.lxmfStampGenerator = .liveValue       // two real nodes: each validates the other's keys and stamps
     }
 
     let a = Store(initialState: serviceState(aIdentity, TransportEndpoint.State(

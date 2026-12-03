@@ -79,6 +79,7 @@ private final class TransferPair {
                 return Date(timeIntervalSince1970: 1700000000.5 + Double(seconds) + Double(attoseconds) / 1e18)
             }
             $0.uuid = .incrementing
+            $0.lxmfStampGenerator = .liveValue
         }
         store.exhaustivity = .off
         return (store, events.continuation)

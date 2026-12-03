@@ -4,6 +4,23 @@ import CryptoKit
 import ComposableArchitecture
 @testable import ReTiCANode
 @testable import ReTiCA
+@testable import ReTiCATransport
+
+extension PathRequestStampGenerator {
+    /// A search that never finds anything: it returns nil only once its task is cancelled.
+    static let neverFinds = PathRequestStampGenerator { _, _ in
+        try? await Task.sleep(for: .seconds(86_400))
+        return nil
+    }
+}
+
+extension DestinationStampGenerator {
+    /// A search that never finds anything: it returns nil only once its task is cancelled.
+    static let neverFinds = DestinationStampGenerator { _, _ in
+        try? await Task.sleep(for: .seconds(86_400))
+        return nil
+    }
+}
 
 // Stamp searches a test controls, for tests where the stamp is incidental: what the node does before,
 // after or around a search. A real search's duration is random and costs real CPU, so asserting an
@@ -115,6 +132,49 @@ extension LXMFStampGenerator {
             Issue.record("a peering-key search reached a generator that does not expect one")
             return nil
         })
+
+    /// Every delivery search and propagated pack ends at once: `controlledStamp(id, cost)` and `packed`.
+    /// A peering-key search reports an issue: no test that uses this expects one.
+    static func instant(packed: Data = Data("packed".utf8)) -> LXMFStampGenerator {
+        LXMFStampGenerator(
+            deliveryStamp: { messageID, cost in controlledStamp(messageID, cost: cost) },
+            propagationPack: { _, _, _, _, _ in packed },
+            peeringKey: { _, _ in
+                Issue.record("a peering-key search reached a generator that does not expect one")
+                return nil
+            })
+    }
+
+    /// As a real search behaves within a test's time: a delivery search or propagated pack below the
+    /// node's ceiling cost (`LXMFNode.maxDeliveryStampCost`, `LXMFPropagation.maxPropagationStampCost`)
+    /// ends at once (`controlledStamp(id, cost)`, `packed`); one at the ceiling is held open until
+    /// its task is cancelled. A peering-key search reports an issue.
+    static func instantBelowTheCeiling(packed: Data = Data("packed".utf8)) -> LXMFStampGenerator {
+        let held = LXMFStampGenerator.held
+        return LXMFStampGenerator(
+            deliveryStamp: { messageID, cost in
+                cost < LXMFNode.maxDeliveryStampCost
+                    ? controlledStamp(messageID, cost: cost) : await held.deliveryStamp(messageID, cost)
+            },
+            propagationPack: { message, recipient, ratchet, timestamp, cost in
+                cost < LXMFPropagation.maxPropagationStampCost
+                    ? packed : await held.propagationPack(message, recipient, ratchet, timestamp, cost)
+            },
+            peeringKey: held.peeringKey)
+    }
+
+    /// Delivery searches held open until cancelled (as one at the ceiling cost would be for the length
+    /// of a test); propagated packs end at once with `packed`. A peering-key search reports an issue.
+    static func heldDeliveryInstantPack(packed: Data = Data("packed".utf8)) -> LXMFStampGenerator {
+        let held = LXMFStampGenerator.held
+        return LXMFStampGenerator(deliveryStamp: held.deliveryStamp,
+                                  propagationPack: { _, _, _, _, _ in packed },
+                                  peeringKey: held.peeringKey)
+    }
+
+    /// Every delivery search and propagated pack is held open until its task is cancelled, as a
+    /// search at the ceiling cost would be for the length of a test.
+    static var held: LXMFStampGenerator { .gated(delivery: StampGate(), propagation: StampGate()) }
 
     /// Delivery searches held on `delivery` (a found one returns `controlledStamp(id, cost)`), propagated
     /// packs held on `propagation` (a found one returns `packed`). A peering-key search reports an

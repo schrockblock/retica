@@ -20,8 +20,15 @@ extension DestinationStampGenerator: DependencyKey {
     public static let liveValue = DestinationStampGenerator { material, cost in
         await NetworkStamp.generate(material: material, cost: cost)
     }
-    /// The real search: tests that do not care which generator runs get the live behaviour.
-    public static let testValue = liveValue
+    /// No search: a test names the generator it wants, `DestinationStampGenerator.liveValue` where
+    /// the stamp is the subject and a controlled one where it is incidental. A test that reaches a
+    /// search without naming one fails with an issue that says so: a real search would spend real
+    /// seconds of CPU in a test that is not about it, and a quiet nil or fixed bytes would change
+    /// what a receiver validates without telling anyone.
+    public static let testValue = DestinationStampGenerator(
+        generate: unimplemented(
+            "DestinationStampGenerator.generate: this test names no destination stamp generator. Set $0.destinationStampGenerator to .liveValue where the stamp is the subject, or to a controlled generator where it is incidental",
+            placeholder: nil))
 }
 
 extension DependencyValues {

@@ -54,6 +54,7 @@ private func makeNode(_ identity: Identity, _ clock: TestClock<Duration>,
         $0.continuousClock = clock
         $0.date = .constant(Date(timeIntervalSince1970: sentAt))
         $0.uuid = .incrementing
+        $0.lxmfStampGenerator = .instantBelowTheCeiling()     // the phases are the subject, not the stamp
     }
     store.exhaustivity = .off
     await store.send(.endpoint(.transport(.interfaceConnected(iface, .tcp))))
@@ -124,6 +125,7 @@ private func makePropagationClient(stampCost: Double, recorder: PhaseRecordingNo
         $0.continuousClock = TestClock()
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.lxmfStampGenerator = .instantBelowTheCeiling()     // the phases are the subject, not the stamp
     }
     store.exhaustivity = .off
     return store

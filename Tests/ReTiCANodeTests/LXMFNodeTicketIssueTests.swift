@@ -630,6 +630,7 @@ private func makePropagationNode(recipient: Identity, recorded: Recorded, clock:
         $0.uuid = .incrementing
         $0.randomBytes = mintedRandom
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.lxmfStampGenerator = .liveValue      // the copy is opened as the recipient would: the real pack
     }
     store.exhaustivity = .off
     return store

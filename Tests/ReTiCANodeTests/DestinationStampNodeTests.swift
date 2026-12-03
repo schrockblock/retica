@@ -20,6 +20,7 @@ import ComposableArchitecture
             $0.uuid = .incrementing
             $0.continuousClock = TestClock()
             $0.date = .constant(Date(timeIntervalSince1970: 0))
+            $0.destinationStampGenerator = .neverFinds     // the stop's cancel is the subject
         }
         store.exhaustivity = .off
         await store.send(.registerLocalDestination(dest))
@@ -96,6 +97,7 @@ import ComposableArchitecture
             $0.uuid = .incrementing
             $0.continuousClock = TestClock()
             $0.date = .constant(Date(timeIntervalSince1970: 0))
+            $0.destinationStampGenerator = .liveValue     // a real stamp, handed to a second endpoint below
         }
         store.exhaustivity = .off
         await store.send(.registerLocalDestination(dest))

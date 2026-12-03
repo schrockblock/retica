@@ -236,7 +236,8 @@ private func isPathResponse(_ raw: Data, for dest: Data) -> Bool {
         var initial = Transport.State()
         initial.stampPathRequests = true
         #expect(initial.pathRequestValue == 15.8)
-        let store = makeStore(initial)
+        // The stamp is the subject: the live search, at the default value.
+        let store = makeStore(initial, pathRequestStampGenerator: .liveValue)
         await store.send(.interfaceConnected(InterfaceID("i0")))
         await store.send(.requestPath(destinationHash: destHash))
         let request = try #require(await nextPathRequest(store))
