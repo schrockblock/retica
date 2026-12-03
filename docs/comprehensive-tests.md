@@ -178,20 +178,99 @@ processes. The longest are `SplitResponseScenarioTests` (1,327 s, run first),
 `InterfaceTransitionsFromLANAsleep` and `…FromLANOff` (about 1,045 s each) and
 `InterfaceTransitionsFromMeshCoreAsleep` (883 s).
 
+### The main run over several processes
+
+```
+swift build --build-tests --package-path . --scratch-path <scratch>
+SCRATCH=<scratch> Scripts/main-run/run.sh <log-dir>
+```
+
+It runs the same tests as a plain `swift test` (the main-run tier, `RETICA_COMPREHENSIVE` unset),
+each exactly once, over `PROCESSES` lanes at once (default 6), and exits 0 only when every
+process passed and every test ran or was skipped exactly once (1: a test or process failed; 2:
+the exactly-once check failed). A plain `swift test` still works and stays the reference; one
+process uses about one core, which is why this is faster.
+
+- **Listing and assignment.** It lists every test with `swift test list` and splits them into
+  units: a top-level suite (with everything nested in it), or one test outside any suite. Each
+  unit is one `--filter` anchored on its whole ID (`^Target\.Suite/`, or
+  `^Target\.name\(args\)/[^/]*$`), so a suite whose name begins another's
+  (`MessageSizeBoundaryTests`, `MessageSizeBoundaryOfflineTests`) is never caught twice.
+  Units go to lanes longest first, each to the lane that ends soonest
+  (`Scripts/main-run/mainrun.py plan`). A lane runs one process per test target it holds, one
+  after another. Suites that carry `.worldExclusive` on their `@Suite(` line run in processes of
+  their own, apart from unit tests: a `TestStore` made by a unit test before a world can turn the
+  main serial executor off during that world's quiet ("MainSerial", `WorldQuiet.swift`). The
+  plan is kept in `<log-dir>/plan`; `PLAN=<dir>` runs a saved plan again.
+- **The serial tier.** After the lanes end, one process at a time, each alone: the wall-clock
+  benchmarks (`RehydrationScaleTests.swift`'s four, `AnnounceScaleTests.swift`'s two,
+  `SplitTableTests.swift`'s two timed ones), `AutoInterfaceDriverLiveTests` (its held-delivery
+  test fails under load only), and `ReTiCAWriterRaceTests`. The list is `SERIAL_UNITS` and
+  `SERIAL_TARGETS` in `mainrun.py`. It takes about 35 s.
+- **Weights.** `Scripts/main-run/weights.txt` holds the CPU seconds each unit costs.
+  `Scripts/main-run/measure-weights.sh <log-dir>` regenerates it on a quiet machine: every unit
+  alone in its own process (about 4 minutes, 4 at once), then every bundle whole in one process
+  (about 4 minutes). A unit's weight is its CPU alone less its bundle's median (mostly process
+  start), scaled so a bundle's units add up to the bundle's own CPU. A unit missing from the file
+  (a new suite or test) still runs, at 2 s for a suite and 0.5 s for a test.
+- **What it prints and keeps.** One log and one xUnit file per process
+  (`<log-dir>/<job>.log`, `.xml`); each log ends with `exit <code> wall <s> s cpu: user <s> sys
+  <s>`. `<log-dir>/summary.txt` has every process's exit, wall, CPU and test count, the
+  exactly-once line, and every failed, missing or repeated test by its full name.
+- **Exactly once.** The check (`mainrun.py check`) reads every process's xUnit file and requires
+  each name `swift test list` printed to be reported, run or skipped, exactly once. Gated tests
+  count as reported because they show as skipped, as under `swift test`. Shown failing both ways on
+  2026-12-03: a plan without `MessageSizeBoundaryTests` reported its 5 tests missing, and one with
+  `OwnRatchetTests` in two processes reported its 20 tests repeated; both exited 2.
+
 The main run's time is checked with `Scripts/check-main-run-time.sh <scratch>` after a build: it
 prints the wall time and the 5 slowest suites and exits non-zero over `BUDGET` (default 300 s, the
-original target). Measured 2026-11-30, load under 3, nothing else running: 635 s and 639 s
-(before the split, about 2,200 s). Of that, the ReTiCANodeTests bundle is about 525 s, almost all
-of it the kept world scenarios run one at a time under the world gate (each world suite's time
-includes that wait); ReTiCATransportTests about 80 s; the other bundles about 25 s. The user
-accepted this time (2026-11-30), so the check reports over 300 s until `BUDGET` is set to it.
+original target) or when the run failed. `PARALLEL=1` times `Scripts/main-run/run.sh` instead of a
+plain `swift test` (the log argument is then a directory) and prints the 5 slowest processes.
 
-Both measured runs had the same pre-existing failures as the last unsplit plain runs, none of them
-gated or changed: `RehydrationScaleTests` (three linearity bounds, gap 27),
-`LXMFFallbackPhotoTests` (a 60 s limit, one of its two tests per run), and
+Measured 2026-12-03 at `c946ea3` (`test-speed/integration`: the test-context lookup fix, the
+stamp, unit and world-gating lanes, without the world-stepping change), debug build. The machine
+was never idle: other apps held 2 to 4 cores throughout, so each run's load average is given (1
+minute, before and after), and CPU is user + sys of the whole run.
+
+| Run | Wall | CPU | Load | Failures |
+|---|---|---|---|---|
+| plain `swift test` | 240 s | 279 s | 17 → 13 | 2 `RehydrationScaleTests` bounds |
+| plain `swift test` | 250 s | 282 s | 15 → 17 | the same 2 |
+| runner, 4 processes | 153 s | 442 s | 11 → 19 | `splitTableDumpsAsOneFlatCollection` (below) |
+| runner, 4 processes | 140 s | 404 s | 22 → 15 | `aHeldDelivery…` (load-only) |
+| runner, 6 processes | 117 s | 406 s | 17 → 20 | none |
+| runner, 6 processes | 122 s | 420 s | 48 → 21 | none |
+| runner, 8 processes | 128 s | 454 s | 20 → 36 | `aHeldDelivery…` (load-only) |
+| runner, 8 processes | 128 s | 448 s | 32 → 56 | none |
+| runner, 6, serial `AutoInterfaceDriverLiveTests` | 113 s | 369 s | 14 → 15 | none |
+| the same, through `PARALLEL=1` | 121 s | | 13 → 27 | none |
+
+Six processes was fastest: eight put more processes than this Mac has cores beside the other
+apps, and four leaves the node bundle's halves as the longest lanes. At 6 the longest lane is
+`transferEndToEndThreeMegabytesConfirmWithMonotonicProgress` alone (about 42 s of CPU when the
+machine is quiet, 60 to 70 s in these runs), the world processes about 55 s each, and the
+serial tier about 35 s; that test is the floor for any process count. Under a load of 90 to 186
+(someone else building) the runner took 234 s and two load-sensitive tests failed (below).
+
+The runner's failures match a plain `swift test` apart from load-dependent ones. Every benchmark
+and `ReTiCAWriterRaceTests` passed alone and in the serial tier of every run (load about 17);
+in a plain `swift test` two or three `RehydrationScaleTests` bounds fail in every run, beside the
+rest of the bundle. Seen in the runner only under load, each passing 10 of 10 alone:
 `AutoInterfaceDriverLiveTests.aHeldDeliveryKeepsOnePendingTaskPerSocketAndCoalescesUpToTheLimit`
-(load-only). The second run also failed `PathRequestStampTests.aStampedPathRequestIs64BytesAndValidates`
-once, a stamp search past its 30 s wait.
+(2 of 6 runs before its suite moved to the serial tier), `theNewerListenSurvivesALateOlderOne`
+(once), `LinkPlaneStampedRequestTests.aSearchThatTimesOutFailsTheLinkWithoutSendingARequest`
+(once), and at load 90 and over `cancelPropagationStampsStopsADeliveryStampSearchForTheCopy` (its
+60 s limit) and `PathRequestStampTests.aStampedPathRequestIs64BytesAndValidates`.
+`splitTableDumpsAsOneFlatCollection` fails in 2 of 20 runs alone: it compares the dump of a
+two-key dictionary with a split one, and their order follows the process's hash seed, so it fails
+the same way under a plain `swift test`. No MainSerial issue was recorded in any of the runner's
+2,720 process logs (the self-test's expected one aside); in the whole node bundle in one process
+it was, once (`RelaunchRestoredRouteScenarioTests`, `.tiny`).
+
+Measured 2026-11-30, before the test-context lookup fix and the gating, load under 3: the plain
+main run took 635 s and 639 s (before the split, about 2,200 s), with `RehydrationScaleTests`,
+`LXMFFallbackPhotoTests` (a 60 s limit) and the held-delivery test failing.
 
 ## When to run it
 
@@ -203,6 +282,9 @@ once, a stamp search past its 30 s wait.
 
 ## Comparing a run with the last one
 
+- The main run over processes: compare two `<log-dir>/summary.txt` files. The exactly-once line
+  gives the counts (on 2026-12-03: 3,553 listed, 3,203 passed, 350 skipped); every failure is
+  named there with its process.
 - Each suite's log ends with `exit <code> wall <s> s`, and its `Test run with N tests … passed`
   line. `run.sh` prints both for every suite at the end; compare the test counts and failures
   suite by suite.
