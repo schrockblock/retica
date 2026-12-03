@@ -25,7 +25,11 @@ let package = Package(
         .library(name: "ReTiCARNodeLive", targets: ["ReTiCARNodeLive"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/pointfreeco/swift-composable-architecture", from: "1.15.0"),
+        // 1.26.2 is the first TCA whose manifest requires swift-issue-reporting (from 2.1.0).
+        .package(url: "https://github.com/pointfreeco/swift-composable-architecture", from: "1.26.2"),
+        // Test support only. 2.1.1 caches the "which test am I in?" lookup (#199), but only a
+        // successful one, so the TCA test targets below also link IssueReportingTestSupport.
+        .package(url: "https://github.com/pointfreeco/swift-issue-reporting", from: "2.1.1"),
         .package(path: "../FCB"),
         .package(path: "../MeshtasticKit"),
         .package(path: "../MeshCoreKit"),
@@ -96,6 +100,7 @@ let package = Package(
                 .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
                 .product(name: "FCBComposable", package: "FCB"),
                 .product(name: "CoreBluetoothMock", package: "IOS-CoreBluetooth-Mock"),
+                .product(name: "IssueReportingTestSupport", package: "swift-issue-reporting"),
             ],
             resources: [.process("Vectors/ble_fixtures.json"), .process("Vectors/meshtastic_fixtures.json"), .process("Vectors/meshtastic_our_split.json"), .process("Vectors/meshcore_fixtures.json"), .process("Vectors/meshcore_our_split.json"), .process("Vectors/autointerface_fixtures.json"), .process("Vectors/autointerface_traces.json")]
         ),
@@ -109,6 +114,7 @@ let package = Package(
                 "ReTiCAInterfaces",
                 "ReTiCA",
                 .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
+                .product(name: "IssueReportingTestSupport", package: "swift-issue-reporting"),
             ]
         ),
         .target(
@@ -125,6 +131,7 @@ let package = Package(
             dependencies: [
                 "ReTiCATransport",
                 .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
+                .product(name: "IssueReportingTestSupport", package: "swift-issue-reporting"),
             ],
             resources: [.process("Vectors/transport_fixtures.json"), .process("Vectors/proof_fixtures.json"), .process("Vectors/stamped_announce_packet_fixtures.json"),
                         .process("Vectors/path_request_fixtures.json"), .process("Vectors/destination_stamp_fixtures.json"),
@@ -145,6 +152,7 @@ let package = Package(
             dependencies: [
                 "ReTiCANode",
                 .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
+                .product(name: "IssueReportingTestSupport", package: "swift-issue-reporting"),
             ],
             resources: [.process("Vectors/stamped_announce_packet_fixtures.json"),
                         .process("Vectors/lxmf_sync_state_fixtures.json"),
