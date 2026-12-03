@@ -16,6 +16,10 @@ import Network
 ///
 /// A leg reporting `.waiting` (connection refused, no route: NWConnection would keep retrying)
 /// counts as failed, as `.failed` does, and is cancelled and forgotten at once.
+///
+/// The cost: a winning off-Wi-Fi leg prohibits Wi-Fi, so that connection stays on cellular for
+/// its life, with no return to Wi-Fi until it drops. On a good Wi-Fi network a connect slower than
+/// `fallbackDelay` can start a cellular leg that wins.
 public final class RacingNWDial: @unchecked Sendable {
     /// How long the primary may stay unconnected over Wi-Fi before the off-Wi-Fi leg starts.
     public static let fallbackDelay: Duration = .seconds(2)
@@ -160,6 +164,10 @@ public final class RacingNWDial: @unchecked Sendable {
         for command in commands {
             switch command {
             case .startOffWiFi:
+                // `cancel()` closes the outcome at once but finishes the race in a block queued
+                // after it; a fallback timer or a `.waiting` already queued ahead of that block
+                // still sees the race not done. Build no leg once the outcome is closed.
+                guard isOpen else { continue }
                 startLeg(.offWiFi)
             case let .cancel(leg):
                 connections[leg]?.stateUpdateHandler = nil

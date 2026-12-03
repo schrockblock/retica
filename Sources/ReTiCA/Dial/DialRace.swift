@@ -24,6 +24,8 @@ public struct DialRace: Sendable, Equatable {
         /// The leg connected.
         case ready(DialLeg)
         /// The leg ended before connecting. `overWiFi`: its path used (or may have used) Wi-Fi.
+        /// Meaningful only for `.primary`: the off-Wi-Fi leg's unsatisfied path still lists the
+        /// prohibited Wi-Fi interface, so it reads true there, and nothing reads it.
         case failed(DialLeg, reason: String, overWiFi: Bool)
         /// The fallback delay elapsed. `primaryOverWiFi`: the primary's path uses, or may use, Wi-Fi.
         case fallbackTimerFired(primaryOverWiFi: Bool)

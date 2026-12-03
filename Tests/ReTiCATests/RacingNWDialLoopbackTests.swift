@@ -189,6 +189,48 @@ struct RacingNWDialLoopbackTests {
         live.stop()
     }
 
+    /// `cancel()` made while the fallback timer's block is already queued ahead of `cancel()`'s
+    /// own block builds no off-Wi-Fi leg: the timer block still sees the race not done, but the
+    /// outcome is closed. A block queued from `makeConnection(.primary)` holds the dial's queue
+    /// until the zero-delay timer has queued behind it, then calls `cancel()` from the queue, so
+    /// `cancel()`'s block lands after the timer's. The primary dials a refused port, so its
+    /// `.waiting` (which also starts the off-Wi-Fi leg when it arrives first) cannot end the race
+    /// by winning; the off-Wi-Fi leg would reach a live listener.
+    @Test func cancelWithTheFallbackTimerQueuedBuildsNoOffWiFiLeg() async throws {
+        let refused = try await closedPort()
+        let live = try CountingListener()
+        let livePort = try await live.port()
+        let recorder = Recorder()
+        let queue = DispatchQueue(label: "dial")
+        let box = DialBox()
+        let dial = RacingNWDial(
+            makeConnection: { leg in
+                let connection = recorder.make(leg, port: leg == .primary ? refused : livePort)
+                if leg == .primary {
+                    queue.async {
+                        Thread.sleep(forTimeInterval: 0.1)   // the zero-delay timer queues behind this
+                        box.dial?.cancel()
+                    }
+                }
+                return connection
+            },
+            fallbackAllowed: true,
+            fallbackDelay: .zero,
+            isOverWiFi: { _ in true },
+            queue: queue
+        )
+        box.dial = dial
+        dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed)
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(recorder.made == [.primary])
+        #expect(recorder.won.isEmpty)
+        #expect(recorder.failed.isEmpty)
+        #expect(live.acceptedCount == 0)
+        recorder.cancelWinners()
+        box.dial = nil   // breaks dial -> makeConnection -> box -> dial
+        live.stop()
+    }
+
     /// `cancel()` before the start has run starts nothing at all.
     @Test func cancelRightAfterStartBuildsNoLeg() async throws {
         let live = try CountingListener()
