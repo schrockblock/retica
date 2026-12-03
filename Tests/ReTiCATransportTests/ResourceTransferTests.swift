@@ -1174,6 +1174,16 @@ private func pass(_ seconds: Double, step: Double = 1, _ clock: TestClock<Durati
     }
 }
 
+/// Let `seconds` pass in one step, date and clock together. Only for a span in which no timer is due
+/// before its end: the date moves to the end first, so a timer that fired inside the span would read
+/// the end's date. A timer due exactly at the end fires at the right date, so a test still lands on it.
+/// Each call says which timer is pending and when it is due.
+@MainActor
+private func leap(_ seconds: Double, _ clock: TestClock<Duration>, _ now: LockIsolated<Double>,
+                  _ store: TestStore<ResourceTransfer.State, ResourceTransfer.Action>) async {
+    await pass(seconds, step: seconds, clock, now, store)
+}
+
 /// What a paced transfer did: when each part request went out, and the window after each round.
 private struct PacedRun {
     var requestTimes: [Double] = []
@@ -1345,15 +1355,15 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
 @Test @MainActor func theSendersRttIsTheAdvertisementToTheFirstRequest() async {
     let (store, clock, now) = timedSender(incompressibleData(count: 100), linkRTT: .seconds(8))
     await store.send(.advertise)
-    await pass(40, clock, now, store)
+    await leap(40, clock, now, store)                       // the advertisement's timer is due at 49
     #expect(store.state.status == .advertised)
     await store.send(.received(partRequest(store.state)))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.status == .awaitingProof)
     #expect(store.state.senderRTT == 40)
-    await pass(129.5, clock, now, store)
+    await leap(129.5, clock, now, store)                    // the proof's timer is due at 170
     #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries)
-    await pass(0.5, clock, now, store)
+    await leap(0.5, clock, now, store)                      // lands on it
     #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries - 1)   // at 40 · 3 + 10
     for _ in 0...ResourceTransfer.Const.proofRetries { await store.send(.senderDeadline) }
 }
@@ -1363,15 +1373,15 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
 @Test @MainActor func theSendersRttIsMeasuredFromTheLastReAdvertisement() async {
     let (store, clock, now) = timedSender(incompressibleData(count: 100), linkRTT: .seconds(8))
     await store.send(.advertise)
-    await pass(49, clock, now, store)
+    await leap(49, clock, now, store)                       // lands on the advertisement's timer at 49
     #expect(store.state.advRetriesLeft == ResourceTransfer.Const.maxAdvRetries - 1)
-    await pass(20, clock, now, store)
+    await leap(20, clock, now, store)                       // the re-advertisement's is due at 98
     await store.send(.received(partRequest(store.state)))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.senderRTT == 20)
-    await pass(69.5, clock, now, store)
+    await leap(69.5, clock, now, store)                     // the proof's timer is due at 139
     #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries)
-    await pass(0.5, clock, now, store)
+    await leap(0.5, clock, now, store)                      // lands on it
     #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries - 1)
     for _ in 0...ResourceTransfer.Const.proofRetries { await store.send(.senderDeadline) }
 }
@@ -1381,13 +1391,13 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
 @Test @MainActor func theSendersRttIsNeverBelowTheLinks() async {
     let (store, clock, now) = timedSender(incompressibleData(count: 100), linkRTT: .seconds(8))
     await store.send(.advertise)
-    await pass(1, clock, now, store)
+    await leap(1, clock, now, store)                        // the advertisement's timer is due at 49
     await store.send(.received(partRequest(store.state)))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.senderRTT == 8)
-    await pass(33.5, clock, now, store)
+    await leap(33.5, clock, now, store)                     // the proof's timer is due at 35
     #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries)
-    await pass(0.5, clock, now, store)
+    await leap(0.5, clock, now, store)                      // lands on it
     #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries - 1)
     for _ in 0...ResourceTransfer.Const.proofRetries { await store.send(.senderDeadline) }
 }
@@ -1402,9 +1412,9 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
     await store.send(.received(partRequest(store.state, first: 1)))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.status == .transferring)
-    await pass(173.5, clock, now, store)
+    await leap(173.5, clock, now, store)                    // the next request's timer is due at 174
     #expect(store.state.status == .transferring)
-    await pass(0.5, clock, now, store)
+    await leap(0.5, clock, now, store)                      // lands on it
     #expect(store.state.status == .failed)
 }
 
@@ -1416,7 +1426,7 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
     await store.send(.received(partRequest(store.state)))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.status == .awaitingProof)
-    await pass(13, clock, now, store)                                       // 1 · 3 + 10
+    await leap(13, clock, now, store)                                       // lands on the proof's at 1 · 3 + 10
     #expect(store.state.proofRetriesLeft == ResourceTransfer.Const.proofRetries - 1)
     await store.send(.received(partRequest(store.state, first: 1)))         // the receiver asks again
     await store.skipReceivedActions(strict: false)
@@ -1437,11 +1447,13 @@ private func partRequest(_ s: ResourceTransfer.State, first count: Int? = nil) -
     await store.send(.accept(advertisementPacket(mine)))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.window.window == 4)
-    await pass(20, clock, now, store)
+    await leap(20, clock, now, store)                       // the first wait's timer is due at about 27.5
     await store.send(.received(partPacket(other.parts[0])))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.receivedParts.isEmpty)
-    await pass(10, clock, now, store)
+    // The part re-armed the watchdog past 30. Were it not activity, the timer due at 27.5 would fire
+    // inside this step (at the end's date) and shrink the window all the same.
+    await leap(10, clock, now, store)
     #expect(store.state.window.window == 4, "not re-requested")
     #expect(store.state.retriesLeft == ResourceTransfer.Const.maxRetries)
     for _ in 0...ResourceTransfer.Const.maxRetries { await store.send(.receiverDeadline) }
