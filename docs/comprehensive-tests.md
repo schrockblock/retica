@@ -205,8 +205,10 @@ process uses about one core, which is why this is faster.
 - **The serial tier.** After the lanes end, one process at a time, each alone: the wall-clock
   benchmarks (`RehydrationScaleTests.swift`'s four, `AnnounceScaleTests.swift`'s two,
   `SplitTableTests.swift`'s two timed ones), `AutoInterfaceDriverLiveTests` (its held-delivery
-  test fails under load only), and `ReTiCAWriterRaceTests`. The list is `SERIAL_UNITS` and
-  `SERIAL_TARGETS` in `mainrun.py`. It takes about 35 s.
+  test fails under load only, even beside the rest of its own bundle), the rest of the interfaces
+  bundle in one process (it holds the tests over real sockets, which failed now and then beside
+  busy lanes), and `ReTiCAWriterRaceTests`. The list is `SERIAL_UNITS` and `SERIAL_TARGETS` in
+  `mainrun.py`. It takes about 40 s.
 - **Weights.** `Scripts/main-run/weights.txt` holds the CPU seconds each unit costs.
   `Scripts/main-run/measure-weights.sh <log-dir>` regenerates it on a quiet machine: every unit
   alone in its own process (about 4 minutes, 4 at once), then every bundle whole in one process
@@ -267,6 +269,19 @@ two-key dictionary with a split one, and their order follows the process's hash 
 the same way under a plain `swift test`. No MainSerial issue was recorded in any of the runner's
 2,720 process logs (the self-test's expected one aside); in the whole node bundle in one process
 it was, once (`RelaunchRestoredRouteScenarioTests`, `.tiny`).
+
+A second set of runs the same evening (load 13 to 21 throughout, other apps holding about four
+cores) is why the interfaces bundle is in the serial tier. With it in a lane, one run of one
+failed `TCPListenerLiveTests.restartWithoutStopReportsOldConnectionsClosed` (ten binds refused in
+a row). With the whole bundle in the serial tier in one process,
+`AutoInterfaceDriverLiveTests`' held-delivery test failed in the one run tried, so that suite
+keeps a process of its own. With the tier as it is now, seven runs: six passed (three at 6
+processes, 137 to 140 s; three at 4 processes, 138 to 140 s) and one failed
+`LinkPlaneStampedRequestTests.aSearchWhoseInterfaceDisconnectsIsCancelled` (a 5 s real-time
+wait for an action, 148 s, 6 processes). At this load 4 and 6 processes take the same time, because
+the lane that holds the 3 MB transfer alone (84 to 90 s here) is the longest either way; 6 stays
+the default for the lighter load of the table above. A test that waits on real time can still
+fail in the runner when the machine is busy; none of the benchmarks did.
 
 Measured 2026-11-30, before the test-context lookup fix and the gating, load under 3: the plain
 main run took 635 s and 639 s (before the split, about 2,200 s), with `RehydrationScaleTests`,

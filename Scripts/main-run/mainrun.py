@@ -28,9 +28,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 # The serial tier: units run after the parallel lanes end, one process at a time, each alone.
-# Wall-clock benchmarks (their bounds are on elapsed time, so other work beside them fails them),
-# and a suite whose test fails under load only (overview of 2026-12-02; it failed in 2 of 6
-# parallel runs and in 0 of 10 alone, and costs about 5 s alone, nearly all of it waiting):
+# Wall-clock benchmarks (their bounds are on elapsed time, so other work beside them fails them):
 SERIAL_UNITS = [
     "ReTiCANodeTests.restoringLearnedDestinationsIsLinearInTheTableSize()",
     "ReTiCANodeTests.restoringKnownDestinationsIsLinearInTheTableSize()",
@@ -40,11 +38,17 @@ SERIAL_UNITS = [
     "ReTiCANodeTests.announceScaleAKeyedWriteIntoEachTableStaysFlat()",
     "ReTiCATransportTests.splitTableKeepOldWriteIntoADictionaryCopiesOnePiece()",
     "ReTiCATransportTests.splitTableKeepOldInsertIntoASetOfStringsCopiesOnePiece()",
+    # Its held-delivery test fails under load only, even beside the rest of its own bundle (2 of 6
+    # parallel runs and once in the bundle run whole on 2026-12-03, 0 of 10 alone); about 5 s
+    # alone, nearly all of it waiting.
     "ReTiCAInterfacesTests.AutoInterfaceDriverLiveTests/",
 ]
-# Whole targets in the serial tier: the writer race tests need the cooperative pool to themselves
-# (Package.swift).
-SERIAL_TARGETS = ["ReTiCAWriterRaceTests"]
+# Whole targets in the serial tier, each in one process, as a plain `swift test` runs them (less
+# any of their units named above, which run alone). The interfaces bundle holds the tests over
+# real sockets (`TCPListenerLiveTests`, `theNewerListenSurvivesALateOlderOne`), which failed now
+# and then beside busy lanes (2 of 12 parallel runs on 2026-12-03); the bundle is about 3 s. The
+# writer race tests need the cooperative pool to themselves (Package.swift).
+SERIAL_TARGETS = ["ReTiCAInterfacesTests", "ReTiCAWriterRaceTests"]
 
 # A unit missing from the weights file (a new suite or test) still runs, at this weight in
 # seconds of CPU.
@@ -180,13 +184,14 @@ def plan(list_path, weights_path, tests_dir, processes, plan_dir):
                 rows.append(("lane%d" % (i + 1), job, target, sum(weight(u) for u in members), members))
         n = 0
         for unit in sorted(serial):
-            if units[unit]["target"] in SERIAL_TARGETS:
+            if unit not in SERIAL_UNITS:
                 continue
             n += 1
             rows.append(("serial", "serial%d-%s" % (n, units[unit]["target"]),
                          units[unit]["target"], weight(unit), [unit]))
         for target in SERIAL_TARGETS:
-            members = sorted(u for u in serial if units[u]["target"] == target)
+            members = sorted(u for u in serial
+                             if units[u]["target"] == target and u not in SERIAL_UNITS)
             if members:
                 n += 1
                 rows.append(("serial", "serial%d-%s" % (n, target), target,

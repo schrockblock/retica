@@ -12,8 +12,8 @@
 #      the suites that build worlds (`.worldExclusive`) get processes of their own, apart from
 #      unit tests (a TestStore made before a world can turn its main serial executor off).
 #   3. Runs the lanes at once, then the serial tier alone, one process at a time: the wall-clock
-#      benchmarks, one load-sensitive suite and ReTiCAWriterRaceTests (mainrun.py, SERIAL_UNITS
-#      and SERIAL_TARGETS).
+#      benchmarks, one load-sensitive suite, the rest of the interfaces bundle (its real-socket
+#      tests) and ReTiCAWriterRaceTests (mainrun.py, SERIAL_UNITS and SERIAL_TARGETS).
 #   4. Checks that every test in list.txt was reported, run or skipped, exactly once, and prints
 #      each process's times and every failed test (mainrun.py check) into <log-dir>/summary.txt.
 #   One log and one xUnit file per process, `<log-dir>/<job>.log` and `.xml`; each log ends with
