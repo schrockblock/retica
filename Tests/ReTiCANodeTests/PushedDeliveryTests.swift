@@ -14,10 +14,14 @@ import ComposableArchitecture
 // interface up and the packets are handed over on an interface id that has no slot. The shipped
 // app's own sequence differs: it registers delivery at the first interface-connected event and
 // defers the inbox drain until then (ReTiCAMsgr AppFeature.swift:1343, 1616-1624).
+//
+// The main run keeps `aPushedMessageToAnOldKeyIsShown`, the regression scenario of `1d2ec1b` (pushed
+// packets opened with the whole ratchet ring). The others are no fix's regression scenario and are
+// in the comprehensive run, by the user's decision of 2026-12-03 (docs/comprehensive-tests.md).
 
 @Suite(.worldExclusive(minutes: 20)) @MainActor struct PushedDeliveryTests {
 
-    @Test func aPushedMessageIsShownBeforeTheSocketIsUp() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aPushedMessageIsShownBeforeTheSocketIsUp() async {
         let world = MessagingWorld()
         let net = await world.production(ratchets: true)
         let (alice, bob) = (net.alice, net.bob)
@@ -79,7 +83,7 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    @Test func aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry() async {
         let world = MessagingWorld()
         let net = await world.production(ratchets: true)
         let (alice, bob) = (net.alice, net.bob)
@@ -104,7 +108,7 @@ import ComposableArchitecture
         await world.shutDown()
     }
 
-    @Test func aLongMessageToASleepingPhoneGoesToTheNodeNotThePush() async {
+    @Test(.comprehensive, .tags(.comprehensive)) func aLongMessageToASleepingPhoneGoesToTheNodeNotThePush() async {
         let world = MessagingWorld()
         let net = await world.production(ratchets: true)
         let (alice, bob) = (net.alice, net.bob)

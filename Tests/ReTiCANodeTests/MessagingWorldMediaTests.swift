@@ -8,9 +8,12 @@ import Foundation
 // `MessagingWorld`'s media and their faults, checked on their own, once per interface kind, so a
 // scenario that uses them cannot pass because a medium carried nothing or a fault did nothing.
 // Each test is run on every medium (`Medium.everyKind`).
+//
+// Comprehensive, as a harness self-test that builds a world (docs/comprehensive-tests.md, the user's
+// decision of 2026-12-03): run it with the comprehensive run after any change to `MessagingWorld`.
 
 @MainActor
-@Suite(.worldExclusive) struct MessagingWorldMediaTests {
+@Suite(.comprehensive, .tags(.comprehensive), .worldExclusive) struct MessagingWorldMediaTests {
     /// Virtual seconds a message may take to be confirmed on any medium: one MeshCore exchange is
     /// two 2.5 s fragments each way, and a lost copy is retried after `max(10, 4·500·8/bitrate)` s.
     private static let deliveryWait = 120

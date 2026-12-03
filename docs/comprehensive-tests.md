@@ -3,9 +3,11 @@
 The library's tests run in two tiers.
 
 - **The main run** is a plain `swift test`. It keeps every unit and component test, the harness
-  self-tests, and exactly one scenario per fixed user-visible regression: the scenario that fails
-  with the fix undone (testing philosophy rule 3). Its target was 5 minutes; after the split and
-  gating the slow unit suites below, the user accepted the time it measures (2026-11-30, below).
+  self-tests that build no node, and exactly one scenario per fixed user-visible regression: the
+  scenario that fails with the fix undone (testing philosophy rule 3). Its target was 5 minutes;
+  after the split and gating the slow unit suites below, the user accepted the time it measures
+  (2026-11-30, below). By the user's decision of 2026-12-03 the world tests that are no fix's
+  regression scenario leave it too; "World tests gated by decision" below says which have so far.
 - **The comprehensive run** adds the rest of each regression's family (rule 4): every
   interface-transition permutation, every size edge on every route and recipient state, every
   medium of a scenario after the first, the ladders, and the twins, guards and bounds of each fix.
@@ -70,13 +72,33 @@ keep its serialization some other way.
 
 No other unit suite is gated.
 
-Not gated, and why: the plain integration scenarios that belong to no regression's family
-(`MessagingIntegrationTests`, `AnnounceAndPathIntegrationTests`, `RestartIntegrationTests`,
-`PushedDeliveryTests`, the first case of each other `SendAfterFailureTests` and
-`ProductionTopologyTests` scenario), and the harness self-tests (`WorldExclusiveTests`,
-`MessagingWorldMediaTests`, `InterfaceSwitchingHarnessTests`, and `WorldDeterminismTests` but for its
-two four-run repeats of the sensitive cell, about 60 s each, which are comprehensive). The live tier
-keeps its own gate (`Scripts/run-live-tests.sh`, docs/messaging-scenarios.md).
+## World tests gated by decision
+
+By the user's decision of 2026-12-03, a main-run test that builds a world and is not in the table
+"The one regression scenario per fix in the main run" below moves to the comprehensive run, and so
+do the harness self-tests that build a world with nodes in it. They belong to no regression's
+family and expand none. Each suite here is in `others` in `Scripts/comprehensive/run.sh`.
+
+| Suite | Moved to the comprehensive run | Cases moved | Still in the main run |
+|---|---|---|---|
+| `PushedDeliveryTests` | `aPushedMessageIsShownBeforeTheSocketIsUp`, `aPushedMessageIsNotShownAgainWhenTheSocketDeliversARetry`, `aLongMessageToASleepingPhoneGoesToTheNodeNotThePush` | 3 | `aPushedMessageToAnOldKeyIsShown` (`1d2ec1b`) |
+| `MessagingWorldMediaTests` | the whole suite (harness self-test, 10 tests over the media) | 53 | none |
+| `InterfaceSwitchingHarnessTests` | the whole suite (harness self-test) | 5 | none |
+| `WorldDeterminismTests` | `aStepDoesNotEndWhileAStampSearchRuns` (a world with two messengers and a real stamp search) | 1 | the quiet's two tripwires; its two four-run repeats were already comprehensive |
+
+62 cases in all left the main run; each runs in the comprehensive run, and none was removed. Run
+alone on 2026-12-03 (debug, after the test-context lookup fix, other builds running), the four
+suites took 25 s of CPU in the main run before the move (load average 16 to 20) and 9 s after it
+(load 31), nearly all of it `aPushedMessageToAnOldKeyIsShown`.
+
+Not gated, and why: `WorldExclusiveTests` builds no world (0.2 s), and the two tripwires of
+`WorldDeterminismTests` build an empty `MessagingWorld` only to drive its quiet (about a second);
+they stay as harness self-tests. The plain integration scenarios that belong to no regression's
+family are still in the main run for now (`MessagingIntegrationTests`,
+`AnnounceAndPathIntegrationTests`, `RestartIntegrationTests`, the first case of each other
+`SendAfterFailureTests` and `ProductionTopologyTests` scenario): the same decision moves them, in
+a later step. The live tier keeps its own gate (`Scripts/run-live-tests.sh`,
+docs/messaging-scenarios.md).
 
 ## The one regression scenario per fix in the main run
 
@@ -186,6 +208,10 @@ once, a stamp search past its 30 s wait.
   The case counts reconcile: for each of the 156 world tests before the split, the cases the main
   run ran plus the cases of its `…Family` twin, or of the test itself where it is gated whole,
   equal the cases it had before.
+  The 2026-12-03 gating ("World tests gated by decision") moved cases and removed none:
+  `PushedDeliveryTests` 4 = 1 main + 3 gated, `MessagingWorldMediaTests` 53 = 0 + 53,
+  `InterfaceSwitchingHarnessTests` 5 = 0 + 5, `WorldDeterminismTests` 5 = 2 + 3 (2 of the 3 were
+  gated before).
 
 ## The rule for new tests
 

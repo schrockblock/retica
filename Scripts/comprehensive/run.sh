@@ -37,7 +37,7 @@ others=(
   MessageSizeLadderTests MessageSizeBoundaryPushTests HalfOpenDeliveryLinkScenarioTests
   PropagationSyncLinkTests SendAfterFailureTests AnnounceRateScenarioTests PushedLinkRequestTests
   SilentReceiverMidTransferTests RelaunchRestoredRouteScenarioTests InterfaceTransitionMatrixTests
-  WorldDeterminismTests
+  WorldDeterminismTests PushedDeliveryTests MessagingWorldMediaTests InterfaceSwitchingHarnessTests
 )
 # Slow unit suites in other test bundles, gated by the user's decision of 2026-11-30: `<Bundle>:<Suite>`.
 units=(ReTiCAInterfacesTests:FCBDriverAdapterCBMTests)
