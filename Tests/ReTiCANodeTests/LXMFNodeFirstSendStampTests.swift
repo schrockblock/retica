@@ -17,7 +17,8 @@ import ComposableArchitecture
 
 private let iface = InterfaceID("first-send-iface")
 private let sentAt: TimeInterval = 1700000000.5
-/// MeshChatX's default. A real search stays quick, and random bytes pass only 1 time in 256.
+/// MeshChatX's default. A real search (the one test that runs one) stays quick, and random bytes
+/// pass only 1 time in 256.
 private let cheapCost: Double = 8
 
 /// Counted in a reducer: with exhaustivity off, `store.send` skips actions before a later `receive`
@@ -70,18 +71,17 @@ private struct Transmitted {
 
 private func described(_ outcome: LXMFNode.Action.Delegate) -> String { String(describing: outcome) }
 
-/// High enough that the search is still running when the test cancels it (about 8 minutes on a
-/// Mac, see `maxDeliveryStampCost`), and within the ceiling, so it does start.
+/// The ceiling (`maxDeliveryStampCost`), so a search does start. The tests that use it hold the
+/// search open on a `StampGate`, so it is still running when the test cancels it.
 private let slowCost = LXMFNode.maxDeliveryStampCost
-/// A few seconds of search on a Mac: long enough that a search just started is still running when
-/// the test acts on it, short enough that one the test failed to stop finishes, and shows, within
-/// the test's wait.
+/// A cost within the ceiling, for a test whose searches are held open on a `StampGate`.
 private let quickButNotInstantCost: Double = 14
 
 @MainActor
 private func makeNode(_ identity: Identity, _ clock: TestClock<Duration>,
                       countingPathRequestsIn pathRequests: LockIsolated<Int> = LockIsolated(0),
                       recordingIn transmitted: Transmitted = Transmitted(),
+                      stamps: LXMFStampGenerator? = nil,
                       seed: (inout LXMFNode.State) -> Void = { _ in }) async -> TestStoreOf<LXMFNode> {
     var initial = LXMFNode.State(identity: identity, endpoint: TransportEndpoint.State())
     seed(&initial)
@@ -91,6 +91,7 @@ private func makeNode(_ identity: Identity, _ clock: TestClock<Duration>,
         $0.continuousClock = clock
         $0.date = .constant(Date(timeIntervalSince1970: sentAt))
         $0.uuid = .incrementing
+        if let stamps { $0.lxmfStampGenerator = stamps }
     }
     store.exhaustivity = .off
     await store.send(.endpoint(.transport(.interfaceConnected(iface, .tcp))))
@@ -132,9 +133,11 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
 }
 
 @Suite @MainActor struct LXMFNodeFirstSendStampTests {
+    /// The stamp is the subject here: the live search, at the peer's cost, gives a stamp that
+    /// validates. Every other test in this suite takes a controlled search (ControlledStampGenerators).
     @Test func aFirstSendWaitsForThePeersCostAndCarriesAValidStamp() async throws {
         let me = Identity(), peer = Identity()
-        let store = await makeNode(me, TestClock())
+        let store = await makeNode(me, TestClock(), stamps: .liveValue)
         let m = message(from: me, to: peer)
 
         await store.send(.sendMessage(message: m, fallbackToPropagation: false))
@@ -176,7 +179,7 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
     @Test func severalFirstSendsShareOnePathRequestAndAllGetStamped() async throws {
         let me = Identity(), peer = Identity()
         let requests = LockIsolated(0)
-        let store = await makeNode(me, TestClock(), countingPathRequestsIn: requests)
+        let store = await makeNode(me, TestClock(), countingPathRequestsIn: requests, stamps: .instantDelivery)
         let one = message(from: me, to: peer, "one"), two = message(from: me, to: peer, "two")
 
         await store.send(.sendMessage(message: one, fallbackToPropagation: false))
@@ -193,8 +196,8 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
                 return false
             }, timeout: .seconds(30))
         }
-        #expect(handed.value[one.hash]?.validateStamp(targetCost: cheapCost) == true)
-        #expect(handed.value[two.hash]?.validateStamp(targetCost: cheapCost) == true)
+        #expect(handed.value[one.hash]?.stamp == controlledStamp(one.hash, cost: cheapCost))
+        #expect(handed.value[two.hash]?.stamp == controlledStamp(two.hash, cost: cheapCost))
         #expect(requests.value == 1)
     }
 
@@ -247,7 +250,7 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
     /// Otherwise the message goes out unstamped as soon as the app comes back.
     @Test func timeSpentHeldDoesNotUseUpTheWait() async throws {
         let me = Identity(), peer = Identity(), clock = TestClock()
-        let store = await makeNode(me, clock)
+        let store = await makeNode(me, clock, stamps: .instantDelivery)
         let m = message(from: me, to: peer)
 
         await store.send(.holdOutbound(true))
@@ -262,7 +265,7 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
         await store.send(.holdOutbound(false))
         await store.send(.endpoint(.transport(.received(iface, deliveryAnnounce(of: peer, stampCost: cheapCost)))))
         let handed = try #require(await nextHandedToRouter(store))
-        #expect(handed.validateStamp(targetCost: cheapCost))
+        #expect(handed.stamp == controlledStamp(m.hash, cost: cheapCost))
     }
 
     @Test func cancellingAWaitingSendReportsCancelledAndNeverSendsIt() async {
@@ -297,14 +300,14 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
     /// A cost restored from a previous session needs no path to be known, so nothing waits.
     @Test func aPersistedCostSkipsTheWait() async throws {
         let me = Identity(), peer = Identity()
-        let store = await makeNode(me, TestClock())
+        let store = await makeNode(me, TestClock(), stamps: .instantDelivery)
         let m = message(from: me, to: peer)
         await store.send(.rehydrateLearnedPeers([m.destinationHash: LXMFNode.LearnedPeer(
             displayName: nil, stampCost: cheapCost, supportsCompression: true, learnedAt: Date(timeIntervalSince1970: sentAt))]))
 
         await store.send(.sendMessage(message: m, fallbackToPropagation: false))
         let handed = try #require(await nextHandedToRouter(store))
-        #expect(handed.validateStamp(targetCost: cheapCost))
+        #expect(handed.stamp == controlledStamp(m.hash, cost: cheapCost))
     }
 
     /// The peer's phone is off for longer than the wait. The router then holds the message unstamped,
@@ -314,7 +317,7 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
     @Test func aSendHandedOverAfterTheWaitIsStampedWhenTheCostArrivesLater() async throws {
         let me = Identity(), peer = Identity(), clock = TestClock()
         let transmitted = Transmitted()
-        let store = await makeNode(me, clock, recordingIn: transmitted)
+        let store = await makeNode(me, clock, recordingIn: transmitted, stamps: .instantDelivery)
         let m = message(from: me, to: peer)
 
         await store.send(.sendMessage(message: m, fallbackToPropagation: false))
@@ -335,7 +338,7 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
         for payload in transmitted.opportunistic.value {
             let copy = LXMessage.fromOpportunistic(destinationHash: m.destinationHash, payload: payload)
             #expect(copy?.hash == m.hash)
-            #expect(copy?.validateStamp(targetCost: cheapCost) == true, "every copy on the wire must be stamped")
+            #expect(copy?.stamp == controlledStamp(m.hash, cost: cheapCost), "every copy on the wire must be stamped")
         }
     }
 
@@ -344,7 +347,7 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
     @Test func aLinkSendHandedOverAfterTheWaitIsStampedWhenTheCostArrivesLater() async throws {
         let me = Identity(), peer = Identity(), clock = TestClock()
         let transmitted = Transmitted()
-        let store = await makeNode(me, clock, recordingIn: transmitted)
+        let store = await makeNode(me, clock, recordingIn: transmitted, stamps: .instantDelivery)
         let m = message(from: me, to: peer, "large " + String(repeating: "x", count: 1000))
         #expect(!m.opportunisticFits)
 
@@ -365,7 +368,7 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
         for data in transmitted.overLink.value {
             let copy = LXMessage.unpack(data)
             #expect(copy?.hash == m.hash)
-            #expect(copy?.validateStamp(targetCost: cheapCost) == true, "every copy on the wire must be stamped")
+            #expect(copy?.stamp == controlledStamp(m.hash, cost: cheapCost), "every copy on the wire must be stamped")
         }
     }
 
@@ -373,14 +376,18 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
     @Test func cancellingASendWhileItIsReStampedReportsCancelledOnceAndSendsNothing() async {
         let me = Identity(), peer = Identity(), clock = TestClock()
         let transmitted = Transmitted()
-        let store = await makeNode(me, clock, recordingIn: transmitted)
+        let gate = StampGate()
+        let store = await makeNode(me, clock, recordingIn: transmitted, stamps: .gated(delivery: gate))
         let m = message(from: me, to: peer)
         await store.send(.sendMessage(message: m, fallbackToPropagation: false))
         await waitOutTheCostWait(store, clock)
         await hearAnnounce(store, of: peer, stampCost: slowCost)
         #expect(store.state.inFlightDeliveryStamps == [m.hash], "the copy is back in a stamp search")
+        await gate.waitUntilStarted(m.hash)
 
         await store.send(.cancelOutbound(messageHash: m.hash))
+        await gate.waitUntilCancelled(m.hash)
+        gate.end(m.hash)        // a search the cancel missed would now hand its copy over
         for _ in 0..<(2 * LXMFDelivery.maxAttempts) {
             await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
             await store.skipReceivedActions(strict: false)
@@ -395,14 +402,18 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
     @Test func cancelDeliveryStampsFailsASendWhileItIsReStampedOnce() async {
         let me = Identity(), peer = Identity(), clock = TestClock()
         let transmitted = Transmitted()
-        let store = await makeNode(me, clock, recordingIn: transmitted)
+        let gate = StampGate()
+        let store = await makeNode(me, clock, recordingIn: transmitted, stamps: .gated(delivery: gate))
         let m = message(from: me, to: peer)
         await store.send(.sendMessage(message: m, fallbackToPropagation: false))
         await waitOutTheCostWait(store, clock)
         await hearAnnounce(store, of: peer, stampCost: slowCost)
         #expect(store.state.inFlightDeliveryStamps == [m.hash], "the copy is back in a stamp search")
+        await gate.waitUntilStarted(m.hash)
 
         await store.send(.cancelDeliveryStamps)
+        await gate.waitUntilCancelled(m.hash)
+        gate.end(m.hash)        // a search the cancel missed would now hand its copy over
         for _ in 0..<(2 * LXMFDelivery.maxAttempts) {
             await clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
             await store.skipReceivedActions(strict: false)
@@ -419,7 +430,9 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
     @Test func cancelDeliveryStampsDuringAReStampAlsoStopsASendThatWasWaiting() async throws {
         let me = Identity(), peer = Identity(), clock = TestClock()
         let transmitted = Transmitted()
-        let store = await makeNode(me, clock, recordingIn: transmitted)
+        // Every search is held open until the test ends it, so the cancel certainly comes first.
+        let gate = StampGate()
+        let store = await makeNode(me, clock, recordingIn: transmitted, stamps: .gated(delivery: gate))
         let first = message(from: me, to: peer, "first")
         await store.send(.sendMessage(message: first, fallbackToPropagation: false))
         await waitOutTheCostWait(store, clock)
@@ -428,22 +441,36 @@ private func isHandedOver(_ store: TestStoreOf<LXMFNode>, _ m: LXMessage) async 
         #expect(store.state.waitingForPeerCost[second.destinationHash]?.count == 1)
 
         await hearAnnounce(store, of: peer, stampCost: quickButNotInstantCost)
+        // One search at a time: whichever of the two runs first is held open; the other waits.
+        for _ in 0..<2000 where gate.started.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let running = try #require(gate.started.first, "no search started at the announce")
+        #expect([first.hash, second.hash].contains(running))
         await store.send(.cancelDeliveryStamps)
-        // A search the cancel missed finishes within this, and hands its message over.
-        try await Task.sleep(for: .seconds(20))
+        await gate.waitUntilCancelled(running)
+        // A search the cancel missed, running or still to start, would now hand its message over.
+        gate.end(first.hash)
+        gate.end(second.hash)
+
+        // The positive event after which a missed search would have shown: a send to another peer,
+        // whose cost is known, runs its own search after the cancel and is handed over.
+        let other = Identity()
+        let probe = message(from: me, to: other, "probe")
+        await store.send(.rehydrateLearnedPeers([probe.destinationHash: LXMFNode.LearnedPeer(
+            displayName: nil, stampCost: cheapCost, supportsCompression: true, learnedAt: Date(timeIntervalSince1970: sentAt))]))
+        gate.end(probe.hash)
+        await store.send(.sendMessage(message: probe, fallbackToPropagation: false))
+        let handedProbe = try #require(await nextHandedToRouter(store))
+        #expect(handedProbe.hash == probe.hash)
         await store.skipReceivedActions(strict: false)
 
-        // Under load a search can finish before the cancel; that message is simply sent. What the
-        // cancel caught must be failed once, and nothing may be handed over after it.
         let log = transmitted.handOvers.value
         let cancelAt = try #require(log.firstIndex(of: nil))
-        let handedBefore = Set(log[..<cancelAt].compactMap { $0 })
-        #expect(log[(cancelAt + 1)...].isEmpty, "handed over after the cancel")
-        let caught = [first, second].filter { !handedBefore.contains($0.hash) }
-        // Both searches beat the cancel (heavy load): no race this run, and nothing to check.
-        guard !caught.isEmpty else { return }
-        #expect(transmitted.terminals.value.sorted() == caught.map { described(.deliveryFailed(messageHash: $0.hash)) }.sorted())
-        for m in caught {
+        #expect(log[..<cancelAt].isEmpty, "both searches were held open, so nothing went before the cancel")
+        #expect(Array(log[(cancelAt + 1)...]) == [probe.hash], "handed over after the cancel")
+        #expect(gate.started == [running, probe.hash], "the waiting send's search never started")
+        #expect(transmitted.terminals.value.sorted()
+                == [first, second].map { described(.deliveryFailed(messageHash: $0.hash)) }.sorted())
+        for m in [first, second] {
             #expect(!store.state.router.hasOutboundState(for: m.hash), "a failed message must not be handed over")
         }
     }
@@ -502,7 +529,7 @@ private func hearAnnounce(_ store: TestStoreOf<LXMFNode>, of peer: Identity, sta
     }, timeout: .seconds(5))
 }
 
-/// A real search runs in real time, outside the test clock. Waits for its stamped hand-over, which
+/// The search runs in an effect, outside the test clock. Waits for its stamped hand-over, which
 /// fails the test if it never comes. (Polling `store.state` does not work: the TestStore delivers an
 /// effect's actions while it is awaited.)
 @MainActor
