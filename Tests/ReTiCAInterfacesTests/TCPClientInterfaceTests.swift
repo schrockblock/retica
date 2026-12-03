@@ -37,6 +37,23 @@ private func makeStore(reconnect: Bool = true)
     return (store, first.continuation, sent, clock)
 }
 
+// The live socket says where it came up (`TCPEvent.path`, right after `.connected`); the
+// interface keeps it while the connection lasts and forgets it when the connection ends.
+@Test @MainActor func pathEventRecordsConnectedPath() async {
+    let (store, _, _, _) = makeStore(reconnect: false)
+    let path = TCPPath(interface: "cellular", viaFallback: true)
+
+    await store.send(.connectionEvent(.connected)) { $0.status = .online }
+    await store.send(.connectionEvent(.path(path))) { $0.connectedPath = path }
+    #expect(store.state.connectedPath == path)
+
+    await store.send(.connectionEvent(.disconnected(reason: nil))) {
+        $0.status = .disconnected
+        $0.connectedPath = nil
+    }
+    #expect(store.state.connectedPath == nil)
+}
+
 @Test @MainActor func connectsThenDeframesInboundIntoPacketDelegate() async {
     let (store, events, _, _) = makeStore()
     await store.send(.connect) { $0.status = .connecting }

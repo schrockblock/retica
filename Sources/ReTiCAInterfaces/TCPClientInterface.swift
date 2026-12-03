@@ -41,6 +41,9 @@ public struct TCPClientInterface {
         /// Tags each writer batch. Bumped whenever the writer is reset (entering or leaving
         /// `.online`), so a `.writerFinished` from a superseded writer is ignored.
         var writerGeneration: UInt64
+        /// Where the current connection came up (`TCPEvent.path`); nil when not connected, or
+        /// when the socket does not say.
+        public var connectedPath: TCPPath?
 
         /// What this interface dials, as the `TCPConnectionPool` keys it. Stable for the life of a
         /// socket: a host that changes a node's host or port removes the slot
@@ -57,6 +60,7 @@ public struct TCPClientInterface {
             self.outbox = []
             self.isWriting = false
             self.writerGeneration = 0
+            self.connectedPath = nil
         }
     }
 
@@ -146,10 +150,12 @@ public struct TCPClientInterface {
                 state.isWriting = false
                 return .concatenate(.cancel(id: CancelID.writer), startWriter(&state))
             }
-            /// Leave `.online`: what was queued was for the connection being left; drop it with it.
+            /// Leave `.online`: what was queued was for the connection being left; drop it with it,
+            /// and where it came up.
             func leaveOnline(_ state: inout State, to status: Status) -> Effect<Action> {
                 state.status = status
                 state.outbox = []
+                state.connectedPath = nil
                 return resetWriter(&state)
             }
 
@@ -199,6 +205,10 @@ public struct TCPClientInterface {
                 // last one. Nothing is queued unless this connection replaced one that was online
                 // with no drop between; that is written now, in order.
                 return resetWriter(&state)
+
+            case let .connectionEvent(.path(path)):
+                state.connectedPath = path
+                return .none
 
             case let .connectionEvent(.data(bytes)):
                 let frames = state.deframer.ingest(bytes)
