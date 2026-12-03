@@ -52,6 +52,7 @@ private func node(_ recipient: Recipient, ratchetReceived: Date?,
         $0.transportDate = .constant(now)
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.lxmfStampGenerator = .liveValue      // the pack's encryption to the ratchet is the subject
     }
     store.exhaustivity = .off
     return store

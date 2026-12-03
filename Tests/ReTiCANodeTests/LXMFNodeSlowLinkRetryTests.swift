@@ -223,6 +223,7 @@ private func makePropagatedNode(_ me: Identity, _ clock: TestClock<Duration>, pn
         $0.continuousClock = clock
         $0.date = .constant(Date(timeIntervalSince1970: sentAt))
         $0.uuid = .incrementing
+        $0.lxmfStampGenerator = .instant()      // the retry wait is the subject, not the stamp
     }
     store.exhaustivity = .off
     await store.send(.endpoint(.transport(.interfaceConnected(slowIface, slow202))))

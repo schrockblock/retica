@@ -62,6 +62,7 @@ private func makeNode(_ state: LXMFNode.State, _ clock: TestClock<Duration>,
         $0.continuousClock = clock
         $0.date = .constant(Date(timeIntervalSince1970: sentAt))
         $0.uuid = .incrementing
+        $0.lxmfStampGenerator = .liveValue      // the sends are checked stamped at the announced cost
     }
     store.exhaustivity = .off
     return store

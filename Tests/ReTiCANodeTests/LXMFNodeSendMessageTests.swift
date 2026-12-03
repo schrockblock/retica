@@ -50,6 +50,7 @@ private func makeNode(identity: Identity, seedLearned: Identity?, seedKnownOnly:
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } },
                                          send: { _ in }, close: { })
+        $0.lxmfStampGenerator = .heldDeliveryInstantPack()     // the stamps are incidental here
     }
     store.exhaustivity = .off
     return store

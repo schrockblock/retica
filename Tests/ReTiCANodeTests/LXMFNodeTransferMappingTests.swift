@@ -39,6 +39,7 @@ private func mappingNode(clock: TestClock<Duration> = TestClock(),
         $0.date = .constant(Date(timeIntervalSince1970: 1700000000.5))
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.lxmfStampGenerator = .held       // a search here ends only by its cancel, as one at the ceiling would
     }
     store.exhaustivity = .off
     return store

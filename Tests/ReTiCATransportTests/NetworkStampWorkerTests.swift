@@ -11,45 +11,8 @@ import ComposableArchitecture
 // path-request stamp search at a time, picked the same way.
 
 private let i0 = InterfaceID("i0")
+/// What a finished search returns (`SearchGate`, ControlledStampGenerators.swift).
 private let stamp = Data(repeating: 7, count: 14)
-
-/// Both stamp searches, held open until the test ends one: `finish(material)` makes the search over
-/// `material` return `stamp`. A search returns nil once cancelled. `started` lists the materials in
-/// the order the searches began, `cancelled` the materials of searches that ended by cancellation.
-private final class SearchGate: Sendable {
-    let started = LockIsolated<[Data]>([])
-    let cancelled = LockIsolated<[Data]>([])
-    let finished = LockIsolated<Set<Data>>([])
-
-    func finish(_ material: Data) { finished.withValue { _ = $0.insert(material) } }
-
-    private func hold(_ material: Data) async -> Data? {
-        started.withValue { $0.append(material) }
-        while !Task.isCancelled {
-            if finished.value.contains(material) { return stamp }
-            try? await Task.sleep(for: .milliseconds(2))
-        }
-        cancelled.withValue { $0.append(material) }
-        return nil
-    }
-
-    /// Waits (real time, bounded) until `count` searches have been cancelled.
-    func waitForCancels(_ count: Int) async {
-        for _ in 0..<2500 where cancelled.value.count < count { try? await Task.sleep(for: .milliseconds(2)) }
-    }
-
-    var destination: DestinationStampGenerator {
-        DestinationStampGenerator { material, _ in await self.hold(material).map { ($0, 100) } }
-    }
-    var pathRequest: PathRequestStampGenerator {
-        PathRequestStampGenerator { material, _ in await self.hold(material) }
-    }
-
-    /// Waits (real time, bounded) until `count` searches have started.
-    func waitForStarts(_ count: Int) async {
-        for _ in 0..<2500 where started.value.count < count { try? await Task.sleep(for: .milliseconds(2)) }
-    }
-}
 
 private final class Recorder: Sendable {
     let transmits = LockIsolated<[(InterfaceID, Data)]>([])
@@ -212,11 +175,18 @@ private func queuedAnnounceOrder(_ state: Transport.State) -> [Data] {
         await store.send(.requestPath(destinationHash: x))
         #expect(store.state.stampingDestinations == [b.hash], "not preempted")
         #expect(store.state.queuedPathRequestStamps.map(\.destinationHash) == [x])
-        await gate.waitForStarts(2)        // returns after its bound if no second search starts
+        // The positive event: B's search ends and the worker starts the next one, X's. Had X
+        // preempted B, B's search would have been cancelled and started again before this.
+        gate.finish(material(b))
+        await receiveDestinationEnd(store, b.hash)
+        let tag = try #require(store.state.stampingPathRequests[x], "X's search runs once B's ends")
+        await gate.waitForStarts(2)
+        #expect(gate.started.value == [material(b), x + tag], "B's search was not cancelled and restarted")
+        #expect(gate.cancelled.value.isEmpty)
         await store.send(.cancelNetworkStamps)
+        await store.skipReceivedActions(strict: false)
         store.exhaustivity = .on
         await store.finish()
-        #expect(gate.started.value == [material(b)], "B's search was not cancelled and restarted")
     }
 
     /// A running destination search A is not cancelled for our path request when another
@@ -240,12 +210,19 @@ private func queuedAnnounceOrder(_ state: Transport.State) -> [Data] {
         #expect(store.state.stampingDestinations == [a.hash], "A is not cancelled")
         #expect(store.state.queuedPathRequestStamps.map(\.destinationHash) == [x])
         #expect(store.state.stampingPathRequests.isEmpty)
-        await gate.waitForStarts(2)        // returns after its bound if no second search starts
+        // The positive event: A's search ends and the worker starts the next one, B's path
+        // response (the oldest queue-0 work). Had X preempted A, A's search would have been
+        // cancelled, and X's started, before this.
+        gate.finish(material(a))
+        await receiveDestinationEnd(store, a.hash)
+        await gate.waitForStarts(2)
+        #expect(gate.started.value == [material(a), material(b)], "no other search started")
+        #expect(gate.cancelled.value.isEmpty, "A was not cancelled")
         await store.send(.cancelNetworkStamps)
+        await store.skipReceivedActions(strict: false)
         store.exhaustivity = .on
         await store.finish()
-        #expect(gate.started.value == [material(a)], "no other search started")
-        #expect(gate.cancelled.value == [material(a)], "A was cancelled only by the final cancel")
+        #expect(gate.cancelled.value == [material(b)], "only the final cancel cancelled a search")
     }
 
     /// Within queue 0, arrival order decides between a waiting path response and a queued path

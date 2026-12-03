@@ -60,6 +60,7 @@ private func makeDeliveryStampStore(
         $0.continuousClock = TestClock()
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.lxmfStampGenerator = .liveValue      // the delivery stamp is the subject of this file
     }
     store.exhaustivity = .off
     return store

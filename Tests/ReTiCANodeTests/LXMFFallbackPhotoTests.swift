@@ -32,8 +32,11 @@ private func photo() -> LXMessage {
 /// for it, so every link request fails and the delivery copy parks for a path that never answers —
 /// a recipient that never answers link requests. The propagation node announces a 256 KB limit.
 /// With `pnLinkUp`, a link to the node is already active (the app's sync on connect opened it).
+///
+/// The propagated copy's pack (its stamp search) waits on `propagation`; a found one returns
+/// `packedPhoto`. The stamp is incidental here: these tests are about the copy's fate around it.
 @MainActor
-private func photoNode(stampCost: Double, pnLinkUp: Bool, clock: TestClock<Duration>)
+private func photoNode(stampCost: Double, pnLinkUp: Bool, clock: TestClock<Duration>, propagation: StampGate)
     -> TestStore<LXMFNode.State, LXMFNode.Action> {
     var state = LXMFNode.State(identity: Identity(),
                                endpoint: TCPEndpoint.State(host: "h", port: 4242, reconnectOnDrop: false))
@@ -57,10 +60,14 @@ private func photoNode(stampCost: Double, pnLinkUp: Bool, clock: TestClock<Durat
         $0.date = .constant(Date(timeIntervalSince1970: 1700000000.5))
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.lxmfStampGenerator = .gated(delivery: StampGate(), propagation: propagation, packed: packedPhoto)
     }
     store.exhaustivity = .off
     return store
 }
+
+/// A packed propagation container about the photo's size: far above Link MDU, so it goes as a Resource.
+private let packedPhoto = Data(repeating: 0x50, count: 150_000)
 
 /// Send the photo and let its delivery copy stall until the router asks for the propagated copy:
 /// the first link request fails at once with nothing sent (`.pathStale`, no clock behind it), so it
@@ -116,10 +123,13 @@ private func exhaustTheDeliveryCopy(_ store: TestStore<LXMFNode.State, LXMFNode.
 /// and is accepted. (Also rules out H2 and H3 for this path.)
 @Test(.timeLimit(.minutes(1))) @MainActor func photoFallbackReachesThePropagationNode() async {
     let clock = TestClock()
-    let store = photoNode(stampCost: 4, pnLinkUp: true, clock: clock)
+    let propagation = StampGate()
+    let store = photoNode(stampCost: 4, pnLinkUp: true, clock: clock, propagation: propagation)
     let m = photo()
+    propagation.end(m.hash)                     // the pack finds its stamp as soon as it starts
     await sendAndStall(store, clock, m)
     await receiveTheHandOver(store, m)
+    #expect(propagation.cost(of: m.hash) == 4, "packed at the node's advertised cost")
     #expect(store.state.router.pendingDeliveries[.propagated(m.hash)] != nil)
     #expect(store.state.router.linkResourceInFlight[pnLink] != nil)        // a Resource on the node's link
     await exhaustTheDeliveryCopy(store, clock, m)
@@ -170,26 +180,30 @@ private func exhaustTheDeliveryCopy(_ store: TestStore<LXMFNode.State, LXMFNode.
 /// H1, the bug: the app sends `.setPropagationNode` with the node already set on every
 /// `interfaceConnected`. Arriving while the fallback's stamp is searched, it cancelled the search
 /// and abandoned the copy, so the delivery copy's give-up reported `deliveryFailed` and nothing
-/// ever reached the node. Re-applying the same node must change nothing. At cost 20 the search
-/// cannot finish during the test, so it is deterministically in flight; its hand-over is then
-/// played by sending the `.router(.sendViaPropagation)` it would deliver.
+/// ever reached the node. Re-applying the same node must change nothing. The search is held open
+/// on a `StampGate`, so it is deterministically in flight; its hand-over is then played by sending
+/// the `.router(.sendViaPropagation)` it would deliver.
 @Test(.timeLimit(.minutes(1))) @MainActor func photoFallbackSurvivesReapplyingTheSameNodeDuringItsStampSearch() async {
     let clock = TestClock()
-    let store = photoNode(stampCost: LXMFPropagation.maxPropagationStampCost, pnLinkUp: true, clock: clock)
+    let propagation = StampGate()
+    let store = photoNode(stampCost: LXMFPropagation.maxPropagationStampCost, pnLinkUp: true, clock: clock,
+                          propagation: propagation)
     let m = photo()
     await sendAndStall(store, clock, m)
     #expect(store.state.router.pendingPropagatedCopies == [m.hash])        // its stamp is being searched
+    await propagation.waitUntilStarted(m.hash)
     await store.skipReceivedActions(strict: false)
     store.exhaustivity = .on
     await store.send(.setPropagationNode(destinationHash: pn))              // the same node: a no-op
     await store.send(probe)                                                  // an abandon fails here
     store.exhaustivity = .off
+    #expect(propagation.cancelled.isEmpty, "re-applying the same node cancelled the search")
     #expect(store.state.router.pendingPropagatedCopies == [m.hash])
     await exhaustTheDeliveryCopy(store, clock, m)
-    await store.send(.router(.sendViaPropagation(message: m,
-                                                 propagationPacked: Data(repeating: 0x50, count: 150_000))))
+    await store.send(.router(.sendViaPropagation(message: m, propagationPacked: packedPhoto)))
     #expect(store.state.router.linkResourceInFlight[pnLink] != nil)
     await store.send(.router(.resourceDeliveredOnLink(linkID: pnLink)))
     await store.receive(.delegate(.propagationAccepted(messageHash: m.hash)))
-    await store.send(.cancelPropagationStamps)                              // stop the real search
+    await store.send(.cancelPropagationStamps)                              // end the held search
+    await propagation.waitUntilCancelled(m.hash)
 }

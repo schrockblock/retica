@@ -268,9 +268,12 @@ private func cachedPeer(_ dest: Data, announce: PNAnnounce = pnAnnounce(), handl
 @MainActor @Test func syncTickOpensOneLinkAfterKeyReady() async {
     let h = Harness()
     let searches = LockIsolated(0)
+    let searchedIDs = LockIsolated<[Data]>([])
+    // The key is the subject: the live search, at the peer's cost of 2 (a few rounds).
     let store = await makeStore(nodeState(Identity()), h, peeringKey: { id, cost in
         searches.withValue { $0 += 1 }
-        return await LXStamper.generatePeeringKey(peeringId: id, targetCost: cost)
+        searchedIDs.withValue { $0.append(id) }
+        return await LXMFStampGenerator.liveValue.peeringKey(id, cost)
     })
     let peer = Identity(), dest = propagationHash(peer)
     await hear(store, h, peer)
@@ -285,8 +288,10 @@ private func cachedPeer(_ dest: Data, announce: PNAnnounce = pnAnnounce(), handl
     let p = store.state.peering.peers[dest]
     #expect(p?.peeringKey != nil)
     #expect((p?.peeringKeyValue ?? 0) >= 2)
-    // The key is over the peer's identity hash followed by ours.
+    // The key is over the peer's identity hash followed by ours. At cost 2 a key over any other id
+    // validates one time in four, so the id the search was asked for is checked as well.
     let ours = store.state.client.identity
+    #expect(searchedIDs.value == [peer.hash + ours.hash])
     #expect(LXStamper.validatePeeringKey(peeringId: peer.hash + ours.hash, peeringKey: p?.peeringKey ?? Data(),
                                          targetCost: 2))
 
@@ -833,15 +838,15 @@ private func peerWithOfferOut(_ h: Harness, unhandled: [UInt8] = [2]) async -> (
         await send(store, .peerSyncTick)
     }
     #expect(store.state.peering.peers[other]?.lastSyncAttempt != nil, "the other peer was picked")
-    for _ in 0..<50 where searches.value.count < 1 { try? await Task.sleep(for: .milliseconds(5)) }
-    try? await Task.sleep(for: .milliseconds(50))
-    #expect(searches.value.count == 1, "no second search while one runs")
     #expect(store.state.peering.peers[other]?.state == .idle)
     #expect(store.state.peering.peers[other]?.nextSyncAttempt == PNPeerTable.never, "deferred, not backed off")
 
+    // The positive event: the first search ends and its key is taken. A second search started by
+    // any of the ticks above began before this, and released too, so it would be counted here.
     released.setValue(true)
     await store.receive(\.peeringKeyReady, timeout: .seconds(10))
     await store.skipReceivedActions(strict: false)
+    #expect(searches.value.count == 1, "no second search while one runs")
     #expect(store.state.peering.peers[first]?.peeringKey != nil)
     for i in 21...60 where searches.value.count < 2 {
         h.now.setValue(t0 + Double(i))

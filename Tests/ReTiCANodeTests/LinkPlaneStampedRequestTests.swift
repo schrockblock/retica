@@ -186,6 +186,7 @@ private struct FoundKeyCountingEndpoint: Reducer {
             $0.uuid = .incrementing
             $0.continuousClock = TestClock()
             $0.date = .constant(Date(timeIntervalSince1970: 0))
+            $0.pathRequestStampGenerator = .neverFinds     // the stop's cancel is the subject
         }
         stopping.exhaustivity = .off
         // A search needs an interface to send on.

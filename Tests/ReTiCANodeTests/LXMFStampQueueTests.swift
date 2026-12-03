@@ -8,8 +8,13 @@ import ComposableArchitecture
 
 // One LXMF stamp search at a time, oldest first (reference `process_deferred_stamps` under
 // `stamp_gen_lock`, LXMRouter.py:2944-3033, LXMF 1.3.0). Every search here is held open by a
-// `StampGate` until the test ends it, so the order searches start and end in is the test's choice,
-// never a real search's luck.
+// `StampGate` (ControlledStampGenerators.swift) until the test ends it, so the order searches start
+// and end in is the test's choice, never a real search's luck.
+//
+// Absences ("its search never started", "handed over once") are proven by a probe, never by a
+// sleep: a probe send queued after the moment of interest runs its own search and is handed over,
+// and the queue is one search at a time, oldest first, so anything that wrongly sat ahead of it has
+// started, and (pre-ended) been handed over, by then.
 
 private let sentAt: TimeInterval = 1_700_000_000.5
 private let propagationNodeHash = Data(repeating: 0xC0, count: 16)
@@ -20,52 +25,6 @@ private let costlyPeer = Data(repeating: 0xD1, count: 16)
 private let freePeer = Data(repeating: 0xD2, count: 16)
 /// A peer that gave us a ticket (and advertised a cost).
 private let ticketPeer = Data(repeating: 0xD3, count: 16)
-
-/// Holds each search open until `end(_:found:)` names it. Keyed by the message hash.
-private final class StampGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var startedKeys: [Data] = []
-    private var waiters: [Data: CheckedContinuation<Bool, Never>] = [:]
-    private var ended: [Data: Bool] = [:]
-    private var costs: [Data: Double] = [:]
-
-    /// True when the test ended the search with a stamp; false when it ended it with none, or the
-    /// search was cancelled. `cost` is recorded for `cost(of:)`.
-    func search(_ key: Data, cost: Double = 0) async -> Bool {
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-                lock.withLock {
-                    startedKeys.append(key)
-                    costs[key] = cost
-                    if let found = ended[key] { c.resume(returning: found); return }
-                    if Task.isCancelled { c.resume(returning: false); return }
-                    waiters[key] = c
-                }
-            }
-        } onCancel: {
-            lock.withLock { waiters.removeValue(forKey: key)?.resume(returning: false) }
-        }
-    }
-
-    /// End `key`'s search, now or (if it has not started) the moment it starts.
-    func end(_ key: Data, found: Bool = true) {
-        lock.withLock {
-            ended[key] = found
-            waiters.removeValue(forKey: key)?.resume(returning: found)
-        }
-    }
-
-    var started: [Data] { lock.withLock { startedKeys } }
-    func cost(of key: Data) -> Double? { lock.withLock { costs[key] } }
-
-    func waitUntilStarted(_ key: Data) async {
-        for _ in 0..<2000 {
-            if started.contains(key) { return }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        Issue.record("search for \(key.prefix(4).map { String(format: "%02x", $0) }.joined()) never started")
-    }
-}
 
 private struct Recorded: Equatable {
     let hash: Data
@@ -135,13 +94,7 @@ private func makeNode(_ recorder: RecordingNode, delivery: StampGate, propagatio
         $0.continuousClock = TestClock()
         $0.uuid = .incrementing
         $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
-        $0.lxmfStampGenerator = LXMFStampGenerator(
-            deliveryStamp: { messageID, _ in
-                await delivery.search(messageID) ? Data(repeating: 0x5A, count: LXStamper.stampSize) : nil
-            },
-            propagationPack: { message, _, _, _, cost in
-                await propagation.search(message.hash, cost: cost) ? Data("packed".utf8) : nil
-            })
+        $0.lxmfStampGenerator = .gated(delivery: delivery, propagation: propagation)
     }
     store.exhaustivity = .off
     return store
@@ -184,6 +137,36 @@ private func waitForHandOver(_ store: TestStoreOf<RecordingNode>, _ recorder: Re
     Issue.record("never handed over")
 }
 
+/// The positive event that replaces a wait for an absence on the delivery queue: a probe send to
+/// `costlyPeer`, made now, is queued behind everything sent before it, and its search (ended in
+/// advance) runs and hands it over. Returns its hash.
+@MainActor
+private func probeTheDeliveryQueue(_ store: TestStoreOf<RecordingNode>, _ recorder: RecordingNode,
+                                   _ delivery: StampGate, me: Identity) async -> Data {
+    let probe = message(from: me, to: costlyPeer, "probe")
+    delivery.end(probe.hash)
+    await send(store, probe)
+    await waitForHandOver(store, recorder, probe.hash)
+    return probe.hash
+}
+
+/// The same for explicit propagated sends: a probe `.sendViaPropagation`, made now, runs its pack
+/// (ended as soon as it is queued) and is handed over for propagation. Returns its hash.
+@MainActor
+private func probeThePropagationQueue(_ store: TestStoreOf<RecordingNode>, _ recorder: RecordingNode,
+                                      _ propagation: StampGate) async -> Data? {
+    let content = Data("probe".utf8)
+    await store.send(.sendViaPropagation(destinationHash: propagationRecipient, title: Data(), content: content))
+    let jobs = [store.state.runningStampJob].compactMap { $0 } + store.state.stampQueue
+    guard let probe = jobs.first(where: { $0.message.content == content })?.message.hash else {
+        Issue.record("the probe is not queued")
+        return nil
+    }
+    propagation.end(probe)
+    await waitForPropagatedHandOver(store, recorder, probe)
+    return probe
+}
+
 @Suite(.timeLimit(.minutes(1))) @MainActor struct LXMFStampQueueTests {
     /// Review Focus 4: three sends, their searches ended newest first, still reach the router in
     /// send order, and only one search runs at a time.
@@ -199,7 +182,6 @@ private func waitForHandOver(_ store: TestStoreOf<RecordingNode>, _ recorder: Re
 
         delivery.end(c.hash)
         delivery.end(b.hash)
-        try? await Task.sleep(for: .milliseconds(100))
         await store.skipReceivedActions(strict: false)
         #expect(recorder.handOvers.value.isEmpty, "nothing reaches the router before the oldest search ends")
         #expect(delivery.started == [a.hash], "one search at a time")
@@ -209,6 +191,9 @@ private func waitForHandOver(_ store: TestStoreOf<RecordingNode>, _ recorder: Re
         await waitForHandOver(store, recorder, c.hash)
         #expect(recorder.handOvers.value == [a.hash, b.hash, c.hash])
         #expect(delivery.started == [a.hash, b.hash, c.hash])
+        // Over the whole run, not a window: b's and c's searches (ended before they began) started
+        // only once a's had returned, so neither could reach the router before a did.
+        #expect(delivery.maxOpen == 1, "one search at a time")
         #expect(store.state.runningStampJob == nil && store.state.stampQueue.isEmpty)
     }
 
@@ -272,13 +257,12 @@ private func waitForHandOver(_ store: TestStoreOf<RecordingNode>, _ recorder: Re
 
         await store.send(.cancelDeliveryStamps)
         await store.send(.cancelDeliveryStamps)       // nothing left to fail
-        delivery.end(b.hash)
-        try? await Task.sleep(for: .milliseconds(100))
-        await store.skipReceivedActions(strict: false)
+        delivery.end(b.hash)                          // were its search to start, it would hand over
+        let probe = await probeTheDeliveryQueue(store, recorder, delivery, me: me)
         #expect(recorder.failures.value.sorted { $0.lexicographicallyPrecedes($1) }
                 == [a.hash, b.hash].sorted { $0.lexicographicallyPrecedes($1) })
-        #expect(delivery.started == [a.hash])
-        #expect(recorder.handOvers.value.isEmpty)
+        #expect(delivery.started == [a.hash, probe], "b's search never started")
+        #expect(recorder.handOvers.value == [probe])
         #expect(store.state.runningStampJob == nil && store.state.stampQueue.isEmpty)
     }
 
@@ -341,12 +325,11 @@ private func waitForHandOver(_ store: TestStoreOf<RecordingNode>, _ recorder: Re
 
         await store.send(.cancelPropagationStamps)
         await store.send(.cancelPropagationStamps)       // nothing left to fail
-        propagation.end(queued)
-        try? await Task.sleep(for: .milliseconds(100))
-        await store.skipReceivedActions(strict: false)
+        propagation.end(queued)                          // were its pack to start, it would hand over
+        let probe = await probeThePropagationQueue(store, recorder, propagation)
         #expect(Set(recorder.failures.value) == [running, queued] && recorder.failures.value.count == 2)
-        #expect(propagation.started == [running])
-        #expect(recorder.propagatedHandOvers.value.isEmpty)
+        #expect(propagation.started == [running] + [probe].compactMap { $0 }, "the queued pack never started")
+        #expect(recorder.propagatedHandOvers.value == [probe].compactMap { $0 })
         #expect(store.state.runningStampJob == nil && store.state.stampQueue.isEmpty)
         #expect(store.state.preparingPhases.isEmpty)
     }
@@ -407,10 +390,9 @@ private func waitForHandOver(_ store: TestStoreOf<RecordingNode>, _ recorder: Re
         delivery.end(m.hash)
         delivery.end(later.hash)
         await waitForHandOver(store, recorder, later.hash)
-        try? await Task.sleep(for: .milliseconds(100))
-        await store.skipReceivedActions(strict: false)
-        #expect(delivery.started == [m.hash, later.hash])
-        #expect(recorder.handOvers.value == [m.hash, later.hash])
+        let probe = await probeTheDeliveryQueue(store, recorder, delivery, me: me)
+        #expect(delivery.started == [m.hash, later.hash, probe])
+        #expect(recorder.handOvers.value == [m.hash, later.hash, probe])
         #expect(recorder.phases(of: m.hash) == [.stamping, .handedOver])
         #expect(recorder.phases(of: later.hash) == [.queued, .stamping, .handedOver])
     }
@@ -433,12 +415,11 @@ private func waitForHandOver(_ store: TestStoreOf<RecordingNode>, _ recorder: Re
         propagation.end(explicit)
         delivery.end(d.hash)
         await waitForHandOver(store, recorder, d.hash)
-        try? await Task.sleep(for: .milliseconds(100))
-        await store.skipReceivedActions(strict: false)
+        let probe = await probeThePropagationQueue(store, recorder, propagation)
         #expect(recorder.cancellations.value == [explicit])
         #expect(recorder.failures.value.isEmpty)
-        #expect(propagation.started.isEmpty, "its search never started")
-        #expect(recorder.propagatedHandOvers.value.isEmpty)
+        #expect(propagation.started == [probe].compactMap { $0 }, "its search never started")
+        #expect(recorder.propagatedHandOvers.value == [probe].compactMap { $0 })
         #expect(store.state.preparingPhases.isEmpty)
     }
 
@@ -549,10 +530,9 @@ private func waitForPropagatedHandOver(_ store: TestStoreOf<RecordingNode>, _ re
         delivery.end(queued.hash)       // were its search to start after all, it would hand over again
         delivery.end(held.hash)
         await waitForHandOver(store, recorder, held.hash)
-        try? await Task.sleep(for: .milliseconds(100))
-        await store.skipReceivedActions(strict: false)
-        #expect(delivery.started == [held.hash], "the queued send's search never started")
-        #expect(recorder.handOvers.value == [queued.hash, held.hash])
+        let probe = await probeTheDeliveryQueue(store, recorder, delivery, me: me)
+        #expect(delivery.started == [held.hash, probe], "the queued send's search never started")
+        #expect(recorder.handOvers.value == [queued.hash, held.hash, probe])
         #expect(recorder.failures.value.isEmpty && recorder.cancellations.value.isEmpty)
     }
 
@@ -578,9 +558,8 @@ private func waitForPropagatedHandOver(_ store: TestStoreOf<RecordingNode>, _ re
         delivery.end(running.hash)      // a search still running would now hand over a second copy
         delivery.end(next.hash)
         await waitForHandOver(store, recorder, next.hash)
-        try? await Task.sleep(for: .milliseconds(100))
-        await store.skipReceivedActions(strict: false)
-        #expect(recorder.handOvers.value == [running.hash, next.hash])
+        let probe = await probeTheDeliveryQueue(store, recorder, delivery, me: me)
+        #expect(recorder.handOvers.value == [running.hash, next.hash, probe])
         #expect(recorder.failures.value.isEmpty && recorder.cancellations.value.isEmpty)
     }
 
@@ -597,10 +576,9 @@ private func waitForPropagatedHandOver(_ store: TestStoreOf<RecordingNode>, _ re
                                                             expires: Date(timeIntervalSince1970: sentAt + 86_400))],
             inbound: [:], lastDeliveries: [:]))
         await store.skipReceivedActions(strict: false)
-        delivery.end(running.hash)
-        try? await Task.sleep(for: .milliseconds(100))
-        await store.skipReceivedActions(strict: false)
-        #expect(recorder.handedOverMessages.value.map(\.hash) == [running.hash])
+        delivery.end(running.hash)      // a search still running would now hand over a second copy
+        let probe = await probeTheDeliveryQueue(store, recorder, delivery, me: me)
+        #expect(recorder.handedOverMessages.value.map(\.hash) == [running.hash, probe])
         #expect(recorder.handedOverMessages.value.first?.stamp == ticketStamp(running))
         #expect(store.state.runningStampJob == nil)
     }

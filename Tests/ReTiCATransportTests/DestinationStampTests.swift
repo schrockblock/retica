@@ -30,10 +30,7 @@ private final class Recorder: Sendable {
 
 /// A stamp search that never finds anything: it returns only when cancelled, so a test can hold a
 /// search open for as long as it likes, with no race against a real search.
-private let neverFinds = DestinationStampGenerator { _, _ in
-    try? await Task.sleep(for: .seconds(86_400))
-    return nil
-}
+private var neverFinds: DestinationStampGenerator { SearchGate().destination }
 
 @MainActor
 private func makeStore(_ initial: Transport.State = Transport.State(),
@@ -158,10 +155,10 @@ private struct Fixtures: Decodable {
         #expect(unstamped.payload.count == 148 + appData.count, "no extension")
         #expect(offStore.state.stampingDestinations.isEmpty)
 
-        // On.
+        // On. The stamp is the subject: the live search, at value 8.
         let dest = newDestination()
         let recorder = Recorder()
-        let store = makeStore(stamping(value: 8), recorder: recorder)
+        let store = makeStore(stamping(value: 8), recorder: recorder, generator: .liveValue)
         await store.send(.interfaceConnected(i0))
         await store.send(.registerLocalDestination(dest, linkCost: 3.25))
         await store.send(.announce(destinationHash: dest.hash, appData: appData))
@@ -272,7 +269,12 @@ private struct Fixtures: Decodable {
     @Test func theStampIsMinedOncePerDestination() async throws {
         let dest = newDestination()
         let recorder = Recorder()
-        let store = makeStore(stamping(value: 8), recorder: recorder)
+        // The search ends at once with a stamp mined here; the second announce re-checks it, so it
+        // must be valid at the value.
+        let mined = try await validStamp(dest, value: 8)
+        let searches = LockIsolated<[Data]>([])
+        let store = makeStore(stamping(value: 8), recorder: recorder,
+                              generator: .mined([material(dest): mined], searches: searches))
         await store.send(.interfaceConnected(i0))
         await store.send(.registerLocalDestination(dest))
         await store.send(.announce(destinationHash: dest.hash, appData: nil))
@@ -280,8 +282,9 @@ private struct Fixtures: Decodable {
         await store.send(.announce(destinationHash: dest.hash, appData: nil))
         #expect(recorder.announces.count == 2, "the second announce goes out at once")
         #expect(recorder.searchesEnded.value == 1)
+        #expect(searches.value == [material(dest)], "one search")
         let stamps = recorder.announces.map { Data($0.1.payload.suffix(18).dropFirst(2).prefix(14)) }
-        #expect(stamps[0] == stamps[1])
+        #expect(stamps == [mined, mined])
         await store.skipReceivedActions(strict: false)
         store.exhaustivity = .on
         await store.finish()
@@ -289,8 +292,9 @@ private struct Fixtures: Decodable {
 
     @Test func aStampIsReportedForTheHostToPersist() async throws {
         let dest = newDestination()
+        let mined = try await validStamp(dest, value: 8)
         let recorder = Recorder()
-        let store = makeStore(stamping(value: 8), recorder: recorder)
+        let store = makeStore(stamping(value: 8), recorder: recorder, generator: .mined([material(dest): mined]))
         await store.send(.interfaceConnected(i0))
         await store.send(.registerLocalDestination(dest))
         await store.send(.announce(destinationHash: dest.hash, appData: nil))
@@ -298,7 +302,7 @@ private struct Fixtures: Decodable {
         let reported = try #require(recorder.generated.value.first)
         #expect(recorder.generated.value.count == 1)
         #expect(reported.0 == dest.hash)
-        #expect(reported.1.count == 14)
+        #expect(reported.1 == mined, "the stamp the search found")
         #expect(NetworkStamp.isValid(stamp: reported.1, cost: 8, material: material(dest)))
         #expect(reported.2 == NetworkStamp.value(stamp: reported.1, material: material(dest)))
         #expect(store.state.destinationStamps[dest.hash] == reported.1)
@@ -357,7 +361,7 @@ private struct Fixtures: Decodable {
     @Test func announcesWaitForTheStampAndAllGoOutWhenItIsReady() async throws {
         let dest = newDestination()
         let recorder = Recorder()
-        let store = makeStore(stamping(value: 100), recorder: recorder)   // the real search cannot finish
+        let store = makeStore(stamping(value: 100), recorder: recorder, generator: neverFinds)
         await store.send(.interfaceConnected(i0))
         await store.send(.interfaceConnected(i1))
         await store.send(.registerLocalDestination(dest))
@@ -367,7 +371,7 @@ private struct Fixtures: Decodable {
         #expect(store.state.stampingDestinations == [dest.hash])
         #expect(store.state.pendingStampedAnnounces.count == 2)
 
-        // The search's report, as its effect sends it (a value-100 stamp cannot be mined here).
+        // The search's report, as its effect sends it (the held search never finds one).
         let stamp = Data(repeating: 7, count: 14)
         await store.send(.destinationStampSearchEnded(destinationHash: dest.hash, stamp: stamp, value: 100))
         let sent = recorder.announces
@@ -517,7 +521,7 @@ private struct Fixtures: Decodable {
     @Test func aPathRequestDuringTheSearchIsAnsweredWhenTheStampIsReady() async throws {
         let dest = newDestination()
         let recorder = Recorder()
-        let store = makeStore(stamping(value: 100), recorder: recorder)
+        let store = makeStore(stamping(value: 100), recorder: recorder, generator: neverFinds)
         await store.send(.interfaceConnected(i0))
         await store.send(.interfaceConnected(InterfaceID("in")))
         await store.send(.registerLocalDestination(dest, linkCost: 3.25))
@@ -570,7 +574,7 @@ private struct Fixtures: Decodable {
     @Test func aCancelledSearchDropsWhatWaitedAndTheNextAnnounceSearchesAgain() async throws {
         let dest = newDestination()
         let recorder = Recorder()
-        let store = makeStore(stamping(value: 100), recorder: recorder)
+        let store = makeStore(stamping(value: 100), recorder: recorder, generator: neverFinds)
         await store.send(.interfaceConnected(i0))
         await store.send(.registerLocalDestination(dest))
         await store.send(.announce(destinationHash: dest.hash, appData: nil))
@@ -580,7 +584,7 @@ private struct Fixtures: Decodable {
         #expect(store.state.stampingDestinations.isEmpty)
         #expect(store.state.pendingStampedAnnounces.isEmpty)
         store.exhaustivity = .on
-        await store.finish()     // a search still running at 100 would outlive `finish`
+        await store.finish()     // a search still running (it never finds) would outlive `finish`
         store.exhaustivity = .off
         #expect(recorder.transmits.value.isEmpty)
 
