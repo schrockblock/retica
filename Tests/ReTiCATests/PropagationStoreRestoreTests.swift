@@ -213,6 +213,110 @@ private func workblocks(_ body: () -> Void) -> Int {
     #expect(store.transientIds == rows[2...].map(\.transientId))
 }
 
+/// 200 entries of five sizes, handed over in an order that is not their age order, four to each
+/// received time (of those, the one handed over first is the older). Returns them oldest first.
+private func agedEntries() -> (rows: [PropagationStore.Entry], oldestFirst: [PropagationStore.Entry]) {
+    let count = 200
+    let times = (0..<count).map { Double((($0 * 37) % count) / 4) }       // 37 and 200 share no factor
+    let rows = (0..<count).map { i -> PropagationStore.Entry in
+        var bytes = Data(repeating: 0xE1, count: 100 + (i % 5) * 20)
+        withUnsafeBytes(of: UInt32(i).bigEndian) { bytes.replaceSubrange(16..<20, with: $0) }
+        return PropagationStore.admit(lxmfData: bytes, receivedAt: day0.addingTimeInterval(times[i]),
+                                      targetStampCost: 0)!
+    }
+    let order = (0..<count).sorted { times[$0] != times[$1] ? times[$0] < times[$1] : $0 < $1 }
+    return (rows, order.map { rows[$0] })
+}
+
+/// However many entries have to go, they go oldest first (received time, then the order the store
+/// took them in), no more of them than it takes to be at the limit, and the rest stay. The counts are
+/// either side of 32, the number of oldest entries the store picks out before it sorts the rest.
+@Test(arguments: [0, 1, 2, 5, 31, 32, 33, 34, 100, 199, 200])
+func anEvictionOfAnySizeTakesTheOldestFirst(count: Int) async {
+    let (rows, oldestFirst) = agedEntries()
+    let total = rows.reduce(0) { $0 + $1.lxmfData.count }
+    let leaving = oldestFirst.prefix(count)
+    let limit = total - leaving.reduce(0) { $0 + $1.lxmfData.count }
+
+    // At exactly the limit after `count` evictions: the store may be AT its limit, so no more go.
+    var store = PropagationStore(storageLimitBytes: limit, targetStampCost: 0)
+    #expect(store.restore(.init(rows)) == leaving.map(\.transientId))
+    #expect(store.transientIds == oldestFirst.dropFirst(count).map(\.transientId))
+    #expect(store.sizeBytes == limit)
+
+    // One byte less room: one more entry goes, the next oldest.
+    guard count < rows.count else { return }
+    var tighter = PropagationStore(storageLimitBytes: limit - 1, targetStampCost: 0)
+    #expect(tighter.restore(.init(rows)) == oldestFirst.prefix(count + 1).map(\.transientId))
+    #expect(tighter.transientIds == oldestFirst.dropFirst(count + 1).map(\.transientId))
+}
+
+/// The same through `ingest`: a container that takes a full store over its limit pushes out the
+/// oldest entries, 40 of them here, and what it reports evicted is what left.
+@Test func aContainerThatOverfillsTheStoreEvictsTheOldestInOrder() async {
+    let (rows, oldestFirst) = agedEntries()
+    let total = rows.reduce(0) { $0 + $1.lxmfData.count }
+    var store = PropagationStore(storageLimitBytes: total, targetStampCost: 0)
+    #expect(store.restore(.init(rows)).isEmpty)
+
+    let incoming = (0..<40).map { i -> Data in
+        var bytes = Data(repeating: 0xD2, count: 140)
+        withUnsafeBytes(of: UInt32(i).bigEndian) { bytes.replaceSubrange(16..<20, with: $0) }
+        return bytes
+    }
+    var room = 0, leaving: [Data] = []
+    for entry in oldestFirst where room < 40 * 140 {
+        room += entry.lxmfData.count
+        leaving.append(entry.transientId)
+    }
+    #expect(leaving.count > 32, "more than the store picks out without sorting")
+
+    let result = store.ingest(container: container(incoming), now: day0.addingTimeInterval(1000))
+    #expect(result.evicted == leaving)
+    #expect(result.added.count == 40)
+    #expect(store.transientIds == oldestFirst.dropFirst(leaving.count).map(\.transientId) + result.added)
+    #expect(store.sizeBytes <= total)
+}
+
+/// The cost guard for an eviction of many entries. Before, each entry evicted cost a sum of the
+/// store's sizes and a search for its oldest entry, so evicting half of a store cost its size
+/// squared: a restore of a table well over the limit (a lowered limit, or rows a back-fill adds)
+/// would hold the reducer for that long. Now the sizes are summed once and the store is sorted once.
+///
+/// Measured as this thread's CPU time for one restore that evicts half of what it is given, the least
+/// of five for each size, the sizes taking turns. 16 times the entries cost about 23 times the work
+/// now (a sort) and 256 times before; CPU time for the same work moves by two or three times on a
+/// loaded machine, so the bound is 80.
+@Test func evictingHalfAStoreCostsASortNotItsSizeSquared() async {
+    func half(_ count: Int) -> (restoration: PropagationStore.Restoration, limit: Int) {
+        let rows = (0..<count).map { i -> PropagationStore.Entry in
+            var bytes = Data(repeating: 0xE1, count: 120)
+            withUnsafeBytes(of: UInt32(i).bigEndian) { bytes.replaceSubrange(16..<20, with: $0) }
+            return PropagationStore.admit(lxmfData: bytes, receivedAt: day0.addingTimeInterval(Double((i * 7919) % count)),
+                                          targetStampCost: 0)!
+        }
+        return (.init(rows), count / 2 * 120)
+    }
+    func cpu(_ fixture: (restoration: PropagationStore.Restoration, limit: Int)) -> UInt64 {
+        var store = PropagationStore(storageLimitBytes: fixture.limit, targetStampCost: 0)
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let evicted = store.restore(fixture.restoration)
+        let spent = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- start
+        #expect(evicted.count == fixture.restoration.count / 2)
+        return spent
+    }
+    let small = half(500), large = half(8_000)
+    var smallTimes: [UInt64] = [], largeTimes: [UInt64] = []
+    for _ in 0..<5 {
+        smallTimes.append(cpu(small))
+        largeTimes.append(cpu(large))
+    }
+    let least = (small: Double(smallTimes.min() ?? 0), large: Double(largeTimes.min() ?? 0))
+    print(String(format: "eviction of half a store, least of 5: %.1f µs for 500 entries, %.1f µs for 8,000; ratio %.2f",
+                 least.small / 1e3, least.large / 1e3, least.large / max(least.small, 1)))
+    #expect(least.large < least.small * 80, "evicting many entries must not cost the store's size squared")
+}
+
 /// `admit` is `ingest`'s admission rule for one entry: the entry it returns is the one `ingest`
 /// stores, and it is where the stamp work is (one workblock at a cost above 0, none at cost 0).
 @Test func admitReturnsWhatIngestStores() async {

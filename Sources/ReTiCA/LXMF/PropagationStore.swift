@@ -428,14 +428,50 @@ public struct PropagationStore: Equatable, Sendable {
 
     /// Evicts oldest entries until `sizeBytes <= storageLimitBytes`. Returns the evicted transient_ids
     /// so the caller can surface them for host-mirror cleanup.
+    ///
+    /// The sizes are summed once and the oldest entries found in one pass: a full store evicts about as
+    /// many entries as it has just taken (a sync container's worth), and a sum and a search of the
+    /// whole store for each of them was most of what an eviction cost. Only when more than
+    /// `evictionBatch` have to go (a restore well over the limit) is the store sorted, once.
     @discardableResult
     private mutating func evictOverLimit() -> [Data] {
         guard let limit = storageLimitBytes else { return [] }
+        var size = sizeBytes
+        guard size > limit else { return [] }
         var evicted: [Data] = []
-        while sizeBytes > limit, let oldest = stored.values.min(by: Self.older) {
-            stored[oldest.transientId] = nil
-            evicted.append(oldest.transientId)
+        /// Takes `entries`, oldest first, out of the store while it is over its limit.
+        func evict(_ entries: [Entry]) {
+            for entry in entries {
+                guard size > limit else { return }
+                stored[entry.transientId] = nil
+                size -= entry.lxmfData.count
+                evicted.append(entry.transientId)
+            }
         }
+        evict(oldest(Self.evictionBatch))
+        if size > limit { evict(stored.values.sorted(by: Self.older)) }
         return evicted
+    }
+
+    /// How many of the oldest entries an eviction picks out before it falls back to sorting the store.
+    static let evictionBatch = 32
+
+    /// The `count` oldest entries, oldest first, from one pass over the store: the oldest seen so far
+    /// are kept in order, and an entry no older than the last of them is passed over.
+    private func oldest(_ count: Int) -> [Entry] {
+        var kept: [Entry] = []
+        kept.reserveCapacity(count + 1)
+        for entry in stored.values {
+            if kept.count == count, let last = kept.last, !Self.older(entry, last) { continue }
+            var index = kept.count
+            kept.append(entry)
+            while index > 0, Self.older(entry, kept[index - 1]) {
+                kept[index] = kept[index - 1]
+                index -= 1
+            }
+            kept[index] = entry
+            if kept.count > count { kept.removeLast() }
+        }
+        return kept
     }
 }
