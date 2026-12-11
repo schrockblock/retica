@@ -49,8 +49,14 @@ public struct LXMFServiceNode {
         /// (which the announce advertises), inbound syncs mark ids handled for the sending peer and
         /// distribute fresh ones to the others. Outbound: announces, the sync job, keys, offers and
         /// transfers drive it. Every store removal prunes it. The host persists `peering.persisted`
-        /// (reported by `Delegate.peersChanged`) and hands it back with `.rehydrate(entries:peers:)`.
+        /// (reported by `Delegate.peersChanged`) and hands it back with `.restore`.
         public var peering: PNPeerTable
+        /// Transient ids of stored entries a relaunch has not put back yet: the host persisted them
+        /// without a stamp value and is admitting them away from the reducer (`Restore.pending`,
+        /// settled by `.restoreBackfilled`). They are not in the store, so they are neither served
+        /// nor offered until they join it, but the peers' handled and unhandled sets keep them
+        /// through a prune. Bound: the host's stored rows; empty once its back-fill is done.
+        public internal(set) var restorePending: Set<Data> = []
         /// Links on which a peer presented a peering key valid at our cost (reference
         /// `validated_peer_links`, LXMRouter.py:2649). Only such a link may deliver more than one
         /// message per container (:2716-2724). Cleared when the link closes and on node-mode disable.
@@ -191,6 +197,36 @@ public struct LXMFServiceNode {
         public var requestID: Data
     }
 
+    /// A relaunch's stored entries and persisted peers, made ready for `.restore`. Everything whose
+    /// cost grows with the store happens in `init` (the store's table is built, every peer's handled
+    /// and unhandled ids are pruned to it), so a host builds it in an effect, off the main thread, and
+    /// the reducer applies it in time that does not grow with the entry count.
+    public struct Restore: Equatable, Sendable {
+        var store: PropagationStore.Restoration
+        var peers: PNPeerTable.Restoration
+        var pending: Set<Data>
+
+        /// - entries: the stored entries with the stamp value and received time `messagesStored`
+        ///   reported for each, oldest first. Nothing is validated.
+        /// - pending: transient ids of stored entries the host holds without a stamp value and will
+        ///   hand over later with `.restoreBackfilled`, once it has admitted each
+        ///   (`PropagationStore.admit`). The peers keep these ids.
+        /// - peers: the persisted peers (`Delegate.peersChanged`). Their handled and unhandled ids are
+        ///   pruned to `entries` and `pending`, not to what a store already holds: this is the
+        ///   launch restore, sent before the node stores anything.
+        public init(entries: [PropagationStore.Entry], pending: Set<Data> = [], peers: [PNPeerTable.Peer]) {
+            let store = PropagationStore.Restoration(entries)
+            let stored = Set(store.transientIds)
+            self.store = store
+            self.pending = pending.subtracting(stored)
+            self.peers = PNPeerTable.Restoration(peers, stored: stored.union(pending))
+        }
+
+        public var entryCount: Int { store.count }
+        public var pendingCount: Int { pending.count }
+        public var peerHashes: [Data] { peers.destinationHashes }
+    }
+
     public enum Action: Equatable {
         case client(LXMFNode.Action)
         case pn(PropagationNode.Action)
@@ -222,7 +258,23 @@ public struct LXMFServiceNode {
         /// its handled and unhandled ids pruned to the store (as `LXMPeer.from_bytes` does) — Review
         /// Focus 3. A peer already in the table is replaced; a sync link it held is closed and its key
         /// search cancelled first.
+        ///
+        /// Every entry's stamp is validated again, on the reducer (about 17 ms each at the default
+        /// cost): a host with more than a few stored entries uses `.restore`.
         case rehydrate(entries: [Data], peers: [PNPeerTable.Peer])
+        /// A relaunch, from a `Restore` the host built away from the reducer: the stored entries go
+        /// back into the store with the stamp value and received time they had, **without validating
+        /// any stamp** (reference's restart reads both from the stored file's name, LXMRouter.py:
+        /// 648-671), then the peers are loaded, as `.rehydrate` does and in that order. No
+        /// distribution to peers and no `messagesStored`; an eviction still reports `messagesPurged`.
+        /// `Restore.pending` becomes `State.restorePending`.
+        case restore(Restore)
+        /// Entries from `Restore.pending` that the host has now admitted (`PropagationStore.admit`,
+        /// away from the reducer) join the store, in the place their received time gives them;
+        /// `refused` are pending ids whose entry was not admitted, which the peers now forget. Both
+        /// leave `State.restorePending`. No distribution and no `messagesStored`; an eviction reports
+        /// `messagesPurged`. The host sends these in batches, so no single action is long.
+        case restoreBackfilled(PropagationStore.Restoration, refused: Set<Data>)
         /// The configured static peers (lxmd `static_peers`): each gets a table entry, with a path
         /// request when it has never been heard (LXMRouter.py:728-737). Never culled.
         case setStaticPeers(Set<Data>)
@@ -237,7 +289,7 @@ public struct LXMFServiceNode {
             case messagesPurged(transientIds: [Data])
             /// The peer table changed: `peering.persisted`, every peer in table order. Emitted at most
             /// once per action, after it. The host replaces its stored copy and hands it back with
-            /// `.rehydrate(entries:peers:)`. It includes each peer's cached peering key (ruling 6c).
+            /// `.restore`. It includes each peer's cached peering key (ruling 6c).
             case peersChanged([PNPeerTable.Peer])
         }
     }
@@ -676,7 +728,10 @@ public struct LXMFServiceNode {
                     return [.closeLink(link)]
                 }
                 let store = state.pn.store
-                let purged = p.unhandled.filter { !store.contains(transientId: $0) }
+                // An id a relaunch has still to put back is not purged: it stays unhandled, and is
+                // offered once its entry has joined the store.
+                let pending = state.restorePending
+                let purged = p.unhandled.filter { !store.contains(transientId: $0) && !pending.contains($0) }
                     .sorted { $0.lexicographicallyPrecedes($1) }
                 let selection = store.offerCandidates(
                     acceptedAt: LXMFPropagation.peerMinimumAcceptedCost(announce),
@@ -1162,7 +1217,12 @@ public struct LXMFServiceNode {
                     // Not `PropagationStore.wanted(fromOffered:)`, which de-duplicates: reference
                     // appends every offered id it lacks, repeats included, and compares that count to
                     // the offer's (an offer repeating an id we lack is answered `True`).
-                    let wanted = offered.filter { !state.pn.store.contains(transientId: $0) }
+                    //
+                    // An entry a relaunch has still to put back (`restorePending`) is one we hold: the
+                    // host has its bytes and is admitting it, so it is not pulled a second time.
+                    let wanted = offered.filter {
+                        !state.pn.store.contains(transientId: $0) && !state.restorePending.contains($0)
+                    }
                     if wanted.isEmpty { return respond(linkID, requestID, .bool(false)) }
                     if wanted.count == offered.count { return respond(linkID, requestID, .bool(true)) }
                     return respond(linkID, requestID, .array(wanted.map { .bin($0) }))
@@ -1270,8 +1330,9 @@ public struct LXMFServiceNode {
                 guard !ids.isEmpty else { return .none }
                 // Every removal route reports here (a client's purge or delivery confirmation, and
                 // eviction on ingest), so this is the one place the peer table is pruned, which
-                // `PNPeerTable.prune(toStored:)` requires after every store removal.
-                state.peering.prune(toStored: Set(state.pn.store.transientIds))
+                // `PNPeerTable.prune(toStored:)` requires after every store removal. Entries a
+                // relaunch has still to put back count as stored: their ids must outlive this.
+                state.peering.prune(toStored: Set(state.pn.store.transientIds).union(state.restorePending))
                 return .send(.delegate(.messagesPurged(transientIds: ids)))
 
             // --- Link lifecycle cleanup ---
@@ -1445,6 +1506,34 @@ public struct LXMFServiceNode {
                 state.peering.rehydrate(peers, stored: Set(state.pn.store.transientIds))
                 if state.nodeModeEnabled { effects.append(run(activateStaticPeers(&state), &state)) }
                 return .merge(effects)
+
+            case let .restore(restore):
+                // The store first, then the peers, as `.rehydrate`; the peers were pruned to these
+                // entries and the pending ones when `restore` was built.
+                var effects: [Effect<Action>] = []
+                let evicted = state.pn.store.restore(restore.store)
+                state.restorePending = restore.pending
+                if !evicted.isEmpty { effects.append(.send(.pn(.delegate(.purged(transientIds: evicted))))) }
+                for dest in restore.peers.destinationHashes {
+                    guard let current = state.peering.peers[dest] else { continue }
+                    if let link = current.linkID {
+                        state.peering.linkClosed(linkID: link)
+                        effects.append(.send(.client(.endpoint(.closeLink(linkID: link)))))
+                    }
+                    if current.state == .keyPending { effects.append(.cancel(id: CancelID.peeringKey(dest))) }
+                }
+                state.peering.rehydrate(restore.peers)
+                if state.nodeModeEnabled { effects.append(run(activateStaticPeers(&state), &state)) }
+                return .merge(effects)
+
+            case let .restoreBackfilled(entries, refused):
+                let evicted = state.pn.store.restore(entries)
+                if !state.restorePending.isEmpty {
+                    state.restorePending.subtract(refused.union(entries.transientIds))
+                }
+                state.peering.forget(refused)
+                guard !evicted.isEmpty else { return .none }
+                return .send(.pn(.delegate(.purged(transientIds: evicted))))
 
             case let .setStaticPeers(peers):
                 state.peering.config.staticPeers = peers

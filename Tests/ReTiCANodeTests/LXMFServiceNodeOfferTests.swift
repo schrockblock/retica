@@ -471,3 +471,31 @@ func autoPeerViaIncomingSyncMatchesReference(_ c: OfferResponderFixtures.Resourc
         #expect(PNAnnounce.parse(captured.value ?? Data())?.peeringCost == expected)
     }
 }
+
+// MARK: - Launch restore
+
+/// An entry a relaunch has still to put back (`State.restorePending`) is one the node holds: its host
+/// has the bytes and is admitting them. A peer offering it is told it is not wanted, instead of the
+/// node pulling a second copy of everything it had stored.
+@MainActor @Test func anOfferOfAPendingEntryIsNotWanted() async throws {
+    // A fixture offer from an identified peer with a valid key, of ids the node does not hold.
+    let c = try #require(F.offers.first { $0.identified && $0.validated && $0.response == MsgPack.encode(.bool(true)) })
+    guard case let .array(items)? = MsgPack.decodeValue(c.request), items.count == 2,
+          case let .array(idItems) = items[1] else { Issue.record("fixture shape"); return }
+    let ids = idItems.compactMap { item -> Data? in if case let .bin(d) = item { return d }; return nil }
+    try #require(!ids.isEmpty)
+
+    func answer(pending: Set<Data>) async -> Data? {
+        let log = LockIsolated<[Seen]>([])
+        let store = makeStore(nodeState(F.node8, peering: .init(peeringCost: 8), links: [c.link]), log: log)
+        await store.send(.restore(.init(entries: [], pending: pending, peers: [])))
+        await identify(store, c.link, F.peer)
+        await offer(store, c.link, c.request)
+        return responses(log).first
+    }
+    #expect(await answer(pending: []) == MsgPack.encode(.bool(true)), "control: nothing held, all wanted")
+    #expect(await answer(pending: Set(ids)) == MsgPack.encode(.bool(false)))
+    if Set(ids).count > 1 {
+        #expect(await answer(pending: [ids[0]]) == MsgPack.encode(.array(ids.filter { $0 != ids[0] }.map { .bin($0) })))
+    }
+}

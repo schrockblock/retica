@@ -70,12 +70,17 @@ private func select(_ store: PropagationStore, transferKB: Int? = nil, syncKB: I
 }
 
 /// Weight = max(1, age/4 days) * size, ascending: of equal size, an older entry (past 4 days) sorts
-/// after a newer one; a smaller entry sorts first; equal weights keep ingest order.
+/// after a newer one; a smaller entry sorts first; equal weights go in the store's order, which is
+/// received time and then ingest order. (Reference's stable sort leaves ties in its entry table's
+/// order: ingest order while it runs, directory order after a restart. On a running node received
+/// time and ingest order agree; this fixture ingests an older entry after a newer one, which only a
+/// restore's late-joining entries do, `PropagationStore.restore`.)
 @Test func offerIsInReferenceWeightOrder() {
     // Ingest order: 100 B 10 days (250), 200 B new (200), 100 B 5 days (125), 150 B new (150),
-    // 100 B new (100), 100 B 2 days (100: under 4 days the factor is 1).
-    let (s, ids) = store(sizes: [100, 200, 100, 150, 100, 100], ages: [10 * day, 0, 5 * day, 0, 0, 2 * day])
-    #expect(select(s).offer == [ids[4], ids[5], ids[2], ids[3], ids[1], ids[0]])
+    // 100 B new (100), 100 B 2 days (100: under 4 days the factor is 1), 100 B new (100).
+    let (s, ids) = store(sizes: [100, 200, 100, 150, 100, 100, 100],
+                         ages: [10 * day, 0, 5 * day, 0, 0, 2 * day, 0])
+    #expect(select(s).offer == [ids[5], ids[4], ids[6], ids[2], ids[3], ids[1], ids[0]])
 }
 
 @Test func offerLeavesOutHandledIdsAndReportsLowValueOnes() {
