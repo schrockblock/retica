@@ -363,13 +363,22 @@ public struct PropagationStore: Equatable, Sendable {
                                 among candidates: Set<Data>? = nil,
                                 excluding handled: Set<Data>,
                                 now: Date) -> (offer: [Data], oversized: [Data], lowValue: [Data]) {
-        var lowValue: [Data] = []
+        // The peer's ids are looked up, so an offer to a peer with little left to get costs what
+        // those ids cost and not a pass over the store. Neither list depends on the order the
+        // entries are met in: each is sorted below, and `older` never ties (a sequence is unique).
+        var low: [Entry] = []
         var weighted: [(entry: Entry, weight: Double)] = []
-        for entry in stored.values.sorted(by: Self.older)
-        where !handled.contains(entry.transientId) && candidates?.contains(entry.transientId) ?? true {
-            if (entry.stampValue ?? 0) < minimum { lowValue.append(entry.transientId); continue }
+        func consider(_ entry: Entry) {
+            guard !handled.contains(entry.transientId) else { return }
+            if (entry.stampValue ?? 0) < minimum { low.append(entry); return }
             weighted.append((entry, Self.offerWeight(entry, now: now)))
         }
+        if let candidates {
+            for id in candidates { if let entry = stored[id] { consider(entry) } }
+        } else {
+            for entry in stored.values { consider(entry) }
+        }
+        let lowValue = low.sorted(by: Self.older).map(\.transientId)
         // Ascending; equal weights stay oldest first, as Python's stable sort leaves them.
         weighted.sort { $0.weight != $1.weight ? $0.weight < $1.weight : Self.older($0.entry, $1.entry) }
 

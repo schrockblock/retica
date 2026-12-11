@@ -93,6 +93,83 @@ private func select(_ store: PropagationStore, transferKB: Int? = nil, syncKB: I
     #expect(got.oversized.isEmpty)                  // the 5000 B one is handled, so not even reported
 }
 
+/// With `among` (a peer's unhandled ids) the selection is the whole-store selection narrowed to those
+/// ids, each list in the order the whole-store one has: low-value ids oldest first, the offer by
+/// weight and then oldest first. Ids the store does not hold are left out.
+///
+/// 80 entries taken in an order that is not their age order (only a restore's late-joining entries
+/// do that), four sizes so that weights tie, every third one low-valued; the peer has every second
+/// one still to get and has handled every fifth.
+@Test func offerAmongAPeersIdsKeepsTheOrderOfTheWholeStoreSelection() {
+    let count = 80
+    let hours = (0..<count).map { Double(($0 * 7) % count) }            // a permutation: 7 and 80 share no factor
+    let sizes = (0..<count).map { 100 + ($0 % 4) * 10 }
+    let (base, ids) = store(sizes: sizes, ages: hours.map { $0 * 3600 })   // all under 4 days: weight = size
+    var s = base
+    for i in 0..<count where i % 3 == 0 { s.setStampValue(12, forTransientId: ids[i]) }
+
+    let among = Set((0..<count).filter { $0 % 2 == 0 }.map { ids[$0] })
+        .union([Data(repeating: 0xEE, count: 32), Data(repeating: 0xEF, count: 32)])   // not stored
+    let handled = Set((0..<count).filter { $0 % 5 == 0 }.map { ids[$0] })
+    let pool = (0..<count).filter { $0 % 2 == 0 && $0 % 5 != 0 }
+    let expectedLow = pool.filter { $0 % 3 == 0 }.sorted { hours[$0] > hours[$1] }.map { ids[$0] }
+    let expectedOffer = pool.filter { $0 % 3 != 0 }
+        .sorted { sizes[$0] != sizes[$1] ? sizes[$0] < sizes[$1] : hours[$0] > hours[$1] }.map { ids[$0] }
+    #expect(expectedLow.count == 11 && expectedOffer.count == 21, "the fixture has both kinds, several of each")
+
+    let got = s.offerCandidates(acceptedAt: 13, transferLimitKB: nil, syncLimitKB: nil,
+                                among: among, excluding: handled, now: t0)
+    #expect(got.lowValue == expectedLow)
+    #expect(got.offer == expectedOffer)
+    #expect(got.oversized.isEmpty)
+
+    // The same thing asked of the whole store, with everything the peer does not hold excluded.
+    let others = Set(ids).subtracting(among)
+    let whole = select(s, minimum: 13, excluding: handled.union(others))
+    #expect(whole.lowValue == expectedLow)
+    #expect(whole.offer == expectedOffer)
+}
+
+/// The cost guard for an offer to a peer that has little left to get. Before, every offer sorted the
+/// whole store before looking at the peer's ids, so its cost followed the store (64 times the
+/// entries, at least 64 times the work); now it looks the peer's ids up.
+///
+/// Measured as this thread's CPU time for one selection of 20 ids, the least of twelve for each
+/// store, the two stores taking turns. CPU time for the same work moves by two or three times on a
+/// loaded machine, so the bound is 8 against a ratio of about 1 now and of 64 or more before.
+@Test func anOfferOfAFewIdsCostsTheSameInALargeStoreAsInASmallOne() {
+    func filled(_ count: Int) -> (store: PropagationStore, unhandled: Set<Data>, handled: Set<Data>) {
+        let rows = (0..<count).map { i -> PropagationStore.Entry in
+            var bytes = Data(repeating: 0xE1, count: 120)
+            withUnsafeBytes(of: UInt32(i).bigEndian) { bytes.replaceSubrange(16..<20, with: $0) }
+            return PropagationStore.admit(lxmfData: bytes, receivedAt: t0.addingTimeInterval(Double(-i)),
+                                          targetStampCost: 0)!
+        }
+        var store = PropagationStore(targetStampCost: 0)
+        store.restore(.init(rows))
+        precondition(store.count == count)
+        return (store, Set(rows.suffix(20).map(\.transientId)), Set(rows.dropLast(20).map(\.transientId)))
+    }
+    func cpu(_ fixture: (store: PropagationStore, unhandled: Set<Data>, handled: Set<Data>)) -> UInt64 {
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let got = fixture.store.offerCandidates(acceptedAt: 0, transferLimitKB: 256, syncLimitKB: 10240,
+                                                among: fixture.unhandled, excluding: fixture.handled, now: t0)
+        let spent = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- start
+        #expect(got.offer.count == 20)
+        return spent
+    }
+    let small = filled(500), large = filled(32_000)
+    var smallTimes: [UInt64] = [], largeTimes: [UInt64] = []
+    for _ in 0..<12 {
+        smallTimes.append(cpu(small))
+        largeTimes.append(cpu(large))
+    }
+    let least = (small: Double(smallTimes.min() ?? 0), large: Double(largeTimes.min() ?? 0))
+    print(String(format: "offer of 20 ids, least of 12: %.1f µs with 500 entries, %.1f µs with 32,000; ratio %.2f",
+                 least.small / 1e3, least.large / 1e3, least.large / max(least.small, 1)))
+    #expect(least.large < least.small * 8, "an offer's cost must not follow the size of the store")
+}
+
 /// No limits offers everything; a limit of 0 offers nothing (16 + size > 0); a limit whose * 1000
 /// overflows does not trap and limits nothing.
 @Test func offerLimitEdges() {
