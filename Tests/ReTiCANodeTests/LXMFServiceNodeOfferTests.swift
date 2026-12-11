@@ -410,7 +410,8 @@ func autoPeerViaIncomingSyncMatchesReference(_ c: OfferResponderFixtures.Resourc
     #expect(closes(log).isEmpty)
 }
 
-/// Every store removal prunes the peer table (`PNPeerTable.prune(toStored:)` is mandatory after each):
+/// Every store removal prunes the peer table (`PNPeerTable.prune(toStored:)`, or `forget(_:)` with the
+/// ids that left, is mandatory after each):
 /// an id a client confirms delivered, and an id evicted to make room for a new upload, leave every
 /// peer's handled and unhandled sets.
 @MainActor @Test func storeRemovalPrunesEveryPeer() async {

@@ -292,7 +292,9 @@ public struct PNPeerTable: Equatable, Sendable {
     /// Keeps only ids the store holds, as reference's lists live inside the store entries
     /// (LXMPeer.py:118-128 on load, :579-593 always).
     ///
-    /// **Mandatory after every store eviction or removal.** Reference needs no such call, because a
+    /// **Mandatory after every store eviction or removal, this or `forget(_:)` with the ids that
+    /// left** (what `LXMFServiceNode` calls: this one costs a pass over every id of every peer, and
+    /// its caller a set of every stored id). Reference needs no such call, because a
     /// peer's handled and unhandled lists ARE fields of the store entries and leave with them. Here
     /// they are separate sets, so without `prune`: they grow without bound with every id ever
     /// distributed, and an evicted id stays in `unhandled`, keeping the peer selectable for a sync

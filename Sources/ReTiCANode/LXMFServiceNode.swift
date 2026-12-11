@@ -587,7 +587,13 @@ public struct LXMFServiceNode {
                     effects.append(.send(.client(.router(delivered))))
                 }
                 if !handled.isEmpty {
-                    if let source { state.peering.markHandled(handled, for: source) }
+                    // Only an id the store holds stays marked (one whose entry was stored before this
+                    // destination was ours); the others were never stored, and nothing would take
+                    // them out of the peer's set again.
+                    if let source {
+                        state.peering.markHandled(handled, for: source)
+                        forgetUnheld(&state, handled)
+                    }
                     effects.append(.send(.client(.router(.propagatedMessagesDeliveredLocally(transientIds: handled)))))
                 }
                 return (LXMFPropagation.container(timestamp: timestamp, entries: kept), effects)
@@ -604,6 +610,25 @@ public struct LXMFServiceNode {
             /// The peer whose sync link `linkID` is, if any. Only an ESTABLISHED sync link has an id.
             func peerOnLink(_ state: State, _ linkID: Data) -> Data? {
                 state.peering.peers.values.first { $0.linkID == linkID }?.destinationHash
+            }
+
+            /// Drops from every peer those of `ids` the store does not hold and no relaunch has still
+            /// to put back. This is how the peers' sets stay within the store, which
+            /// `PNPeerTable.prune(toStored:)` asks for after every removal: called with the ids
+            /// concerned wherever one can leave the store (the `.purged` handler) or enter a set
+            /// without being in it (an entry delivered to this device and never stored; an offer
+            /// answer or a concluded transfer naming an entry purged meanwhile). Reference needs none
+            /// of it: its `add_handled_message` does nothing for an id the store lacks
+            /// (LXMPeer.py:611-615).
+            ///
+            /// Not `prune(toStored:)` itself, which needs the set of every stored id: building that
+            /// and intersecting each peer's two sets with it held the main thread for 0.3 s per purge
+            /// at 40,000 entries and 20 peers, and with the store at its limit every stored message
+            /// purges one.
+            func forgetUnheld(_ state: inout State, _ ids: [Data]) {
+                let gone = ids.filter { !state.pn.store.contains(transientId: $0) && !state.restorePending.contains($0) }
+                guard !gone.isEmpty else { return }
+                state.peering.forget(Set(gone))
             }
 
             /// Opens a sync link to `peer`, owned by this reducer.
@@ -1329,10 +1354,10 @@ public struct LXMFServiceNode {
             case let .pn(.delegate(.purged(ids))):
                 guard !ids.isEmpty else { return .none }
                 // Every removal route reports here (a client's purge or delivery confirmation, and
-                // eviction on ingest), so this is the one place the peer table is pruned, which
-                // `PNPeerTable.prune(toStored:)` requires after every store removal. Entries a
-                // relaunch has still to put back count as stored: their ids must outlive this.
-                state.peering.prune(toStored: Set(state.pn.store.transientIds).union(state.restorePending))
+                // eviction on ingest), so this is the one place the removed ids leave the peer
+                // table. Entries a relaunch has still to put back count as stored, and so does one
+                // that joined the store again before this report was handled: their ids outlive it.
+                forgetUnheld(&state, ids)
                 return .send(.delegate(.messagesPurged(transientIds: ids)))
 
             // --- Link lifecycle cleanup ---
@@ -1447,10 +1472,11 @@ public struct LXMFServiceNode {
                       state.peerOfferRequests[linkID].map({ $0 == requestID }) ?? true else { return .none }
                 state.peerOfferRequests[linkID] = nil
                 let response = PNPeerTable.OfferResponse.parse(data, offered: p.lastOffer)
+                let commands = state.peering.offerResponse(linkID: linkID, response, now: date.now)
+                // The answer marks offered ids handled; one purged since the offer does not stay.
+                forgetUnheld(&state, p.lastOffer)
                 // `noIdentity` leaves the peer link-ready on the same link: offer again.
-                return .merge(run(state.peering.offerResponse(linkID: linkID, response, now: date.now), &state,
-                                  offerFor: dest),
-                              armStall(linkID))
+                return .merge(run(commands, &state, offerFor: dest), armStall(linkID))
 
             case let .client(.endpoint(.delegate(.resourceProgress(linkID, _, role, _, total, segment, _)))):
                 guard role == .sender, var bytes = state.peerTransferBytes[linkID] else { return .none }
@@ -1460,12 +1486,15 @@ public struct LXMFServiceNode {
                 return armStall(linkID)
 
             case let .client(.endpoint(.delegate(.resourceConcluded(linkID, _)))):
-                guard let dest = peerOnLink(state, linkID), state.peering.peers[dest]?.state == .transferring
+                guard let dest = peerOnLink(state, linkID), let p = state.peering.peers[dest], p.state == .transferring
                 else { return .none }
                 // `resource.get_transfer_size()` (LXMPeer.py:515): the bytes on the wire, which the
                 // sender's progress reports per segment.
                 let bytes = state.peerTransferBytes.removeValue(forKey: linkID)?.values.reduce(0, +) ?? 0
-                return run(state.peering.transferConcluded(linkID: linkID, bytes: bytes, now: date.now), &state)
+                let commands = state.peering.transferConcluded(linkID: linkID, bytes: bytes, now: date.now)
+                // The sent ids are now handled; one purged during the transfer does not stay.
+                forgetUnheld(&state, p.transferring ?? [])
+                return run(commands, &state)
 
             case let .client(.endpoint(.delegate(.resourceFailed(linkID, _, _)))):
                 guard let dest = peerOnLink(state, linkID), state.peering.peers[dest]?.state == .transferring

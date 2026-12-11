@@ -895,8 +895,11 @@ private func peerWithOfferOut(_ h: Harness, unhandled: [UInt8] = [2]) async -> (
 
 /// I3, one node: a propagated message for THIS node's delivery destination, synced in by a peer, is
 /// delivered locally (method PROPAGATED, through the same path a `/get` download takes), and neither
-/// stored nor queued for any other peer; the sending peer has it handled and our router records it as
-/// downloaded (LXMRouter.py:2852-2866, :2783-2784). A second copy is not delivered again.
+/// stored nor queued for any other peer; our router records it as downloaded (LXMRouter.py:2852-2866).
+/// Its id joins no peer's sets, the sender's included: reference queues it as handled for the sender
+/// (:2783-2784) and then drops it, because the store does not hold it (`add_handled_message`,
+/// LXMPeer.py:611-615); kept here, nothing would ever take it out again. A second copy is not
+/// delivered again.
 @MainActor @Test func aPeerSyncedMessageForUsIsDeliveredNotStored() async throws {
     let h = Harness()
     let ours = Identity()
@@ -924,7 +927,8 @@ private func peerWithOfferOut(_ h: Harness, unhandled: [UInt8] = [2]) async -> (
     #expect(!store.state.pn.store.contains(transientId: transientID), "not stored")
     #expect(store.state.pn.store.contains(transientId: tid(7)))
     #expect(store.state.peering.peers[otherHash]?.unhandled == [tid(7)], "only the foreign one is for the other peer")
-    #expect(store.state.peering.peers[fromHash]?.handled.contains(transientID) == true, "handled for the sender")
+    #expect(store.state.peering.peers[fromHash]?.handled == [tid(7)],
+            "the sender has handled the stored one; the id of the one never stored is not kept")
     #expect(store.state.client.router.downloadedTransientIds.contains(transientID))
 
     await send(store, .client(.endpoint(.delegate(.resourceReceived(linkID: clientLink, data: container)))))
@@ -1219,4 +1223,181 @@ private func counted(_ body: @MainActor () async -> Void) async -> Int {
     #expect(store.state == was)
     #expect(h.log.value == logged)
     #expect(h.purged.value.isEmpty)
+}
+
+// MARK: - Purges and the peer table
+//
+// A peer's handled and unhandled sets hold only ids the store holds or a relaunch has still to put
+// back. Reference gets that for nothing (the lists are fields of the store entries); here the node
+// keeps it by naming the ids concerned at each point one can leave the store or enter a set without
+// being in it, never by going through the whole store: with the store at its limit every message
+// stored evicts one, and a purge that sorted the store and intersected every peer's sets with it
+// held the main thread for 0.3 s at 40,000 entries and 20 peers (release build).
+//
+// | what happens                                         | the id                        | expected                                   | test |
+// |------------------------------------------------------|-------------------------------|--------------------------------------------|------|
+// | a client confirms a delivery (purge)                 | in peers' sets                | leaves every peer; no other id moves       | aPurgedEntryLeavesEveryPeerAndNothingElseDoes |
+// | an upload evicts the oldest entry                    | in a peer's handled set       | leaves it; pending ids stay                | pendingEntriesStayWithThePeersUntilTheyJoin, restoreOverTheLimitReportsThePurge |
+// | a purge is reported for an id the store holds again  | stored / pending              | no peer loses it                           | aPurgeReportForAnEntryStillHeldTouchesNoPeer |
+// | a peer syncs us a message for this device            | never stored                  | joins no peer's sets                       | aPeerSyncedMessageForUsIsDeliveredNotStored |
+// | a peer answers an offer after an offered entry went  | purged since the offer        | does not come back as handled              | anOfferAnswerDoesNotBringBackAPurgedEntry |
+// | the same, the peer wants nothing                     | purged since the offer        | none: `offerResponse` marks only ids still unhandled, and the purge took it out |
+// | a transfer concludes after a sent entry went         | purged during the transfer    | does not come back as handled              | aConcludedTransferDoesNotBringBackAPurgedEntry |
+// | a purge, store of 500 entries or of 32,000           | in no peer's sets             | the same work                              | aPurgeCostsTheSameInALargeStoreAsInASmallOne |
+// | a purge, the id in a peer's sets                     | in peers' sets                | none: each set that held it is copied once (the table is a value in observed state), so the cost follows those sets, not the store |
+//
+// Not modelled: the host's persistence of the table (the app's), and real links (the endpoint's
+// delegate actions are sent by hand).
+
+/// A client confirming a delivery, which is one of the three ways an entry leaves the store.
+@MainActor
+private func purge(_ store: TestStoreOf<Recorded>, _ bytes: UInt8...) async {
+    await send(store, .pn(.messagesDelivered(transientIds: bytes.map(tid))))
+}
+
+@MainActor @Test func aPurgedEntryLeavesEveryPeerAndNothingElseDoes() async {
+    let h = Harness()
+    let store = await makeStore(nodeState(Identity()), h, peeringKey: { _, _ in nil })
+    let a = propagationHash(Identity()), b = propagationHash(Identity())
+    await upload(store, 1, 2, 3)
+    await send(store, .rehydrate(entries: [], peers: [
+        cachedPeer(a, handled: [tid(1), tid(2)], unhandled: [tid(3)]),
+        cachedPeer(b, unhandled: [tid(1), tid(2), tid(3)]),
+    ]))
+    let changesBefore = h.log.value.filter { $0 == .peersChanged }.count
+
+    await purge(store, 1)
+    #expect(h.purged.value == [tid(1)], "the host deletes its row")
+    #expect(store.state.pn.store.transientIds == [tid(2), tid(3)])
+    #expect(store.state.peering.peers[a]?.handled == [tid(2)])
+    #expect(store.state.peering.peers[a]?.unhandled == [tid(3)])
+    #expect(store.state.peering.peers[b]?.handled == [])
+    #expect(store.state.peering.peers[b]?.unhandled == [tid(2), tid(3)])
+    #expect(h.log.value.filter { $0 == .peersChanged }.count == changesBefore + 1, "the host is told once")
+}
+
+/// The report is handled after the removal, as an action of its own. An entry that has joined the
+/// store again by then (or one named that a relaunch has still to put back) is held, and its id
+/// stays with every peer.
+@MainActor @Test func aPurgeReportForAnEntryStillHeldTouchesNoPeer() async {
+    let h = Harness()
+    let store = await makeStore(nodeState(Identity()), h, peeringKey: { _, _ in nil })
+    let dest = propagationHash(Identity())
+    let persisted = cachedPeer(dest, handled: [tid(1), tid(4)], unhandled: [tid(2), tid(5)])
+    await send(store, .restore(.init(entries: [admitted(1), admitted(2, at: 1)], pending: [tid(4), tid(5)],
+                                     peers: [persisted])))
+    let changesBefore = h.log.value.filter { $0 == .peersChanged }.count
+
+    await send(store, .pn(.delegate(.purged(transientIds: [tid(1), tid(2), tid(4), tid(5)]))))
+    #expect(store.state.peering.peers[dest]?.handled == [tid(1), tid(4)])
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(2), tid(5)])
+    #expect(h.log.value.filter { $0 == .peersChanged }.count == changesBefore, "nothing changed for the host to write")
+}
+
+/// An entry purged between our offer and the peer's answer: the answer marks every offered id the
+/// peer did not ask for as handled, and that must not put the purged one back into the peer's set,
+/// where nothing would take it out again.
+@MainActor @Test func anOfferAnswerDoesNotBringBackAPurgedEntry() async {
+    let h = Harness()
+    let (store, dest, link) = await peerWithOfferOut(h, unhandled: [2, 3])
+    #expect(Set(offers(h.log).first?.ids ?? []) == [tid(2), tid(3)])
+
+    await purge(store, 2)
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(3)])
+    await respond(store, link, .array([.bin(tid(3))]))      // the peer wants 3; it has 2
+    #expect(store.state.peering.peers[dest]?.handled == [], "2 is not held: not kept as handled")
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(3)])
+    let container = resources(h.log).first
+    #expect(container.flatMap { LXMFPropagation.parseContainer($0)?.1 } == [entry(3)], "the transfer goes on")
+}
+
+/// The same for an entry purged while its transfer was under way: a concluded transfer marks every
+/// id it sent as handled.
+@MainActor @Test func aConcludedTransferDoesNotBringBackAPurgedEntry() async {
+    let h = Harness()
+    let (store, dest, link) = await peerWithOfferOut(h, unhandled: [2, 3])
+    await respond(store, link, .bool(true))                 // the peer wants both
+    #expect(resources(h.log).count == 1)
+
+    await purge(store, 3)
+    let resourceHash = Data(repeating: 0x5E, count: 32)
+    await send(store, .client(.endpoint(.delegate(.resourceConcluded(linkID: link, resourceHash: resourceHash)))))
+    #expect(store.state.peering.peers[dest]?.state == .idle, "the transfer concluded")
+    #expect(store.state.peering.peers[dest]?.handled == [tid(2)], "3 is not held: not kept as handled")
+    #expect(store.state.peering.peers[dest]?.unhandled == [])
+}
+
+/// The service node, with the main thread's CPU time for each purge report it handles.
+private struct PurgeTimed: Reducer {
+    typealias State = LXMFServiceNode.State
+    typealias Action = LXMFServiceNode.Action
+    let nanoseconds: LockIsolated<[UInt64]>
+
+    func reduce(into state: inout State, action: Action) -> Effect<Action> {
+        guard case .pn(.delegate(.purged)) = action else { return LXMFServiceNode().reduce(into: &state, action: action) }
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let effect = LXMFServiceNode().reduce(into: &state, action: action)
+        let spent = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- start
+        nanoseconds.withValue { $0.append(spent) }
+        return effect
+    }
+}
+
+/// A node restored with `count` entries and four peers that hold every id but those of the first
+/// `loose` entries (half handled, half unhandled), and those loose ids.
+@MainActor
+private func restoredNode(entries count: Int, loose: Int,
+                          timings: LockIsolated<[UInt64]>) -> (StoreOf<PurgeTimed>, [Data]) {
+    let rows = (0..<count).map { i -> PropagationStore.Entry in
+        var bytes = Data(repeating: 0xE1, count: 120)
+        withUnsafeBytes(of: UInt32(i).bigEndian) { bytes.replaceSubrange(16..<20, with: $0) }
+        return PropagationStore.admit(lxmfData: bytes, receivedAt: t0.addingTimeInterval(Double(i)), targetStampCost: 0)!
+    }
+    let ids = rows.map(\.transientId)
+    let held = Array(ids.dropFirst(loose))
+    let peers = (0..<4).map { p -> PNPeerTable.Peer in
+        let split = held.count / 2
+        return cachedPeer(Data(repeating: UInt8(0xA0 + p), count: 16),
+                          handled: Set(held.prefix(split)), unhandled: Set(held.dropFirst(split)))
+    }
+    let store = Store(initialState: nodeState(Identity())) { PurgeTimed(nanoseconds: timings) } withDependencies: {
+        $0.continuousClock = TestClock()
+        $0.date = DateGenerator { t0 }
+        $0.transportDate = DateGenerator { t0 }
+        $0.uuid = .incrementing
+        $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+    }
+    store.send(.restore(.init(entries: rows, peers: peers)))
+    return (store, Array(ids.prefix(loose)))
+}
+
+/// The regression's cost guard. Before: each purge sorted the whole store, built a set of its ids and
+/// intersected both sets of every peer with it, so its cost grew with the store (64 times the entries,
+/// at least 64 times the work). Now a purge of entries no peer holds does the same work whatever the
+/// store holds.
+///
+/// Measured as the main thread's CPU time inside the reducer call that handles the purge report, the
+/// least of twelve purges for each store, the two stores taking turns. CPU time for the same work
+/// moves by two or three times on a loaded machine, so the bound is 8 against a ratio of about 1 now
+/// and of 64 or more before.
+@MainActor @Test func aPurgeCostsTheSameInALargeStoreAsInASmallOne() async {
+    let purges = 12
+    let smallTimes = LockIsolated<[UInt64]>([]), largeTimes = LockIsolated<[UInt64]>([])
+    let (small, smallLoose) = restoredNode(entries: 500, loose: purges, timings: smallTimes)
+    let (large, largeLoose) = restoredNode(entries: 32_000, loose: purges, timings: largeTimes)
+    #expect(small.withState(\.pn.store.count) == 500)
+    #expect(large.withState(\.pn.store.count) == 32_000)
+    #expect(large.withState { $0.peering.persisted.map { $0.handled.count + $0.unhandled.count } }
+            == Array(repeating: 32_000 - purges, count: 4))
+
+    for i in 0..<purges {
+        small.send(.pn(.messagesDelivered(transientIds: [smallLoose[i]])))
+        large.send(.pn(.messagesDelivered(transientIds: [largeLoose[i]])))
+    }
+    #expect(smallTimes.value.count == purges && largeTimes.value.count == purges, "every purge was reported")
+    #expect(large.withState(\.pn.store.count) == 32_000 - purges)
+    let least = (small: Double(smallTimes.value.min() ?? 0), large: Double(largeTimes.value.min() ?? 0))
+    print(String(format: "purge report, least of %d: %.1f µs with 500 entries, %.1f µs with 32,000; ratio %.2f",
+                 purges, least.small / 1e3, least.large / 1e3, least.large / max(least.small, 1)))
+    #expect(least.large < least.small * 8, "a purge's cost must not follow the size of the store")
 }
