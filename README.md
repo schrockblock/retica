@@ -65,9 +65,18 @@ targets: [
 ]
 ```
 
-SwiftPM fetches the remaining dependencies: swift-composable-architecture (from 1.15.0),
-SwiftEdDSA 4.1.0 (exact; used only for IFAC, see Part 2) and IOS-CoreBluetooth-Mock (tests only).
-libbzip2 is vendored as the `Cbzip2` target.
+swift-composable-architecture is also a path dependency for now
+(`.package(path: "../swift-composable-architecture")`): a checkout of TCA 1.26.2 with upstream
+PR #3972 applied, which releases the tasks of the actions a long-living effect has sent. Stock
+1.26.2 keeps every one of them, so an instance that stays up for days slows down and grows with
+each packet. You need that checkout next to the ReTiCA directory too. Name the same path in your
+app's own manifest: SwiftPM 6.4 lets a path dependency anywhere in the graph win over a URL
+dependency of the same identity, but it warns ("Conflicting identity", to become an error) for
+every package that still names the URL, and the root of the build is the one place where the
+choice is explicit. This goes back to a URL once a TCA release carries the fix.
+
+SwiftPM fetches the remaining dependencies: SwiftEdDSA 4.1.0 (exact; used only for IFAC, see
+Part 2) and IOS-CoreBluetooth-Mock (tests only). libbzip2 is vendored as the `Cbzip2` target.
 
 ## Products
 
