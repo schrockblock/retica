@@ -258,6 +258,9 @@ public struct TransportEndpoint {
             /// A request went out on `linkID` under `requestID`, which its response will carry.
             case requestSent(linkID: Data, requestID: Data, path: String)
             case resourceReceived(linkID: Data, data: Data)
+            /// Our plain outbound Resource on `linkID` was taken on under `resourceHash`, before it
+            /// is prepared or advertised: the hash `.cancelResource` takes from then on.
+            case resourceStarted(linkID: Data, resourceHash: Data)
             case resourceConcluded(linkID: Data, resourceHash: Data)
             case resourceFailed(linkID: Data, resourceHash: Data, rejected: Bool)
             case resourceProgress(linkID: Data, resourceHash: Data, role: ResourceTransfer.Role,
@@ -756,6 +759,8 @@ public struct TransportEndpoint {
                 return .send(.delegate(.requestSent(linkID: linkID, requestID: rid, path: path)))
             case let .linkPlane(.delegate(.resourceReceived(linkID, data))):
                 return .send(.delegate(.resourceReceived(linkID: linkID, data: data)))
+            case let .linkPlane(.delegate(.resourceStarted(linkID, hash))):
+                return .send(.delegate(.resourceStarted(linkID: linkID, resourceHash: hash)))
             case let .linkPlane(.delegate(.resourceConcluded(linkID, hash))):
                 return .send(.delegate(.resourceConcluded(linkID: linkID, resourceHash: hash)))
             case let .linkPlane(.delegate(.resourceFailed(linkID, hash, rejected))):

@@ -2,7 +2,7 @@ import Foundation
 
 /// A Reticulum resource advertisement (`RESOURCE_ADV` payload): a MessagePack dictionary with keys
 /// `t,d,n,h,r,o,i,l,q,f,m` (in that order, matching RNS `ResourceAdvertisement.pack`).
-public struct ResourceAdvertisement: Equatable {
+public struct ResourceAdvertisement: Equatable, Sendable {
     public var transferSize: UInt64    // t — encrypted transfer stream size
     public var dataSize: UInt64        // d — original (uncompressed) data size
     public var numberOfParts: UInt64   // n

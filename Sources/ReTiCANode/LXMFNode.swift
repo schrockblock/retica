@@ -403,8 +403,9 @@ public struct LXMFNode {
         /// at the hand-off and when the message ends any other way.
         public internal(set) var pendingFallbacks: [Data: LXMessage] = [:]
 
-        /// linkID → the resource hash of OUR Resource in flight on that link, learned from the first
-        /// sender-role `resourceProgress` after the router starts a copy there. A conclusion or
+        /// linkID → the resource hash of OUR Resource in flight on that link, learned from the
+        /// `resourceStarted` that follows the router starting a copy there (or, failing that, from
+        /// the first sender-role `resourceProgress`). A conclusion or
         /// failure naming any other hash on that link is not our copy's: an inbound transfer's, or a
         /// cancelled one landing late.
         public internal(set) var outboundTransfers: [Data: Data] = [:]
@@ -1348,7 +1349,7 @@ public struct LXMFNode {
                 return .send(.delegate(event))
             }
             /// A new Resource transfer starts on `linkID`: clear any stale hash recorded for it (a
-            /// fresh copy names its own hash from its first sender-role progress event) and report the
+            /// fresh copy names its own hash in the `resourceStarted` that follows) and report the
             /// reference scale's 0.05 if the router started a copy there. Shared by `.sendDirect`'s and
             /// `.sendPropagated`'s handlers (Ruling P10) — both start a Resource copy on a link the same way.
             func startResourceTransfer(_ state: inout LXMFNode.State, _ linkID: Data) -> Effect<Action> {
@@ -2759,6 +2760,15 @@ public struct LXMFNode {
                 guard !isServedPropagationLink(state, linkID) else { return .none }
                 return .send(.router(.received(method: .direct, destinationHash: state.deliveryDestinationHash ?? Data(),
                                                data: data)))
+
+            case let .endpoint(.delegate(.resourceStarted(linkID, hash))):
+                // The copy the router just started on that link is this Resource, known from the
+                // moment the link takes it on: it is prepared away from the reducer and advertised
+                // only afterwards, and a cancel or a failure in between has to find it.
+                guard state.router.linkResourceInFlight[linkID] != nil,
+                      state.outboundTransfers[linkID] == nil else { return .none }
+                state.outboundTransfers[linkID] = hash
+                return .none
 
             case let .endpoint(.delegate(.resourceConcluded(linkID, hash))):
                 // Only OUR transfer on that link resolves the copy (Review Focus 1).

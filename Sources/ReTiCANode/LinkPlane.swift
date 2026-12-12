@@ -267,6 +267,9 @@ public struct LinkPlane {
             /// A request went out on `linkID` under `requestID` (see `LinkSession`'s `requestSent`).
             case requestSent(linkID: Data, requestID: Data, path: String)
             case resourceReceived(linkID: Data, data: Data)
+            /// Our plain outbound Resource on `linkID` was taken on under `resourceHash`, before it
+            /// is prepared or advertised (see `LinkSession`'s `resourceStarted`).
+            case resourceStarted(linkID: Data, resourceHash: Data)
             case resourceConcluded(linkID: Data, resourceHash: Data)
             case resourceFailed(linkID: Data, resourceHash: Data, rejected: Bool)
             case resourceProgress(linkID: Data, resourceHash: Data, role: ResourceTransfer.Role,
@@ -786,6 +789,10 @@ public struct LinkPlane {
             case let .link(.element(elementID, .delegate(.resourceReceived(data)))):
                 guard let linkID = state.links[id: elementID]?.linkID else { return .none }
                 return .send(.delegate(.resourceReceived(linkID: linkID, data: data)))
+
+            case let .link(.element(elementID, .delegate(.resourceStarted(hash)))):
+                guard let linkID = state.links[id: elementID]?.linkID else { return .none }
+                return .send(.delegate(.resourceStarted(linkID: linkID, resourceHash: hash)))
 
             case let .link(.element(elementID, .delegate(.resourceConcluded(hash)))):
                 guard let linkID = state.links[id: elementID]?.linkID else { return .none }

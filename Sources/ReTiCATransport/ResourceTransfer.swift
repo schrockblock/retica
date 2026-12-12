@@ -26,6 +26,13 @@ public struct ResourceTransfer {
         public var partMapHashes: [Data]
         public var advertisement: ResourceAdvertisement?
         public var expectedProof: Data
+        /// Sender: what this segment is still to be prepared from (`init(preparing:)`); nil once it
+        /// is prepared, and always nil for a sender built whole (`init(sending:)`) and a receiver.
+        /// While it is set the transfer has a `resourceHash` but no parts and no advertisement, and
+        /// nothing of it has been sent.
+        public var preparation: ResourcePreparation.Request? = nil
+        /// Sender: the preparation is running (`.advertise` started it, `.prepared` ends it).
+        public var isPreparing: Bool = false
         // receiver
         public var randomHash: Data
         public var expectedParts: UInt64
@@ -100,43 +107,44 @@ public struct ResourceTransfer {
         public var hashmapHeight: Int
         public var waitingForHMU: Bool
 
-        /// Sender: build the resource from `data` over the link's session key.
+        /// Sender: build the resource from `data` over the link's session key, here and now. The
+        /// whole preparation runs in this initializer (`ResourcePreparation.make`), so it is for a
+        /// test or a caller already off the main thread; a reducer uses `init(preparing:)`.
         public init(sending data: Data, linkID: Data, sessionKey: Data, interfaceID: InterfaceID,
                     prefix: Data, randomHash: Data, sdu: Int, requestID: Data? = nil, isResponse: Bool = false,
                     segmentIndex: UInt64 = 1, totalSegments: UInt64 = 1, originalHash: Data? = nil,
                     totalDataSize: UInt64? = nil, rtt: Duration = .seconds(1),
                     advertisementTimeout: Duration? = nil, id: UUID = UUID()) {
+            let request = ResourcePreparation.Request(
+                data: data, sessionKey: sessionKey, prefix: prefix, randomHash: randomHash, sdu: sdu,
+                requestID: requestID, isResponse: isResponse, segmentIndex: segmentIndex,
+                totalSegments: totalSegments, originalHash: originalHash, totalDataSize: totalDataSize)
+            self.init(preparing: request, linkID: linkID, interfaceID: interfaceID, rtt: rtt,
+                      advertisementTimeout: advertisementTimeout, id: id)
+            self.adopt(ResourcePreparation.make(request))
+        }
+
+        /// Sender: host the resource `request` describes without preparing it. The transfer has its
+        /// `resourceHash` (one SHA-256 over the data) and nothing else; `.advertise` has it prepared
+        /// by the `resourcePreparer` dependency and advertises when `.prepared` brings the result.
+        public init(preparing request: ResourcePreparation.Request, linkID: Data, interfaceID: InterfaceID,
+                    rtt: Duration = .seconds(1), advertisementTimeout: Duration? = nil, id: UUID = UUID()) {
             self.id = id
             self.role = .sender
             self.advertisementTimeout = advertisementTimeout
             self.status = .idle
             self.interfaceID = interfaceID
             self.linkID = linkID
-            self.sessionKey = sessionKey
-            self.randomHash = randomHash
-            // Compress before encryption; use the compressed payload only when it is actually smaller
-            // (matches RNS). The resource hash and dataSize stay over the ORIGINAL data.
-            let compressed = Bzip2.compress(data)
-            let didCompress = (compressed?.count ?? .max) < data.count
-            let payload = didCompress ? compressed! : data
-            let stream = Resource.buildStream(data: payload, prefix: prefix, sessionKey: sessionKey)
-            let chunks = Resource.parts(stream: stream, sdu: sdu)
-            let mapHashes = chunks.map { Resource.mapHash(chunk: $0, randomHash: randomHash) }
-            let h = Resource.resourceHash(data: data, randomHash: randomHash)
-            self.parts = chunks
-            self.partMapHashes = mapHashes
-            self.resourceHash = h
-            self.expectedProof = Resource.expectedProof(data: data, hash: h)
-            self.expectedParts = UInt64(chunks.count)
+            self.sessionKey = request.sessionKey
+            self.randomHash = request.randomHash
+            self.preparation = request
+            self.parts = []
+            self.partMapHashes = []
+            self.resourceHash = request.resourceHash
+            self.expectedProof = Data()
+            self.expectedParts = 0
             self.receivedParts = [:]
-            let advFlags: UInt8 = 0x01 | (didCompress ? 0x02 : 0) | (totalSegments > 1 ? 0x04 : 0)
-                                       | (requestID != nil ? (isResponse ? 0x10 : 0x08) : 0)
-            self.advertisement = ResourceAdvertisement(
-                transferSize: UInt64(stream.count), dataSize: totalDataSize ?? UInt64(data.count),
-                numberOfParts: UInt64(chunks.count), hash: h, randomHash: randomHash,
-                originalHash: originalHash ?? h,
-                segmentIndex: segmentIndex, totalSegments: totalSegments, requestID: requestID, flags: advFlags,
-                hashmap: mapHashes.prefix(Resource.hashmapMaxLen).reduce(Data()) { $0 + $1 })
+            self.advertisement = nil
             self.window = ResourceWindow()
             self.consecutiveCompletedHeight = -1
             self.outstanding = []
@@ -151,6 +159,25 @@ public struct ResourceTransfer {
             self.hashmapHeight = 0
             self.waitingForHMU = false
         }
+
+        /// Sender: take the finished pieces. The transfer is then what `init(sending:)` builds.
+        mutating func adopt(_ prepared: ResourcePreparation) {
+            parts = prepared.parts
+            partMapHashes = prepared.partMapHashes
+            resourceHash = prepared.resourceHash
+            expectedProof = prepared.expectedProof
+            expectedParts = UInt64(prepared.parts.count)
+            advertisement = prepared.advertisement
+            preparation = nil
+            isPreparing = false
+        }
+
+        /// What the advertisement says of this transfer, or will say once it is prepared: a sender
+        /// still to be prepared has no advertisement, and its owner still has to tell a request's
+        /// or a response's Resource from a plain one.
+        public var requestID: Data? { advertisement?.requestID ?? preparation?.requestID }
+        public var isRequest: Bool { advertisement?.isRequest ?? preparation?.isRequest ?? false }
+        public var isResponse: Bool { advertisement?.isResponse ?? preparation?.isResponse ?? false }
 
         /// Receiver: accept an inbound resource on the given link. `establishmentCost`,
         /// `previousWindow` and `previousEIFR` are the link's (see their properties).
@@ -191,7 +218,12 @@ public struct ResourceTransfer {
     }
 
     public enum Action: Equatable {
+        /// Sender: send the advertisement. A sender still to be prepared (`init(preparing:)`) first
+        /// has itself prepared away from the reducer and advertises at `.prepared`; a second
+        /// `.advertise` while that runs does nothing.
         case advertise
+        /// Internal: the `resourcePreparer` finished. The sender takes the pieces and advertises.
+        case prepared(ResourcePreparation)
         case accept(Data)
         case received(Data)
         case receiverDeadline
@@ -221,6 +253,7 @@ public struct ResourceTransfer {
 
     @Dependency(\.continuousClock) var clock
     @Dependency(\.date) var date
+    @Dependency(\.resourcePreparer) var preparer
 
     public enum Const {
         static let maxRetries = 16
@@ -287,7 +320,7 @@ public struct ResourceTransfer {
         return factor * (3 * sdu) / eifr + grace + extraWait
     }
 
-    enum CancelID: Hashable { case watchdog }
+    enum CancelID: Hashable { case watchdog, preparation }
 
     public var body: some ReducerOf<Self> {
         Reduce { state, action in
@@ -407,8 +440,10 @@ public struct ResourceTransfer {
                 return .merge(.send(.delegate(.transmit(interfaceID, raw))), armReceiverWatchdog(&s))
             }
 
-            switch action {
-            case .advertise:
+            // The advertisement goes out, the sender's timers start and the transfer reports 0 of the
+            // whole: what `.advertise` does for a prepared sender, and `.prepared` once it is one.
+            // (On the reducer's own `state`, like `linkPacket`: taking it `inout` would overlap that.)
+            func advertiseNow() -> Effect<Action> {
                 guard state.role == .sender, state.status == .idle, let adv = state.advertisement,
                       let raw = linkPacket(.data, .resourceAdvertisement,
                                            Link.encrypt(adv.pack(), sessionKey: state.sessionKey))
@@ -418,6 +453,28 @@ public struct ResourceTransfer {
                 state.senderRTT = nil                                 // Resource.py:553
                 let started = progress(&state)                      // 0 of the whole: the transfer starts
                 return .merge(.send(.delegate(.transmit(state.interfaceID, raw))), armSenderWatchdog(state), started)
+            }
+
+            switch action {
+            case .advertise:
+                // Still to be prepared: the work goes to the preparer (live, away from the main
+                // thread) and `.prepared` advertises. Nothing is sent and no timer runs until then.
+                // The effect belongs to this transfer, so removing the transfer (the link closing)
+                // cancels it and a late result is dropped.
+                if let request = state.preparation {
+                    guard state.role == .sender, state.status == .idle, !state.isPreparing else { return .none }
+                    state.isPreparing = true
+                    return preparer.prepare(request)
+                        .map { Action.prepared($0) }
+                        .cancellable(id: CancelID.preparation)
+                }
+                return advertiseNow()
+
+            case let .prepared(prepared):
+                guard state.role == .sender, state.status == .idle, state.isPreparing,
+                      state.preparation != nil else { return .none }
+                state.adopt(prepared)
+                return advertiseNow()
 
             case let .accept(data):
                 guard state.role == .receiver, state.status == .idle,
@@ -448,7 +505,9 @@ public struct ResourceTransfer {
                 return .merge(request, progress(&state))              // 0 of the whole: the transfer starts
 
             case let .received(data):
-                guard let packet = Packet(raw: data), packet.destinationHash == state.linkID
+                // A sender still to be prepared has advertised nothing, so no packet is for it.
+                guard state.preparation == nil,
+                      let packet = Packet(raw: data), packet.destinationHash == state.linkID
                 else { return .none }
                 switch (state.role, packet.packetType, packet.context) {
                 case (.sender, .data, .resourceRequest):
@@ -743,6 +802,13 @@ public struct ResourceTransfer {
 
             case .cancel:
                 guard state.status != .complete, state.status != .failed else { return .none }
+                // Still to be prepared: nothing was advertised, so there is nothing to cancel on the
+                // wire. The preparation is stopped (its result dropped) and the transfer fails.
+                if state.preparation != nil {
+                    state.status = .failed
+                    state.isPreparing = false
+                    return .merge(.cancel(id: CancelID.preparation), .send(.delegate(.failed(rejected: false))))
+                }
                 let context: PacketContext = state.role == .sender ? .resourceInitiatorCancel : .resourceReceiverCancel
                 state.status = .failed
                 let cancel = linkPacket(.data, context,

@@ -74,12 +74,20 @@ private func plumbIncompressible(count: Int) -> Data {
 
 private func plumbTotal(_ t: ResourceTransfer.State) -> Int { t.parts.reduce(0) { $0 + $1.count } }
 
+/// A sender Resource is prepared away from the reducer: its parts and advertisement exist, and its
+/// ADV has left, only once `.prepared` has come back. Waits for the next one.
+@MainActor
+private func plumbPrepared(_ store: TestStore<SessionEventRecorder.State, SessionEventRecorder.Action>) async {
+    await store.receive { if case .session(.transfer(.element(_, .prepared))) = $0 { return true }; return false }
+}
+
 @Test @MainActor func linkPlumbingSenderProgressCarriesTheResourceHash() async {
     let store = plumbStore()
     await store.send(.session(.sendResource(Data("a resource sent out over the link".utf8))))
+    // `.sendResource` only APPENDS the transfer synchronously; it is prepared away from the reducer
+    // and the ADV (and its progress delegate) follow, so read `progress` only after draining.
+    await plumbPrepared(store)
     let t = store.state.session.transfers[0]
-    // `.sendResource` only APPENDS the transfer synchronously; the ADV (and its progress delegate)
-    // fire from the `.advertise` effect it schedules, so read `progress` only after draining.
     await store.skipReceivedActions(strict: false)
     #expect(store.state.progress == [.resourceProgress(hash: t.resourceHash, role: .sender, bytesDone: 0,
                                                        bytesTotal: plumbTotal(t), segment: 1, segments: 1)])
@@ -91,8 +99,10 @@ private func plumbTotal(_ t: ResourceTransfer.State) -> Int { t.parts.reduce(0) 
     let store = plumbStore()
     await store.send(.session(.sendResource(plumbIncompressible(count: LinkSession.maxEfficientSize + 100))))
     let oh = store.state.session.segmentedSend!.originalHash
+    await plumbPrepared(store)
     let first = store.state.session.transfers[0]
     await store.send(.session(.transfer(.element(id: first.id, action: .delegate(.concluded)))))
+    await plumbPrepared(store)
     let second = store.state.session.transfers.first { $0.advertisement?.segmentIndex == 2 }!
     #expect(second.resourceHash != oh)
     // Segment 2's own ADV/progress fire from the `.advertise` effect `.concluded` schedules.
@@ -122,6 +132,7 @@ private func plumbTotal(_ t: ResourceTransfer.State) -> Int { t.parts.reduce(0) 
 @Test @MainActor func linkPlumbingRequestResourcesReportNoProgress() async {
     let store = plumbStore()
     await store.send(.session(.sendRequest(path: "/big", data: MsgPack.encode(.bin(Data(repeating: 0x41, count: 1000))))))
+    await plumbPrepared(store)
     #expect(store.state.session.transfers.first?.advertisement?.isRequest == true)   // a Resource did start
     // Drain the `.advertise` effect's cascade before trusting the ABSENCE of a progress event —
     // otherwise this assertion would hold vacuously whether or not the guard exists.
@@ -144,6 +155,7 @@ private func plumbTotal(_ t: ResourceTransfer.State) -> Int { t.parts.reduce(0) 
 @Test @MainActor func linkPlumbingCancelResourceSendsTheCancelPacketAndNoFailure() async {
     let store = plumbStore()
     await store.send(.session(.sendResource(Data("cancel me".utf8))))
+    await plumbPrepared(store)                                                 // the ADV has left
     let hash = store.state.session.transfers[0].resourceHash
     await store.send(.session(.cancelResource(hash: hash)))
     await store.skipReceivedActions(strict: false)
@@ -159,6 +171,7 @@ private func plumbTotal(_ t: ResourceTransfer.State) -> Int { t.parts.reduce(0) 
     let store = plumbStore()
     await store.send(.session(.sendResource(plumbIncompressible(count: LinkSession.maxEfficientSize + 100))))
     let oh = store.state.session.segmentedSend!.originalHash
+    await plumbPrepared(store)                                                 // segment 1's ADV has left
     await store.send(.session(.cancelResource(hash: oh)))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.session.segmentedSend == nil)
@@ -185,6 +198,7 @@ private func plumbTotal(_ t: ResourceTransfer.State) -> Int { t.parts.reduce(0) 
 @Test @MainActor func linkPlumbingCancelResourceForAnUnknownHashDoesNothing() async {
     let store = plumbStore()
     await store.send(.session(.sendResource(Data("keep me".utf8))))
+    await plumbPrepared(store)
     await store.send(.session(.cancelResource(hash: Data(repeating: 0xEE, count: 32))))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.transmits.count == 1)                                  // the ADV only

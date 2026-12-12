@@ -65,30 +65,46 @@ private final class TransferPair {
     /// How many frames of each node's output the pump has delivered to the other.
     var forwardedA = 0
     var forwardedB = 0
+    /// The hash of every message B's node reported as received, in order: what B's user was shown.
+    /// (The stores are not exhaustive, so a second report of one message would otherwise go unseen.)
+    let shownToB = LockIsolated<[Data]>([])
 
     var bDeliveryHash: Data { LXMessage.deliveryHash(identityHash: bIdentity.hash) }
 
     /// `stampGeneratorA`: A's stamp searches, when a test wants other than the dependency's default.
+    /// `preparerA`: how A prepares an outgoing Resource, when a test wants the gap between asking
+    /// and advertising held open (the test default prepares in place).
     init(configureA: (inout LXMFNode.State) -> Void = { _ in },
          configureB: (inout LXMFNode.State) -> Void = { _ in },
-         stampGeneratorA: LXMFStampGenerator? = nil) {
-        let nodeA = TransferPair.makeNode("a", aIdentity, sentA, clock, configureA, stampGeneratorA)
+         stampGeneratorA: LXMFStampGenerator? = nil,
+         preparerA: ResourcePreparer? = nil) {
+        let nodeA = TransferPair.makeNode("a", aIdentity, sentA, clock, configureA, stampGeneratorA, preparerA,
+                                          LockIsolated([]))
         a = nodeA.0
         eventsA = nodeA.1
-        let nodeB = TransferPair.makeNode("b", bIdentity, sentB, clock, configureB, nil)
+        let nodeB = TransferPair.makeNode("b", bIdentity, sentB, clock, configureB, nil, nil, shownToB)
         b = nodeB.0
         eventsB = nodeB.1
     }
 
     private static func makeNode(_ host: String, _ identity: Identity, _ sent: LockIsolated<[Data]>,
                                  _ clock: TestClock<Duration>, _ configure: (inout LXMFNode.State) -> Void,
-                                 _ stampGenerator: LXMFStampGenerator?)
+                                 _ stampGenerator: LXMFStampGenerator?, _ preparer: ResourcePreparer?,
+                                 _ shown: LockIsolated<[Data]>)
         -> (TestStore<LXMFNode.State, LXMFNode.Action>, AsyncStream<TCPEvent>.Continuation) {
         let events = AsyncStream<TCPEvent>.makeStream()
         var state = LXMFNode.State(identity: identity,
                                    endpoint: TCPEndpoint.State(host: host, port: 4242, reconnectOnDrop: false))
         configure(&state)
-        let store = TestStore(initialState: state) { LXMFNode() } withDependencies: {
+        let store = TestStore(initialState: state) {
+            CombineReducers {
+                LXMFNode()
+                Reduce<LXMFNode.State, LXMFNode.Action> { _, action in
+                    if case let .delegate(.messageReceived(message, _, _)) = action { shown.withValue { $0.append(message.hash) } }
+                    return .none
+                }
+            }
+        } withDependencies: {
             $0.tcpConnection = TCPConnection(open: { _, _ in events.stream },
                                              send: { d in sent.withValue { $0.append(d) } },
                                              close: { })
@@ -100,6 +116,7 @@ private final class TransferPair {
             }
             $0.uuid = .incrementing
             if let stampGenerator { $0.lxmfStampGenerator = stampGenerator }
+            if let preparer { $0.resourcePreparer = preparer }
         }
         store.exhaustivity = .off
         return (store, events.continuation)
@@ -186,6 +203,13 @@ private final class TransferPair {
             }
         }
         return true
+    }
+
+    /// Carry frames both ways until neither node writes anything more.
+    func settle() async {
+        _ = await pump(skipEvery: 5, until: { false })
+        await a.skipReceivedActions(strict: false)
+        await b.skipReceivedActions(strict: false)
     }
 
     func stop() async {
@@ -468,5 +492,121 @@ private final class TransferPair {
     #expect(p.a.state.router.succeededMessages.contains(msg.hash))
     #expect(p.a.state.pendingFallbacks.isEmpty)
     #expect(!p.b.state.router.seen.contains(msg.hash))
+    await p.stop()
+}
+
+// MARK: The gap between asking for a Resource and advertising it
+//
+// Live, an outgoing Resource is prepared (compressed, encrypted, cut into parts) away from the
+// reducer and advertised when the result comes back (`ResourcePreparer`). In every other scenario
+// of this bundle the test default prepares it in place, so that gap has no width. These two hold
+// it open with a `PreparationGate` on A and let the two things a person can do in it happen there:
+// cancel the message, and lose the link. The session's own behaviour in the gap is covered in
+// ReTiCATransportTests (ResourcePreparationOffMainTests, whose header has the scenario matrix).
+
+/// A message cancelled while its Resource is still being prepared: the preparation is dropped,
+/// nothing of it reaches the wire or B, nothing is left behind on the link, and the next message on
+/// that same link is delivered, once.
+@Test(.timeLimit(.minutes(5))) @MainActor func transferEndToEndCancelWhileTheResourceIsPreparedFreesTheLink() async {
+    let gate = PreparationGate()
+    let p = TransferPair(preparerA: gate.preparer)
+    await p.connectAndIntroduce()
+    let msg = p.attachmentMessage(bytes: transferIncompressible(count: 200_000))
+    let key = LXMFRouter.DeliveryKey.delivery(msg.hash)
+    await p.a.send(.sendMessage(message: msg, fallbackToPropagation: false))
+    let held = await p.pump(skipEvery: 5, until: { gate.started.count == 1 })
+    #expect(held, "the Resource was never handed to the preparer")
+    await p.settle()
+    guard let link = p.a.state.directLinks[p.bDeliveryHash] else {
+        Issue.record("no link to B")
+        return
+    }
+    // The copy is on the link and known by its hash before anything is advertised.
+    #expect(p.a.state.router.linkResourceInFlight[link] == key)
+    #expect(p.a.state.outboundTransfers[link] != nil, "the cancel has a hash to name")
+    #expect(p.b.state.endpoint.links.allSatisfy { $0.transfers.isEmpty }, "nothing was advertised")
+    let wrote = p.sentA.value.count
+
+    await p.a.send(.cancelOutbound(messageHash: msg.hash))
+    await p.a.receive(.delegate(.deliveryCancelled(messageHash: msg.hash)))
+    await p.settle()
+    #expect(gate.cancelled == 1 && gate.waiting == 0, "the preparation was dropped, not finished")
+    #expect(p.sentA.value.count == wrote, "a Resource never advertised has nothing to take back")
+    #expect(p.a.state.router.pendingDeliveries[key] == nil)
+    #expect(p.a.state.outboundTransfers.isEmpty && p.a.state.router.linkResourceInFlight.isEmpty)
+    #expect(p.a.state.transferProgress[key] == nil)
+    #expect(p.a.state.endpoint.links.allSatisfy { $0.transfers.isEmpty })
+    #expect(p.b.state.endpoint.links.allSatisfy { $0.transfers.isEmpty } && p.b.state.inboundProgress.isEmpty)
+
+    // The link is free: the next message goes out on it.
+    let next = p.attachmentMessage(bytes: transferIncompressible(count: 50_000))
+    let nextKey = LXMFRouter.DeliveryKey.delivery(next.hash)
+    await p.a.send(.sendMessage(message: next, fallbackToPropagation: false))
+    let heldAgain = await p.pump(skipEvery: 5, until: { gate.started.count == 2 })
+    #expect(heldAgain, "the next message never reached the preparer")
+    #expect(gate.release())
+    let delivered = await p.pump(skipEvery: 5, until: {
+        p.a.state.router.succeededMessages.contains(next.hash) && p.b.state.router.seen.contains(next.hash)
+    })
+    #expect(delivered, "the next message was not delivered")
+    await p.settle()
+    #expect(p.shownToB.value == [next.hash], "B is shown the second message once, and never the cancelled one")
+    #expect(p.a.state.directLinks[p.bDeliveryHash] == link, "on the same link")
+    #expect(p.a.state.router.pendingDeliveries[nextKey] == nil && !p.a.state.router.succeededMessages.contains(msg.hash))
+    #expect(gate.started.count == 2 && gate.cancelled == 1, "one preparation per message, none repeated")
+    #expect(p.a.state.outboundTransfers.isEmpty && p.a.state.router.linkResourceInFlight.isEmpty)
+    await p.stop()
+}
+
+/// The link closes (the peer tears it down) while a message's Resource is still being prepared:
+/// the preparation is dropped, and the message goes the way a transfer cut off by a closing link
+/// always went: a fresh link, the retry wait, a second attempt, delivered once.
+@Test(.timeLimit(.minutes(5))) @MainActor func transferEndToEndLinkClosingWhileTheResourceIsPreparedRetriesOnAFreshLink() async {
+    let gate = PreparationGate()
+    let p = TransferPair(preparerA: gate.preparer)
+    await p.connectAndIntroduce()
+    let msg = p.attachmentMessage(bytes: transferIncompressible(count: 200_000))
+    let key = LXMFRouter.DeliveryKey.delivery(msg.hash)
+    await p.a.send(.sendMessage(message: msg, fallbackToPropagation: false))
+    let held = await p.pump(skipEvery: 5, until: { gate.started.count == 1 })
+    #expect(held, "the Resource was never handed to the preparer")
+    await p.settle()
+    guard let oldLink = p.a.state.directLinks[p.bDeliveryHash] else {
+        Issue.record("no link to B")
+        return
+    }
+    #expect(p.a.state.router.pendingDeliveries[key]?.attempts == 1)
+
+    // B tears the link down; its LINKCLOSE reaches A while the preparation is still held.
+    await p.b.send(.endpoint(.closeLink(linkID: oldLink)))
+    var freshLink: Data?
+    let linked = await p.pump(skipEvery: 5, until: {
+        if let l = p.a.state.directLinks[p.bDeliveryHash], l != oldLink { freshLink = l; return true }
+        return false
+    })
+    #expect(linked, "no fresh link came up")
+    guard let fresh = freshLink else { return }
+    await p.settle()
+    #expect(gate.cancelled == 1 && gate.waiting == 0, "the preparation went with the link")
+    #expect(p.a.state.outboundTransfers[oldLink] == nil && p.a.state.router.linkResourceInFlight[oldLink] == nil)
+    #expect(p.a.state.router.pendingDeliveries[key]?.phase == .retrying)
+    #expect(p.shownToB.value.isEmpty)
+
+    // The copy waits out its retry, then is prepared again for the fresh link: attempt 2.
+    await p.clock.advance(by: .seconds(LXMFDelivery.retryWaitSeconds))
+    let heldAgain = await p.pump(skipEvery: 5, until: { gate.started.count == 2 })
+    #expect(heldAgain, "the retry never reached the preparer")
+    await p.a.skipReceivedActions(strict: false)
+    #expect(p.a.state.router.pendingDeliveries[key]?.attempts == 2)
+    #expect(p.a.state.router.linkResourceInFlight[fresh] == key)
+    #expect(gate.release())
+    let delivered = await p.pump(skipEvery: 5, until: {
+        p.a.state.router.succeededMessages.contains(msg.hash) && p.b.state.router.seen.contains(msg.hash)
+    })
+    #expect(delivered, "the retry was not delivered")
+    await p.settle()
+    #expect(p.shownToB.value == [msg.hash], "delivered once")
+    #expect(gate.started.count == 2 && gate.cancelled == 1, "one preparation per attempt")
+    #expect(p.a.state.outboundTransfers.isEmpty && p.a.state.router.linkResourceInFlight.isEmpty)
     await p.stop()
 }
