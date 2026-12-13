@@ -11,8 +11,10 @@ import Foundation
 /// (`PropagationStore.insert(admitted:)`).
 ///
 /// The rules are the ones `PropagationStore.ingest` and `LXMFServiceNode` applied in one step before:
-/// `make` calls `PropagationStore.admit` for an entry to store and `LXStamper.validatePnStamp` for
-/// the others, so which entries are accepted and which refused is decided by the same two functions.
+/// `make` calls `PropagationStore.assess` for an entry to store and `LXStamper.assessPnStamp` for
+/// the others: the functions `PropagationStore.admit` and `LXStamper.validatePnStamp` are defined
+/// by, which also say why an entry is refused. So which entries are accepted and which refused is
+/// decided by the same two rules.
 /// Everything that needs the store (is the id already held, is the entry byte-identical to a stored
 /// one, has the message been delivered here before) is decided by the node before it builds the
 /// request and again when it applies the result; `make` sees no store.
@@ -70,11 +72,17 @@ public enum PropagationIntake {
         /// with. At a cost above 0 it is recognised before any workblock is derived, as `ingest`
         /// skips an id it has just stored.
         case repeated
-        /// Refused: too short, or its stamp is under the acceptance cost (at cost 0: no destination
-        /// hash, or an entry for this device shorter than a message).
-        case refused
+        /// Refused, and why: too short, or its stamp is under the acceptance cost, with the value it
+        /// does have (at cost 0, `.tooShort` only: no destination hash, or an entry for this device
+        /// shorter than a message).
+        case refused(PropagationStore.Refusal)
         /// Not judged: a decisive entry before it refused the batch.
         case unjudged
+
+        public var isRefused: Bool {
+            if case .refused = self { return true }
+            return false
+        }
     }
 
     public struct Result: Equatable, Sendable {
@@ -82,10 +90,14 @@ public enum PropagationIntake {
         public var outcomes: [Outcome]
         /// A decisive item was refused. Nothing in `outcomes` is then to be stored or delivered.
         public var rejected: Bool
+        /// The stamp workblocks derived for the request: one per item validated, whatever the
+        /// verdict. None for an item too short, repeated or not judged, and none at cost 0.
+        public var validated: Int
 
-        public init(outcomes: [Outcome], rejected: Bool) {
+        public init(outcomes: [Outcome], rejected: Bool, validated: Int = 0) {
             self.outcomes = outcomes
             self.rejected = rejected
+            self.validated = validated
         }
     }
 
@@ -148,28 +160,45 @@ public enum PropagationIntake {
         let accepted = max(0, target - flexibility)
         let stamped = target > 0
 
+        /// `PropagationStore.admit`'s verdict for an entry to store, with its reason.
+        func admission(_ item: Item) -> Outcome {
+            switch PropagationStore.assess(lxmfData: item.entry, receivedAt: request.receivedAt,
+                                           targetStampCost: target, stampCostFlexibility: flexibility) {
+            case let .admitted(entry): return .admitted(entry)
+            case let .refused(why): return .refused(why)
+            }
+        }
+
         func judge(_ item: Item) -> Outcome {
             if !stamped {
                 // Cost 0: nothing is validated (`admit`'s rule for an entry to store).
                 if item.own {
                     let core = LXMFPropagation.strippedCore(lxmfData: item.entry)
                     // Reference handles only `len(lxmf_data) >= LXMF_OVERHEAD` (LXMRouter.py:2832).
-                    return core.count >= LXMessage.lxmfOverhead ? .own(core: core, stampedHash: nil) : .refused
+                    return core.count >= LXMessage.lxmfOverhead ? .own(core: core, stampedHash: nil) : .refused(.tooShort)
                 }
                 guard item.wanted else { return .valid }
-                return PropagationStore.admit(lxmfData: item.entry, receivedAt: request.receivedAt,
-                                              targetStampCost: target, stampCostFlexibility: flexibility)
-                    .map(Outcome.admitted) ?? .refused
+                return admission(item)
             }
-            if !item.own, item.wanted {
-                return PropagationStore.admit(lxmfData: item.entry, receivedAt: request.receivedAt,
-                                              targetStampCost: target, stampCostFlexibility: flexibility)
-                    .map(Outcome.admitted) ?? .refused
+            if !item.own, item.wanted { return admission(item) }
+            switch LXStamper.assessPnStamp(transientData: item.entry, targetCost: accepted) {
+            case .tooShort:
+                return .refused(.tooShort)
+            case let .underCost(value):
+                return .refused(.underCost(value: value))
+            case let .valid(_, core, _, _):
+                guard item.own, item.wanted else { return .valid }
+                return .own(core: core, stampedHash: Crypto.fullHash(item.entry))
             }
-            guard let validated = LXStamper.validatePnStamp(transientData: item.entry, targetCost: accepted)
-            else { return .refused }
-            guard item.own, item.wanted else { return .valid }
-            return .own(core: validated.lxmfData, stampedHash: Crypto.fullHash(item.entry))
+        }
+
+        /// The workblocks derived so far: at a cost above 0 every judged item but one refused on
+        /// its length cost one.
+        var validated = 0
+        func judged(_ item: Item) -> Outcome {
+            let outcome = judge(item)
+            if stamped, outcome != .refused(.tooShort) { validated += 1 }
+            return outcome
         }
 
         var outcomes = [Outcome?](repeating: nil, count: request.items.count)
@@ -177,10 +206,10 @@ public enum PropagationIntake {
         // after the first refusal.
         for (index, item) in request.items.enumerated() where item.decisive {
             if stop() { return nil }
-            let outcome = judge(item)
+            let outcome = judged(item)
             outcomes[index] = outcome
-            if outcome == .refused {
-                return Result(outcomes: outcomes.map { $0 ?? .unjudged }, rejected: true)
+            if outcome.isRefused {
+                return Result(outcomes: outcomes.map { $0 ?? .unjudged }, rejected: true, validated: validated)
             }
         }
         var admitted = Set<Data>()
@@ -199,12 +228,12 @@ public enum PropagationIntake {
                     outcomes[index] = .repeated
                     continue
                 }
-                outcomes[index] = judge(item)
+                outcomes[index] = judged(item)
             }
             if case let .admitted(entry)? = outcomes[index], !admitted.insert(entry.transientId).inserted {
                 outcomes[index] = .repeated
             }
         }
-        return Result(outcomes: outcomes.map { $0 ?? .unjudged }, rejected: false)
+        return Result(outcomes: outcomes.map { $0 ?? .unjudged }, rejected: false, validated: validated)
     }
 }

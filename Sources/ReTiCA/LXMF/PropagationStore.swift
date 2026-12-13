@@ -225,23 +225,56 @@ public struct PropagationStore: Equatable, Sendable {
     /// `store.stampCostFlexibility` as it read them.
     public static func admit(lxmfData: Data, receivedAt: Date, targetStampCost: Double,
                              stampCostFlexibility: Double = 0) -> Entry? {
+        guard case let .admitted(entry) = assess(lxmfData: lxmfData, receivedAt: receivedAt,
+                                                 targetStampCost: targetStampCost,
+                                                 stampCostFlexibility: stampCostFlexibility) else { return nil }
+        return entry
+    }
+
+    /// Why `admit` refuses an entry.
+    public enum Refusal: Equatable, Sendable {
+        /// Too short to carry a stamp (144 bytes or fewer); at cost 0, too short to carry a
+        /// destination hash. No workblock was derived.
+        case tooShort
+        /// The stamp was validated and is worth `value`, less than the acceptance cost.
+        case underCost(value: Double)
+    }
+
+    /// `admit`'s verdict with its reason.
+    public enum Admission: Equatable, Sendable {
+        case admitted(Entry)
+        case refused(Refusal)
+    }
+
+    /// `admit`, saying why when it refuses: the same rule (`admit` is defined by this), the same one
+    /// workblock at a cost above 0, and for a stamp under the cost the value it does have, from the
+    /// hash that decided it. For a holder that reports what became of a batch
+    /// (`LXMFServiceNode.IntakeReport`).
+    public static func assess(lxmfData: Data, receivedAt: Date, targetStampCost: Double,
+                              stampCostFlexibility: Double = 0) -> Admission {
         let target = sanitizedTarget(targetStampCost, otherwise: LXMFPropagation.defaultPropagationStampCost)
         let flexibility = sanitizedNonNegative(stampCostFlexibility, otherwise: 0)
         if target > 0 {
-            guard let validated = LXStamper.validatePnStamp(transientData: lxmfData,
-                                                            targetCost: max(0, target - flexibility)),
-                  let dest = LXMFPropagation.destinationHash(lxmfData: validated.lxmfData) else { return nil }
-            // The full stamped bytes are kept, so PN→PN sync re-delivers the stamped entry and the
-            // receiving PN validates it and arrives at the same transient_id.
-            return Entry(transientId: validated.transientId, destinationHash: dest, lxmfData: lxmfData,
-                         stampValue: validated.value, receivedAt: receivedAt, sequence: 0)
+            switch LXStamper.assessPnStamp(transientData: lxmfData, targetCost: max(0, target - flexibility)) {
+            case .tooShort:
+                return .refused(.tooShort)
+            case let .underCost(value):
+                return .refused(.underCost(value: value))
+            case let .valid(transientId, stampless, value, _):
+                // An entry long enough to carry a stamp is long enough to carry a destination hash.
+                guard let dest = LXMFPropagation.destinationHash(lxmfData: stampless) else { return .refused(.tooShort) }
+                // The full stamped bytes are kept, so PN→PN sync re-delivers the stamped entry and the
+                // receiving PN validates it and arrives at the same transient_id.
+                return .admitted(Entry(transientId: transientId, destinationHash: dest, lxmfData: lxmfData,
+                                       stampValue: value, receivedAt: receivedAt, sequence: 0))
+            }
         }
         // targetStampCost == 0: accept without stamp validation (backward-compat / test helper path).
         // Strip the trailing stamp if present (> destHash(16) + stamp(32) bytes), otherwise use as-is.
-        guard let dest = LXMFPropagation.destinationHash(lxmfData: lxmfData) else { return nil }
+        guard let dest = LXMFPropagation.destinationHash(lxmfData: lxmfData) else { return .refused(.tooShort) }
         let core = LXMFPropagation.strippedCore(lxmfData: lxmfData)
-        return Entry(transientId: LXMFPropagation.transientId(lxmfData: core), destinationHash: dest,
-                     lxmfData: lxmfData, stampValue: nil, receivedAt: receivedAt, sequence: 0)
+        return .admitted(Entry(transientId: LXMFPropagation.transientId(lxmfData: core), destinationHash: dest,
+                               lxmfData: lxmfData, stampValue: nil, receivedAt: receivedAt, sequence: 0))
     }
 
     /// Stores entries that were admitted away from the store (`PropagationIntake.make`, which runs

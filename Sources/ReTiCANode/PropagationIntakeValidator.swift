@@ -91,8 +91,9 @@ extension LXMFServiceNode {
             public var source: Data?
             /// When the container arrived: the `receivedAt` of every entry stored from it.
             public var arrivedAt: Date
-            /// The container's size.
+            /// The container's size, and how many entries it carries (for the batch's report).
             public var bytes: Int
+            public var entryCount: Int
             /// The transient id each entry would be stored under if it is accepted, for `holds`.
             /// Not the entries addressed to this device, which are delivered and never stored.
             public var transientIds: Set<Data>
@@ -104,6 +105,10 @@ extension LXMFServiceNode {
             /// how many items that request has.
             var steps: [Step]?
             var asked = 0
+            /// When the batch was started, and the stamp cost it is validated at
+            /// (`max(0, cost - flexibility)`): for its report.
+            var startedAt: Date?
+            var acceptedCost = 0.0
 
             public var isValidating: Bool { steps != nil }
         }

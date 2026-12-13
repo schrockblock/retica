@@ -1413,6 +1413,16 @@ import ComposableArchitecture
         }
         return false
     }
+    // The batch's report for the host's trace follows them: refused whole, its one entry too short
+    // to carry a stamp, nothing validated or stored.
+    await store.receive { action in
+        if case let .delegate(.incomingBatchHandled(report)) = action {
+            #expect(report.path == .packet && report.rejected && report.tooShort == 1)
+            #expect(report.validated == 0 && report.stored == 0)
+            return true
+        }
+        return false
+    }
     // Nothing must have been stored.
     #expect(store.state.pn.store.count == 0, "invalid-stamp offer must not be stored")
 

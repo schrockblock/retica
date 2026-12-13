@@ -16,6 +16,8 @@ private struct Stamped: Sendable {
     var bytes: Data
     var core: Data
     var tid: Data
+    /// The stamp's value at the PN workblock.
+    var value: Double
 }
 
 private let fixtures = LockedBox<[String: Stamped]>([:])
@@ -44,7 +46,8 @@ private func stamped(_ label: String, valid: Bool = true, other: Bool = false) -
         n += 1
         guard LXStamper.stampValid(stamp: stamp, targetCost: cost, workblock: workblock) == valid else { continue }
         if toSkip > 0 { toSkip -= 1; continue }
-        let made = Stamped(bytes: core + stamp, core: core, tid: tid)
+        let made = Stamped(bytes: core + stamp, core: core, tid: tid,
+                           value: LXStamper.stampValue(workblock: workblock, stamp: stamp))
         fixtures.withValue { $0[key] = made }
         return made
     }
@@ -69,7 +72,7 @@ private func request(_ items: [PropagationIntake.Item], cost: Double = cost) -> 
     @Test(arguments: [4.0, 0.0], [nil, 400] as [Int?])
     func judgedThenInsertedIsWhatOneStepIngests(cost: Double, limit: Int?) {
         let a = stamped("a"), b = stamped("b"), c = stamped("c")
-        let refused = stamped("r", valid: false).bytes
+        let r = stamped("r", valid: false), refused = r.bytes
         let entries = [Data(repeating: 0x33, count: 100), a.bytes, a.bytes, refused, refused,
                        stamped("a", other: true).bytes, b.bytes, c.bytes]
         let empty = PropagationStore(storageLimitBytes: limit ?? 1_000_000, targetStampCost: cost)
@@ -93,9 +96,12 @@ private func request(_ items: [PropagationIntake.Item], cost: Double = cost) -> 
         #expect(two == one, "the same entries, times and order")
         #expect(got.added == expected.added && got.evicted == expected.evicted)
         #expect(!result.rejected && result.outcomes.count == entries.count)
+        #expect(result.validated == inOneStep, "and the result says how many")
         if cost > 0 {
-            #expect(result.outcomes[0] == .refused && result.outcomes[2] == .repeated && result.outcomes[5] == .repeated)
-            #expect(result.outcomes[3] == .refused && result.outcomes[4] == .refused)
+            #expect(result.outcomes[0] == .refused(.tooShort))
+            #expect(result.outcomes[2] == .repeated && result.outcomes[5] == .repeated)
+            let underCost = PropagationIntake.Outcome.refused(.underCost(value: r.value))
+            #expect(result.outcomes[3] == underCost && result.outcomes[4] == underCost, "refused, with what it is worth")
         }
         #expect((limit != nil) == !expected.evicted.isEmpty, "the limit is the one that evicts")
     }
@@ -126,15 +132,16 @@ private func request(_ items: [PropagationIntake.Item], cost: Double = cost) -> 
         func decisive(_ entry: Stamped) -> PropagationIntake.Item { .init(entry: entry.bytes, decisive: true) }
 
         let (second, costOfSecond) = workblocks { PropagationIntake.make(request([decisive(good), decisive(bad), decisive(later)])) }
-        #expect(second.rejected && costOfSecond == 2)
-        #expect(second.outcomes.count == 3 && second.outcomes[1] == .refused && second.outcomes[2] == .unjudged)
+        let underCost = PropagationIntake.Outcome.refused(.underCost(value: bad.value))
+        #expect(second.rejected && costOfSecond == 2 && second.validated == 2)
+        #expect(second.outcomes.count == 3 && second.outcomes[1] == underCost && second.outcomes[2] == .unjudged)
 
         let (first, costOfFirst) = workblocks { PropagationIntake.make(request([decisive(bad), decisive(good)])) }
-        #expect(first.rejected && costOfFirst == 1)
-        #expect(first.outcomes == [.refused, .unjudged])
+        #expect(first.rejected && costOfFirst == 1 && first.validated == 1)
+        #expect(first.outcomes == [underCost, .unjudged])
 
         let (none, costOfNone) = workblocks { PropagationIntake.make(request([decisive(good), decisive(later)])) }
-        #expect(!none.rejected && costOfNone == 2, "an accepted entry is validated once")
+        #expect(!none.rejected && costOfNone == 2 && none.validated == 2, "an accepted entry is validated once")
         let admitted = none.outcomes.compactMap { outcome -> Data? in
             if case let .admitted(entry) = outcome { return entry.transientId }
             return nil
@@ -143,7 +150,7 @@ private func request(_ items: [PropagationIntake.Item], cost: Double = cost) -> 
 
         // A refusal that is not decisive (a peer's sync) refuses that entry alone.
         let (sync, _) = workblocks { PropagationIntake.make(request([.init(entry: bad.bytes), .init(entry: good.bytes)])) }
-        #expect(!sync.rejected && sync.outcomes.first == .refused)
+        #expect(!sync.rejected && sync.outcomes.first == underCost)
         if case .admitted? = sync.outcomes.last {} else { Issue.record("the valid entry beside it is admitted") }
     }
 
@@ -151,9 +158,9 @@ private func request(_ items: [PropagationIntake.Item], cost: Double = cost) -> 
     @Test func aVerdictOnlyItemIsJudgedAndNotAdmitted() {
         let good = stamped("a"), bad = stamped("r", valid: false)
         let (valid, one) = workblocks { PropagationIntake.make(request([.init(entry: good.bytes, wanted: false, decisive: true)])) }
-        #expect(valid == .init(outcomes: [.valid], rejected: false) && one == 1)
+        #expect(valid == .init(outcomes: [.valid], rejected: false, validated: 1) && one == 1)
         let (invalid, other) = workblocks { PropagationIntake.make(request([.init(entry: bad.bytes, wanted: false, decisive: true)])) }
-        #expect(invalid == .init(outcomes: [.refused], rejected: true) && other == 1)
+        #expect(invalid == .init(outcomes: [.refused(.underCost(value: bad.value))], rejected: true, validated: 1) && other == 1)
         let atZero = PropagationIntake.make(request([.init(entry: bad.bytes, wanted: false, decisive: true)], cost: 0))
         #expect(atZero == .init(outcomes: [.valid], rejected: false), "at cost 0 nothing is refused for its stamp")
     }
@@ -166,15 +173,115 @@ private func request(_ items: [PropagationIntake.Item], cost: Double = cost) -> 
         let (result, derived) = workblocks {
             PropagationIntake.make(request([.init(entry: good.bytes, own: true), .init(entry: bad.bytes, own: true)]))
         }
-        #expect(derived == 2 && !result.rejected)
-        #expect(result.outcomes == [.own(core: good.core, stampedHash: Crypto.fullHash(good.bytes)), .refused])
+        #expect(derived == 2 && !result.rejected && result.validated == 2)
+        #expect(result.outcomes == [.own(core: good.core, stampedHash: Crypto.fullHash(good.bytes)),
+                                    .refused(.underCost(value: bad.value))])
 
         let short = Data(repeating: 0x11, count: 20)
         let (atZero, none) = workblocks {
             PropagationIntake.make(request([.init(entry: good.bytes, own: true), .init(entry: short, own: true)], cost: 0))
         }
-        #expect(none == 0)
-        #expect(atZero.outcomes == [.own(core: LXMFPropagation.strippedCore(lxmfData: good.bytes), stampedHash: nil), .refused])
+        #expect(none == 0 && atZero.validated == 0)
+        #expect(atZero.outcomes == [.own(core: LXMFPropagation.strippedCore(lxmfData: good.bytes), stampedHash: nil),
+                                    .refused(.tooShort)])
+    }
+
+    // MARK: Why an entry is refused (for the batch report)
+
+    /// `assessPnStamp` is `validatePnStamp` with the reason: valid for the same entries with the same
+    /// result, and for the others "too short" (144 bytes, no workblock) or "under the cost" with the
+    /// value the stamp does have, which is `stampValue`'s. One workblock each, as before, at 145
+    /// bytes too. Both sides of the cost: the same stamp is valid at the cost it is worth and under
+    /// the cost one grid step above.
+    @Test func theAssessmentIsTheVerdictWithItsReason() throws {
+        let good = stamped("a"), bad = stamped("r", valid: false)
+        let short = Data(repeating: 0x33, count: LXStamper.minimumStampedEntryLength - 1)
+        let shortest = Data(repeating: 0x33, count: LXStamper.minimumStampedEntryLength)
+
+        let (valid, forValid) = workblocks { LXStamper.assessPnStamp(transientData: good.bytes, targetCost: cost) }
+        let verdict = try #require(LXStamper.validatePnStamp(transientData: good.bytes, targetCost: cost))
+        #expect(valid == .valid(transientId: verdict.transientId, lxmfData: verdict.lxmfData, value: verdict.value,
+                                stamp: verdict.stamp))
+        #expect(verdict.transientId == good.tid && verdict.value == good.value && good.value >= cost && forValid == 1)
+
+        let (under, forUnder) = workblocks { LXStamper.assessPnStamp(transientData: bad.bytes, targetCost: cost) }
+        #expect(under == .underCost(value: bad.value) && bad.value < cost && forUnder == 1)
+        #expect(LXStamper.validatePnStamp(transientData: bad.bytes, targetCost: cost) == nil)
+
+        let (tooShort, forShort) = workblocks { LXStamper.assessPnStamp(transientData: short, targetCost: cost) }
+        #expect(tooShort == .tooShort && forShort == 0, "refused on its length, before any workblock")
+        #expect(LXStamper.validatePnStamp(transientData: short, targetCost: cost) == nil)
+        let (longEnough, forLongEnough) = workblocks { LXStamper.assessPnStamp(transientData: shortest, targetCost: 0) }
+        #expect(forLongEnough == 1, "145 bytes is validated")
+        if case .valid = longEnough {} else { Issue.record("at cost 0 every stamp is valid") }
+
+        // The cost's two sides, with one stamp.
+        if case .valid = LXStamper.assessPnStamp(transientData: bad.bytes, targetCost: bad.value) {} else {
+            Issue.record("a stamp meets the cost it is worth")
+        }
+        #expect(LXStamper.assessPnStamp(transientData: bad.bytes, targetCost: bad.value + 1.0 / 256)
+                == .underCost(value: bad.value))
+        #expect(LXStamper.validatePnStamp(transientData: bad.bytes, targetCost: bad.value) != nil)
+        #expect(LXStamper.validatePnStamp(transientData: bad.bytes, targetCost: bad.value + 1.0 / 256) == nil)
+    }
+
+    /// `PropagationStore.assess` is `admit` with the reason: the same entry admitted, the same
+    /// workblock, and a refusal named. The flexibility lowers the cost for both alike.
+    @Test func theStoresAssessmentIsItsAdmissionWithTheReason() throws {
+        let good = stamped("a"), bad = stamped("r", valid: false)
+        let short = Data(repeating: 0x33, count: 100)
+        func assess(_ entry: Data, cost: Double = cost, flexibility: Double = 0) -> (PropagationStore.Admission, Int) {
+            workblocks { PropagationStore.assess(lxmfData: entry, receivedAt: t0, targetStampCost: cost,
+                                                 stampCostFlexibility: flexibility) }
+        }
+        func admit(_ entry: Data, cost: Double = cost, flexibility: Double = 0) -> PropagationStore.Entry? {
+            PropagationStore.admit(lxmfData: entry, receivedAt: t0, targetStampCost: cost, stampCostFlexibility: flexibility)
+        }
+
+        let admitted = try #require(admit(good.bytes))
+        #expect(assess(good.bytes) == (.admitted(admitted), 1) && admitted.stampValue == good.value)
+        #expect(assess(bad.bytes) == (.refused(.underCost(value: bad.value)), 1) && admit(bad.bytes) == nil)
+        #expect(assess(short) == (.refused(.tooShort), 0) && admit(short) == nil)
+
+        // The flexibility that just lets the refused one in, and the one a grid step short of it.
+        let enough = cost - bad.value
+        let lenient = try #require(admit(bad.bytes, flexibility: enough))
+        #expect(assess(bad.bytes, flexibility: enough).0 == .admitted(lenient))
+        #expect(assess(bad.bytes, flexibility: enough - 1.0 / 256).0 == .refused(.underCost(value: bad.value)))
+        #expect(admit(bad.bytes, flexibility: enough - 1.0 / 256) == nil)
+
+        // Cost 0: nothing is validated; only an entry with no destination hash is refused.
+        let atZero = try #require(admit(bad.bytes, cost: 0))
+        #expect(assess(bad.bytes, cost: 0) == (.admitted(atZero), 0) && atZero.stampValue == nil)
+        let noDestination = Data(repeating: 0x33, count: LXMessage.destinationLength - 1)
+        #expect(assess(noDestination, cost: 0) == (.refused(.tooShort), 0) && admit(noDestination, cost: 0) == nil)
+    }
+
+    /// `Result.validated` is the number of workblocks the request cost, for every kind of item
+    /// together: too short (none), valid, the same id again (none), under the cost, for this device,
+    /// wanted for its verdict only, and behind a decisive refusal (none). At cost 0 it is 0.
+    @Test func theResultCountsTheWorkblocksItCost() {
+        let a = stamped("a"), b = stamped("b"), bad = stamped("r", valid: false)
+        let short = Data(repeating: 0x33, count: 100)
+        let sync: [PropagationIntake.Item] = [
+            .init(entry: short), .init(entry: a.bytes), .init(entry: a.bytes), .init(entry: bad.bytes),
+            .init(entry: bad.bytes), .init(entry: b.bytes, own: true), .init(entry: bad.bytes, own: true),
+            .init(entry: short, own: true),
+        ]
+        let (whole, forSync) = workblocks { PropagationIntake.make(request(sync)) }
+        #expect(forSync == 5 && whole.validated == 5, "a, the refused one twice, and the two for this device")
+
+        let packet: [PropagationIntake.Item] = [
+            .init(entry: a.bytes, decisive: true), .init(entry: b.bytes, wanted: false, decisive: true),
+            .init(entry: short, decisive: true), .init(entry: bad.bytes, decisive: true),
+        ]
+        let (refusedOnLength, forPacket) = workblocks { PropagationIntake.make(request(packet)) }
+        #expect(refusedOnLength.rejected && forPacket == 2 && refusedOnLength.validated == 2,
+                "the two before the short one; the short one costs none and nothing behind it is judged")
+        #expect(refusedOnLength.outcomes[2] == .refused(.tooShort) && refusedOnLength.outcomes[3] == .unjudged)
+
+        let (atZero, none) = workblocks { PropagationIntake.make(request(sync + packet, cost: 0)) }
+        #expect(none == 0 && atZero.validated == 0)
     }
 
     /// `makeOffMain` gives what `make` gives, and nil (with no workblock derived) when its task is

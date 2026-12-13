@@ -87,6 +87,46 @@ import ComposableArchitecture
 //             world                         none: a world runs the test default, which validates in
 //                                           place, so no world scenario has a gap of any width
 //
+// THE REPORT (`LXMFServiceNode.IntakeReport`, one per batch applied, for the host's trace). What a
+// person sees is a line that says what became of every entry of a batch; each scenario above also
+// asserts its batch's report, and these hold the cells:
+//
+//  reported   a batch taken in hand         `aBatchIsReportedOnceWithWhatBecameOfEveryEntry` (the
+//                                           regression: one entry of each kind, every count exact)
+//             answered in the arrival       `aSyncOfEntriesAlreadyHeldIsAnsweredInTheArrival`,
+//                                           `aReplayedPacketIsProvedInTheArrival`
+//             never taken in hand           `onlyABatchTakenInHandIsReported` (no report)
+//             a result that does not fit,   `aResultNobodyIsWaitingForChangesNothing` (no report for
+//             a stray result                the dropped batch or the strays)
+//             live / in place               `liveTheValidationIsNotPartOfTheArrival`,
+//                                           `inPlaceABatchIsWholeWithinTheArrivalsSend`
+//  path and   a peer's sync / an upload /   the regression; `aClientsUploadIsStoredAndGoesToEveryPeer`
+//  source     a packet                      (no source); `aPacketIsProvedOnlyOnceItsEntryIsValidated`
+//  an entry   stored, held, own, too        `aPeersSyncCostsAndStoresWhatOneStepDid`: every entry of
+//  is placed  short, under cost, repeated   every mix is in exactly one count
+//  once       held by the time it is        `anEntryPutBackByALaunchInTheGapIsNotStoredTwice`;
+//             applied; purged in the gap    `anEntryPurgedInTheGapDoesNotComeBackAsHandled`
+//             unjudged, discarded           `aPacketIsRefusedWholeWhenAnyEntryIsInvalid` (the refusal
+//             (a refused packet)            first, and second)
+//             stored and evicted by its     `aSyncOverTheStorageLimitEvictsAsOneStepDid`: in `evicted`
+//             own batch (exception)         only
+//             held or own, and refusing     `aStoredMessageUnderAnotherStampIsJudgedForItsVerdictOnly`,
+//             its packet (exception)        `aMessageForThisDeviceInAPacketIsShownAndProved`: in two
+//  a refused  13 or more / 8 to 13 /        `refusedStampsAreCountedByWhatTheyAreWorth` (real stamps
+//  stamp's    under 8, and the highest      at cost 16, with flexibility 0 and 3);
+//  value                                    `refusedValuesFallIntoTheirBands` (both sides of 13 and 8)
+//  accepted   cost, cost less flexibility,  the regression (4); the row above (16, 13);
+//  cost       0                             `atCostZeroNoWorkblockIsDerivedAnywhere` (0, and the one
+//                                           refusal cost 0 has: no destination hash)
+//  times      nothing ahead / a batch       `anEntryKeepsTheTimeItsContainerArrived` (waited 0 and
+//             ahead; still in hand          595 s, validating 600 s, 1 and 0 still in hand)
+//  cost of    workblocks                    the regression and the outcome family: the reducer derives
+//  reporting                                none while applying, and `validated` is the validator's
+//                                           count; per batch, `aSecondPeersOverlappingSyncWaits...`
+//  level      LXStamper, PropagationStore,  `PropagationIntakeTests`: `assessPnStamp` and `assess` give
+//             PropagationIntake             `validatePnStamp`'s and `admit`'s verdicts with the reason
+//             the app's line                `SendTraceTests` in the app (the format, pinned)
+//
 // The cost guard: `aPeersSyncCostsAndStoresWhatOneStepDid` counts the workblocks derived for each
 // batch and requires the count `PropagationStore.ingest` derives for the same container, none of
 // them inside the reducer; the packet scenarios pin one per judged entry (the packet path derived
@@ -97,6 +137,9 @@ import ComposableArchitecture
 // delegate actions), how long a validation takes (the gate makes the gap as wide as the scenario
 // says, which no real thread would), and the process ending with batches in hand. The peers are
 // rows of the peer table, not nodes: what a peer does with an offer answer is not played out.
+// A report's times are the test clock's, so `validating` here is the gap the scenario made and not
+// a measurement. Nothing here says WHY the owner's node refused some 19,000 entries: the report is
+// the instrument, and the answer is in the lines a running node writes.
 
 // MARK: - Harness
 
@@ -117,6 +160,8 @@ private enum Out: Equatable, Sendable {
     /// The content of a message the node's client delivered.
     case delivered(Data)
     case stored([Data]), purged([Data]), peersChanged
+    /// What the node told its host became of one batch.
+    case report(LXMFServiceNode.IntakeReport)
 }
 
 private struct Recorded: Reducer {
@@ -135,6 +180,7 @@ private struct Recorded: Reducer {
             case let .delegate(.messagesStored(entries)): out = .stored(entries.map(\.transientId))
             case let .delegate(.messagesPurged(ids)): out = .purged(ids)
             case .delegate(.peersChanged): out = .peersChanged
+            case let .delegate(.incomingBatchHandled(report)): out = .report(report)
             default: out = nil
             }
             if let out { log.withValue { $0.append(out) } }
@@ -155,11 +201,12 @@ private let asksFour = PNAnnounce(timebase: 1, nodeState: true, perTransferLimit
 
 /// A node in node mode that accepts stamps worth `cost`, with our delivery destination registered,
 /// a client's link, and two peers in the table whose sync links are identified and validated.
-private func nodeState(_ ours: Identity = Identity(), cost: Double = cost, limit: Int? = nil,
+private func nodeState(_ ours: Identity = Identity(), cost: Double = cost, flexibility: Double = 0, limit: Int? = nil,
                        holding held: [Stamped] = []) -> LXMFServiceNode.State {
     var s = LXMFServiceNode.State(identity: ours, endpoint: tcpDriverEndpoint(host: "h", port: 4242, reconnectOnDrop: false),
                                   storageLimitBytes: limit ?? LXMFServiceNode.State.defaultStorageLimitBytes,
-                                  targetStampCost: cost, peering: .init(peeringCost: 8))
+                                  targetStampCost: cost, stampCostFlexibility: flexibility,
+                                  peering: .init(peeringCost: 8))
     if !held.isEmpty {
         let (added, _) = s.pn.store.ingest(container: container(held.map(\.bytes)), now: t0.addingTimeInterval(-60))
         precondition(added.count == held.count)
@@ -190,6 +237,16 @@ private final class Harness: @unchecked Sendable {
     var errors: [Data] { log.value.compactMap { if case let .sendOverLink(_, data) = $0 { return data }; return nil } }
     var responses: [Data] { log.value.compactMap { if case let .response(_, data) = $0 { return data }; return nil } }
     var delivered: [Data] { log.value.compactMap { if case let .delivered(content) = $0 { return content }; return nil } }
+    var reports: [LXMFServiceNode.IntakeReport] {
+        log.value.compactMap { if case let .report(report) = $0 { return report }; return nil }
+    }
+}
+
+/// The entries a report places: every entry of a container is in exactly one of these, but for the
+/// two exceptions `IntakeReport` states.
+private func accounted(_ report: LXMFServiceNode.IntakeReport) -> Int {
+    report.held + report.own + report.stored + report.tooShort + report.underCost.count
+        + report.repeated + report.unjudged + report.discarded
 }
 
 /// `validator` nil is the test default: validated in place, within the arrival's `store.send`.
@@ -440,6 +497,14 @@ func aPeersSyncCostsAndStoresWhatOneStepDid(_ mix: IntakeMix) async {
     #expect(handled(store, peerAHash) == Set(expected.added + identicalHeld), "the sender has handled what it sent")
     #expect(unhandled(store, peerBHash) == Set(expected.added), "the other peer is owed what is new")
     #expect(store.state.intake.isEmpty && gate.waiting == 0 && gate.started.count == 1)
+
+    // Its report places every entry once and counts the workblocks it cost.
+    #expect(h.reports.count == 1, "one report for the batch")
+    if let report = h.reports.first {
+        #expect(report.entries == entries.count && accounted(report) == entries.count, "every entry is placed once")
+        #expect(report.validated == inOneStep.count && report.stored == expected.added.count)
+        #expect(report.evicted == 0 && !report.rejected && report.source == peerAHash)
+    }
 }
 
 /// Over the storage limit, the same: the oldest entries are evicted and reported, whether they
@@ -465,6 +530,15 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(handled(store, peerAHash) == Set(expected.added), "an evicted id is in no peer's set")
     #expect(unhandled(store, peerBHash) == Set(expected.added))
     #expect(gate.workblocks == 3)
+
+    #expect(h.reports.count == 1)
+    if let report = h.reports.first {
+        #expect(report.stored == expected.added.count && report.evicted == expected.evicted.count)
+        // An entry stored and evicted again by its own batch is in `evicted` and in no other count.
+        let ownEvicted = expected.evicted.count - held.count
+        #expect((limit == 300) == (ownEvicted == 2))
+        #expect(report.entries == 3 && accounted(report) == 3 - ownEvicted && report.validated == 3)
+    }
 }
 
 /// A sync of nothing but entries the store holds asks the validator for nothing and is done within
@@ -479,6 +553,9 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(store.state.intake.isEmpty, "and nothing is in hand")
     #expect(handled(store, peerAHash) == Set(held.map(\.tid)))
     #expect(h.stored.isEmpty && store.state.pn.store.count == 3)
+    #expect(h.reports == [.init(path: .resource, source: peerAHash, bytes: container(held.map(\.bytes)).count,
+                                entries: 3, held: 3, acceptedCost: cost)],
+            "reported all the same: three held, nothing validated")
 }
 
 /// The test default validates in place: the batch is whole when the arrival's `send` returns, so
@@ -499,6 +576,7 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(workblocks.count == 3)
     #expect(h.stored == [entries[0].tid, entries[2].tid])
     #expect(store.withState { $0.intake.isEmpty })
+    #expect(h.reports.map(\.stored) == [2] && h.reports.map(\.validated) == [3], "and reported within it")
 }
 
 // MARK: - The other paths
@@ -515,6 +593,7 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(h.stored == [entry.tid] && gate.workblocks == 1)
     #expect(unhandled(store, peerAHash) == [entry.tid] && unhandled(store, peerBHash) == [entry.tid])
     #expect(h.proofs.isEmpty && h.closes.isEmpty && h.errors.isEmpty)
+    #expect(h.reports.map(\.path) == [.resource] && h.reports.map(\.source) == [nil], "reported as from no peer")
 }
 
 /// What the arrival refuses before looking at a stamp never reaches the validator, and costs no
@@ -571,6 +650,8 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(h.stored == [entry.tid])
     #expect(unhandled(store, peerAHash) == [entry.tid] && unhandled(store, peerBHash) == [entry.tid])
     #expect(h.errors.isEmpty && h.closes.isEmpty && store.state.intake.isEmpty)
+    #expect(h.reports == [.init(path: .packet, bytes: container([entry.bytes]).count, entries: 1, validated: 1,
+                                stored: 1, acceptedCost: cost)])
 }
 
 /// A packet whose stamp is invalid is answered with the error and a teardown of its link, once the
@@ -587,6 +668,9 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(h.closes == [clientLink])
     #expect(h.proofs.isEmpty && h.stored.isEmpty && store.state.pn.store.count == 0)
     #expect(store.state.intake.isEmpty)
+    #expect(h.reports == [.init(path: .packet, bytes: container([entry.bytes]).count, entries: 1, validated: 1,
+                                underCost: .init(below8: 1, highest: entry.value), rejected: true, acceptedCost: cost)],
+            "the report says what refused it, and what that stamp was worth")
 }
 
 /// A packet is all or nothing: one invalid stamp refuses it whole, valid entries included, and the
@@ -602,6 +686,12 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
         #expect(gate.workblocks == workblocks)
         #expect(h.errors == [invalidStampError] && h.closes == [clientLink] && h.proofs.isEmpty)
         #expect(h.stored.isEmpty && store.state.pn.store.count == 0, "the valid entry is not stored either")
+        // The valid entry is reported discarded when it was validated before the refusal, and not
+        // looked at when it came behind it.
+        #expect(h.reports == [.init(path: .packet, bytes: container(entries).count, entries: 2, validated: workblocks,
+                                    underCost: .init(below8: 1, highest: bad.value),
+                                    unjudged: workblocks == 1 ? 1 : 0, discarded: workblocks == 2 ? 1 : 0,
+                                    rejected: true, acceptedCost: cost)])
     }
 }
 
@@ -621,6 +711,8 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(h.proofs == [first, second], "proved at once")
     #expect(gate.started.count == 1 && gate.workblocks == 1, "the validator is not asked again")
     #expect(h.stored == [entry.tid] && store.state.intake.isEmpty)
+    #expect(h.reports.map(\.stored) == [1, 0] && h.reports.map(\.held) == [0, 1], "the replay is reported as held")
+    #expect(h.reports.map(\.validated) == [1, 0])
 }
 
 /// A packet carrying a stored message under ANOTHER stamp is not proved on the strength of the
@@ -643,6 +735,13 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
         #expect(h.closes == (valid ? [] : [clientLink]))
         #expect(h.stored.isEmpty, "nothing is stored again")
         #expect(store.state.pn.store.entries(forTransientIds: [held.tid]).map(\.lxmfData) == [held.bytes])
+        // Reported as held; and when its other stamp refused the packet, as that refusal too: the
+        // one entry is in two counts (the exception `IntakeReport` states).
+        #expect(h.reports == [.init(path: .packet, bytes: container([other.bytes]).count, entries: 1, held: 1,
+                                    validated: 1,
+                                    underCost: valid ? .init() : .init(below8: 1, highest: other.value),
+                                    rejected: !valid, acceptedCost: cost)])
+        #expect(h.reports.map(accounted) == [valid ? 1 : 2])
     }
 }
 
@@ -683,6 +782,12 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(h.delivered == [mine.content], "an invalid stamp is not shown")
     #expect(!store.state.client.router.downloadedTransientIds.contains(other.tid))
     #expect(store.state.intake.isEmpty)
+
+    // The three batches as reported: shown now, known already, refused.
+    #expect(h.reports.map(\.own) == [1, 1, 0])
+    #expect(h.reports.map(\.stored) == [1, 0, 0] && h.reports.map(\.held) == [0, 1, 0])
+    #expect(h.reports.map(\.validated) == [2, 0, 1] && h.reports.map(\.underCost.count) == [0, 0, 1])
+    #expect(h.reports.map(accounted) == [2, 2, 1])
 }
 
 /// The same in a client's packet: shown and proved once validated, never stored; a replay is proved
@@ -711,6 +816,12 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(gate.workblocks == 2)
     #expect(h.errors == [invalidStampError] && h.closes == [clientLink])
     #expect(h.proofs == [first, second] && h.delivered == [mine.content])
+
+    // As reported: shown now; known already; and the message already shown, under a stamp that
+    // refused its packet, which is in `own` and in `underCost` both (the stated exception).
+    #expect(h.reports.map(\.own) == [1, 1, 1] && h.reports.map(\.validated) == [1, 0, 1])
+    #expect(h.reports.map(\.rejected) == [false, false, true] && h.reports.map(\.underCost.count) == [0, 0, 1])
+    #expect(h.reports.map(accounted) == [1, 1, 2])
 }
 
 // MARK: - The gap
@@ -751,6 +862,14 @@ func aSyncOverTheStorageLimitEvictsAsOneStepDid(_ limit: Int) async {
     #expect(handled(store, peerBHash) == Set([e[1], e[2], e[3]].map(\.tid)), "B has handled what it sent")
     #expect(unhandled(store, peerBHash) == [e[0].tid] && unhandled(store, peerAHash) == [e[3].tid])
     #expect(store.state.intake.isEmpty)
+
+    // One report per batch, each naming its peer; the second counts the shared entries as held,
+    // and the two together count every workblock derived. Validated in place, the same counts.
+    #expect(h.reports.map(\.source) == [peerAHash, peerBHash])
+    #expect(h.reports.map(\.validated) == [3, 1] && h.reports.map(\.held) == [0, 2] && h.reports.map(\.stored) == [3, 1])
+    #expect(h.reports.map(\.stillInHand) == [1, 0], "the first was applied with the second still waiting")
+    #expect(h.reports.map(\.validated).reduce(0, +) == gate.workblocks)
+    #expect(inPlace.reports.map(\.validated) == [3, 1] && inPlace.reports.map(\.held) == [0, 2])
 }
 
 @MainActor
@@ -831,6 +950,8 @@ private func offer(_ store: TestStoreOf<Recorded>, _ link: Data, key: Data, _ id
     #expect(store.state.pn.store.transientIds == [fresh.tid])
     #expect(handled(store, peerAHash) == [fresh.tid], "the purged id is not marked handled")
     #expect(unhandled(store, peerBHash) == [fresh.tid])
+    #expect(h.reports.map(\.held) == [1] && h.reports.map(\.stored) == [1],
+            "reported as held: it was, when the batch was started, and it was not validated")
 }
 
 /// An entry of the batch joins the store by another route while the batch is validated (a launch
@@ -855,6 +976,9 @@ private func offer(_ store: TestStoreOf<Recorded>, _ link: Data, key: Data, _ id
     #expect(h.stored == [fresh.tid], "only the new one is persisted")
     #expect(handled(store, peerAHash) == [entry.tid, fresh.tid])
     #expect(unhandled(store, peerBHash) == [fresh.tid])
+    #expect(h.reports.map(\.held) == [1] && h.reports.map(\.stored) == [1] && h.reports.map(\.validated) == [2],
+            "reported as held by the time the batch was applied, though it was validated")
+    #expect(h.reports.map(accounted) == [2])
 }
 
 /// Node mode goes off while a batch is in hand. The batch is still applied: the peer that sent it
@@ -879,6 +1003,7 @@ private func offer(_ store: TestStoreOf<Recorded>, _ link: Data, key: Data, _ id
     #expect(h.proofs == [hash])
     #expect(store.state.pn.store.transientIds == [synced.tid, sent.tid])
     #expect(store.state.intake.isEmpty && gate.started.count == 2)
+    #expect(h.reports.map(\.path) == [.resource, .packet], "the two in hand are reported, the late one is not")
 }
 
 /// A client's link closes while its packet is validated. The entry is still stored and passed on
@@ -897,6 +1022,7 @@ private func offer(_ store: TestStoreOf<Recorded>, _ link: Data, key: Data, _ id
     #expect(unhandled(store, peerAHash) == [entry.tid] && unhandled(store, peerBHash) == [entry.tid])
     #expect(h.proofs == [hash], "the proof is still handed to the endpoint")
     #expect(store.state.intake.isEmpty && h.errors.isEmpty)
+    #expect(h.reports.map(\.stored) == [1])
 }
 
 /// Each stored entry keeps the time its container ARRIVED, however long the validation took, and
@@ -918,6 +1044,11 @@ private func offer(_ store: TestStoreOf<Recorded>, _ link: Data, key: Data, _ id
     #expect(store.state.pn.store.entries(forTransientIds: [first.tid, second.tid]).map(\.receivedAt)
             == [t0, t0.addingTimeInterval(5)])
     #expect(store.state.pn.store.transientIds == [first.tid, second.tid])
+
+    // The reports time both parts: the first batch was started as it arrived and applied 600 s
+    // later with the second still in hand; the second waited 595 s for it, then took 600 s itself.
+    #expect(h.reports.map(\.waited) == [0, 595] && h.reports.map(\.validating) == [600, 600])
+    #expect(h.reports.map(\.stillInHand) == [1, 0])
 }
 
 /// A result nobody is waiting for changes nothing: one for a batch that is not the one being
@@ -955,6 +1086,8 @@ private func offer(_ store: TestStoreOf<Recorded>, _ link: Data, key: Data, _ id
     await release(gate, store)
     #expect(h.stored == [a.tid, c.tid])
     #expect(store.state.intake.isEmpty && gate.waiting == 0)
+    #expect(h.reports.map(\.source) == [peerAHash, nil],
+            "each applied batch is reported once; the dropped one (from the other peer) and the stray results are not")
 }
 
 // MARK: - Cost 0, and live
@@ -963,11 +1096,13 @@ private func offer(_ store: TestStoreOf<Recorded>, _ link: Data, key: Data, _ id
 /// is a hash each), and no workblock is derived anywhere. A packet is proved once it is applied.
 @MainActor @Test func atCostZeroNoWorkblockIsDerivedAnywhere() async {
     let entries = [stamped("a"), stamped("b", valid: false), stamped("c")], sent = stamped("d", valid: false)
+    // Too short to name a destination: the one thing refused at cost 0.
+    let synced = entries.map(\.bytes) + [Data(repeating: 0x33, count: 10)]
     let hash = Data(repeating: 0x71, count: 32)
     let gate = IntakeGate(), h = Harness()
     let store = makeStore(nodeState(cost: 0), h, validator: gate.validator)
     let inReducer = await counted {
-        await resource(store, syncLinkA, entries.map(\.bytes))
+        await resource(store, syncLinkA, synced)
         #expect(h.stored.isEmpty && gate.started.count == 1, "in hand until the validator answers")
         await release(gate, store)
         await packet(store, [sent.bytes], hash: hash)
@@ -978,6 +1113,10 @@ private func offer(_ store: TestStoreOf<Recorded>, _ link: Data, key: Data, _ id
     #expect(inReducer == 0 && gate.workblocks == 0)
     #expect(h.stored.count == 4 && h.proofs == [hash] && h.errors.isEmpty)
     #expect(store.state.intake.isEmpty)
+    #expect(h.reports == [
+        .init(path: .resource, source: peerAHash, bytes: container(synced).count, entries: 4, stored: 3, tooShort: 1),
+        .init(path: .packet, bytes: container([sent.bytes]).count, entries: 1, stored: 1),
+    ], "reported with nothing validated and an accepted cost of 0")
 }
 
 /// Live, the validation is not part of the arrival: none of it has run when the action returns, it
@@ -1006,4 +1145,135 @@ private func offer(_ store: TestStoreOf<Recorded>, _ link: Data, key: Data, _ id
     #expect(batches.count == 1 && workblocks.count == 3, "validated once, after the action returned")
     #expect(h.stored == [entries[0].tid, entries[2].tid])
     #expect(store.withState { $0.intake.isEmpty })
+    let reported = await eventually { h.reports.count == 1 }
+    #expect(reported && h.reports.map(\.validated) == [3] && h.reports.map(\.stored) == [2], "and reported")
+}
+
+// MARK: - The report
+
+/// The regression for the report. A propagation node validated a peer's sync of some 19,000 entries
+/// and stored 348 of them, and nothing said what became of the others: a refused entry leaves no
+/// trace. Now the host is told once per batch, when it is applied, what became of every entry: here
+/// one of each kind in one sync (too short, new, the same id again, under the cost twice, held and
+/// byte-identical, held under another stamp, for this device, for this device under an invalid
+/// stamp), with what the refused stamps were worth, what the batch cost and how long it took.
+/// Counting costs no workblock.
+@MainActor @Test func aBatchIsReportedOnceWithWhatBecameOfEveryEntry() async throws {
+    let ours = Identity()
+    let a = stamped("a"), b = stamped("b"), c = stamped("c", valid: false)
+    let mine = try await own(ours, "for this device"), other = try await own(ours, "with an invalid stamp")
+    guard case let .underCost(otherValue) = LXStamper.assessPnStamp(transientData: other.invalid, targetCost: cost) else {
+        Issue.record("the fixture's stamp is under the cost")
+        return
+    }
+    let entries = [Data(repeating: 0x33, count: 100), b.bytes, b.bytes, c.bytes, c.bytes, a.bytes,
+                   stamped("a", valid: false).bytes, mine.entry, other.invalid]
+    let gate = IntakeGate(), h = Harness()
+    let store = makeStore(nodeState(ours, holding: [a]), h, validator: gate.validator)
+
+    await resource(store, syncLinkA, entries)
+    #expect(h.reports.isEmpty, "nothing is reported before the batch is applied")
+    h.now.setValue(t0.addingTimeInterval(7))
+    let inApply = await counted { await release(gate, store) }
+
+    let expected = LXMFServiceNode.IntakeReport(
+        path: .resource, source: peerAHash, bytes: container(entries).count, entries: 9, held: 2, own: 1,
+        validated: 5, stored: 1, evicted: 0, tooShort: 1,
+        underCost: .init(atLeast13: 0, from8To13: 0, below8: 3, highest: max(c.value, otherValue)),
+        repeated: 1, unjudged: 0, discarded: 0, rejected: false, acceptedCost: cost,
+        waited: 0, validating: 7, stillInHand: 0)
+    #expect(h.reports == [expected], "once, with every count")
+    #expect(expected.refused == 4 && accounted(expected) == 9, "four refused, and every entry placed once")
+    #expect(gate.workblocks == expected.validated && inApply == 0, "the count is the validator's; counting costs none")
+    #expect(h.stored == [b.tid] && h.delivered == [mine.content], "and the batch did what the counts say")
+}
+
+/// What is refused before it is taken in hand has no report: with node mode off, on a link that
+/// does not end on the propagation destination, and a container that does not parse (a sync, a
+/// packet). The batch that IS taken in hand afterwards has one.
+@MainActor @Test func onlyABatchTakenInHandIsReported() async {
+    let entry = stamped("a")
+    var off = nodeState()
+    off.nodeModeEnabled = false
+    let quiet = Harness()
+    let offStore = makeStore(off, quiet)
+    await resource(offStore, syncLinkA, [entry.bytes])
+    await packet(offStore, [entry.bytes])
+    #expect(quiet.reports.isEmpty && quiet.stored.isEmpty, "node mode off: not taken, not reported")
+
+    let h = Harness()
+    let store = makeStore(nodeState(), h)
+    await send(store, .client(.endpoint(.delegate(.resourceReceived(
+        linkID: Data(repeating: 0xE1, count: 16), data: container([entry.bytes]))))))
+    await send(store, .client(.endpoint(.delegate(.resourceReceived(linkID: syncLinkA, data: Data([0xFF, 0x00]))))))
+    await send(store, .client(.endpoint(.delegate(.linkDataReceived(linkID: clientLink, data: Data([0xFF, 0x00]),
+                                                                    packetHash: Data(repeating: 1, count: 32))))))
+    #expect(h.reports.isEmpty && h.stored.isEmpty, "refused at the door: nothing to report")
+    await resource(store, syncLinkA, [entry.bytes])
+    #expect(h.reports.map(\.entries) == [1] && h.reports.map(\.stored) == [1], "the one taken in hand is reported")
+}
+
+/// An entry whose stamp is worth at least `low` and less than `high` at the PN workblock, found by
+/// counting up from zero. Made once per process; a value of 13 or more is some 8,000 hashes of the
+/// workblock away.
+private func worth(_ label: String, atLeast low: Double, under high: Double) -> Stamped {
+    let key = "\(label)|worth \(low)..<\(high)"
+    if let made = fixtures.value[key] { return made }
+    var core = Data(repeating: 0xD7, count: 16) + Data(label.utf8)
+    core += Data(repeating: 0x5E, count: max(0, 160 - core.count))
+    let tid = LXMFPropagation.transientId(lxmfData: core)
+    let workblock = LXStamper.stampWorkblock(material: tid, expandRounds: LXStamper.workblockExpandRoundsPN)
+    var n: UInt64 = 0
+    while true {
+        var stamp = Data(repeating: 0, count: LXStamper.stampSize - 8)
+        withUnsafeBytes(of: n.bigEndian) { stamp.append(contentsOf: $0) }
+        n += 1
+        let value = LXStamper.stampValue(workblock: workblock, stamp: stamp)
+        guard value >= low, value < high else { continue }
+        let made = Stamped(bytes: core + stamp, tid: tid, value: value)
+        fixtures.withValue { $0[key] = made }
+        return made
+    }
+}
+
+/// The owner's node, at its settings: it accepts stamps worth 16 and allows no flexibility, and a
+/// peer syncs it entries stamped for less. Each is validated and refused, and the report sorts them
+/// by what they were worth: 13 or more (what a node at reference's default flexibility of 3 takes),
+/// 8 to 13, less than 8, and the highest. The same sync at flexibility 3: the one worth 13 or more
+/// is stored, and the report says the node accepted at 13.
+@MainActor @Test(arguments: [0.0, 3.0])
+func refusedStampsAreCountedByWhatTheyAreWorth(_ flexibility: Double) async {
+    let nearly = worth("nearly", atLeast: 13, under: 16), some = worth("some", atLeast: 8, under: 13)
+    let none = worth("none", atLeast: 0, under: 8)
+    let entries = [none, nearly, some].map(\.bytes)
+    let lenient = flexibility >= 3
+    let gate = IntakeGate(), h = Harness()
+    let store = makeStore(nodeState(cost: 16, flexibility: flexibility), h, validator: gate.validator)
+    await resource(store, syncLinkA, entries)
+    await release(gate, store)
+
+    #expect(h.reports == [.init(
+        path: .resource, source: peerAHash, bytes: container(entries).count, entries: 3, validated: 3,
+        stored: lenient ? 1 : 0,
+        underCost: .init(atLeast13: lenient ? 0 : 1, from8To13: 1, below8: 1, highest: lenient ? some.value : nearly.value),
+        acceptedCost: 16 - flexibility)])
+    #expect(h.stored == (lenient ? [nearly.tid] : []), "what is stored is what the store's own rule takes")
+    #expect(gate.workblocks == 3, "each was validated, stored or not")
+}
+
+/// The bands, on both sides of each edge: 13 and 8 belong to the band above them, the grid step
+/// below each to the band below. The highest is the highest noted, in any order, and nil only
+/// when nothing was noted.
+@Test func refusedValuesFallIntoTheirBands() {
+    typealias UnderCost = LXMFServiceNode.IntakeReport.UnderCost
+    let step = 1.0 / 256
+    var one = UnderCost()
+    #expect(one.count == 0 && one.highest == nil)
+    one.note(0)
+    #expect(one == UnderCost(below8: 1, highest: 0), "a stamp worth nothing is the highest of one")
+
+    var all = UnderCost()
+    for value in [8 - step, 16 - step, 13, 13 - step, 8, 0] { all.note(value) }
+    #expect(all == UnderCost(atLeast13: 2, from8To13: 2, below8: 2, highest: 16 - step))
+    #expect(all.count == 6)
 }

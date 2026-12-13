@@ -305,6 +305,11 @@ public struct LXMFServiceNode {
             /// once per action, after it. The host replaces its stored copy and hands it back with
             /// `.restore`. It includes each peer's cached peering key (ruling 6c).
             case peersChanged([PNPeerTable.Peer])
+            /// An incoming propagation batch was applied: what became of its entries, in counts
+            /// and with no message content (`IntakeReport`). Once per batch taken in hand, in the
+            /// action that applies it; the host may see it before that batch's `messagesStored`.
+            /// For a host's trace; nothing here depends on it.
+            case incomingBatchHandled(IntakeReport)
         }
     }
 
@@ -544,8 +549,8 @@ public struct LXMFServiceNode {
                 }
                 var intake = state.intake
                 intake.batches.append(Intake.Batch(id: intake.nextID, route: route, source: source,
-                                                   arrivedAt: date.now, bytes: bytes, transientIds: storable,
-                                                   entries: entries, ids: ids))
+                                                   arrivedAt: date.now, bytes: bytes, entryCount: entries.count,
+                                                   transientIds: storable, entries: entries, ids: ids))
                 intake.nextID += 1
                 state.intake = intake
                 // Behind another batch it waits for `.intakeContinue`.
@@ -626,6 +631,8 @@ public struct LXMFServiceNode {
                                                         receivedAt: batch.arrivedAt)
                 batch.steps = steps
                 batch.asked = items.count
+                batch.startedAt = date.now
+                batch.acceptedCost = stamped ? max(0, store.targetStampCost - store.stampCostFlexibility) : 0
                 // The validator has the entries now.
                 batch.entries = []
                 batch.ids = []
@@ -690,13 +697,47 @@ public struct LXMFServiceNode {
                 // the queue behind it.
                 guard result.outcomes.count == batch.asked else { return next }
 
+                // What became of the batch, for the host's trace (`IntakeReport`): counted while it
+                // is applied and sent with its other signals. Nothing below reads it.
+                let now = date.now, started = batch.startedAt ?? now
+                let isPacket: Bool
+                if case .packet = batch.route { isPacket = true } else { isPacket = false }
+                var report = IntakeReport(path: isPacket ? .packet : .resource, source: batch.source,
+                                          bytes: batch.bytes, entries: batch.entryCount,
+                                          validated: result.validated, rejected: result.rejected,
+                                          acceptedCost: batch.acceptedCost,
+                                          waited: started.timeIntervalSince(batch.arrivedAt),
+                                          validating: now.timeIntervalSince(started),
+                                          stillInHand: state.intake.count)
+                // Every refusal the validator made, including one whose entry is only here for its
+                // verdict (a packet's entry the store holds under another stamp).
+                for case let .refused(why) in result.outcomes {
+                    switch why {
+                    case .tooShort: report.tooShort += 1
+                    case let .underCost(value): report.underCost.note(value)
+                    }
+                }
+
                 if result.rejected {
                     guard case let .packet(linkID, _) = batch.route else { return next }
+                    for step in steps {
+                        switch step {
+                        case .ownKnown: report.own += 1
+                        case .held: report.held += 1
+                        case let .judged(item):
+                            switch result.outcomes[item] {
+                            case .admitted, .own, .valid, .repeated: report.discarded += 1
+                            case .unjudged: report.unjudged += 1
+                            case .refused: break
+                            }
+                        }
+                    }
                     // Reference LXMRouter.py:2258-2260: send the error as a plain data packet, then teardown.
                     let errorBytes = MsgPack.encode(.array([.uint(LXMFPropagation.errorInvalidStamp)]))
                     return .merge(
                         .send(.client(.endpoint(.sendOverLink(linkID: linkID, data: errorBytes)))),
                         .send(.client(.endpoint(.closeLink(linkID: linkID)))),
+                        .send(.delegate(.incomingBatchHandled(report))),
                         next)
                 }
 
@@ -707,13 +748,16 @@ public struct LXMFServiceNode {
                     switch step {
                     case let .ownKnown(known):
                         handled.append(known)
+                        report.own += 1
                     case let .held(duplicate):
                         if let duplicate { duplicates.append(duplicate) }
+                        report.held += 1
                     case let .judged(item):
                         switch result.outcomes[item] {
                         case let .admitted(entry):
                             admitted.append(entry)
                         case let .own(core, stampedHash):
+                            report.own += 1
                             if let stampedHash {
                                 _ = ownDelivered.insert(stampedHash)
                                 ownDeliveredChanged = true
@@ -724,7 +768,11 @@ public struct LXMFServiceNode {
                                   let delivered = LXMFNode.propagatedDelivery(state.client, lxmfData: core)
                             else { continue }
                             effects.append(.send(.client(.router(delivered))))
-                        case .valid, .repeated, .refused, .unjudged:
+                        case .repeated:
+                            report.repeated += 1
+                        case .unjudged:
+                            report.unjudged += 1
+                        case .valid, .refused:
                             break
                         }
                     }
@@ -744,7 +792,10 @@ public struct LXMFServiceNode {
                 // Validated, and stored by another route since the batch was started: held, and
                 // handled for the sender as any validated id is.
                 duplicates = (duplicates + admitted.map(\.transientId)).filter { state.pn.store.contains(transientId: $0) }
+                report.held += admitted.count { state.pn.store.contains(transientId: $0.transientId) }
                 let (added, evicted) = state.pn.store.insert(admitted: admitted)
+                report.stored = added.count
+                report.evicted = evicted.count
                 if let source = batch.source { state.peering.markHandled(added + duplicates, for: source) }
                 state.peering.distribute(added, from: batch.source)
                 effects.append(.send(.pn(.delegate(.stored(transientIds: added)))))
@@ -756,6 +807,7 @@ public struct LXMFServiceNode {
                 if case let .packet(linkID, packetHash) = batch.route {
                     effects.append(.send(.client(.endpoint(.provePacketOverLink(linkID: linkID, packetHash: packetHash)))))
                 }
+                effects.append(.send(.delegate(.incomingBatchHandled(report))))
                 effects.append(next)
                 return .merge(effects)
             }
