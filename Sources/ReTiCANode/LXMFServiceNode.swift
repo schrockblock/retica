@@ -57,6 +57,12 @@ public struct LXMFServiceNode {
         /// nor offered until they join it, but the peers' handled and unhandled sets keep them
         /// through a prune. Bound: the host's stored rows; empty once its back-fill is done.
         public internal(set) var restorePending: Set<Data> = []
+        /// Incoming propagation batches (a peer's sync, a client's upload) in hand and not yet
+        /// judged: their stamps are validated away from the reducer, one batch at a time, in arrival
+        /// order (`Intake`). Their entries are not in the store, so they are neither served nor
+        /// offered until they join it, but an `/offer` naming one is answered as for an entry held.
+        /// Bound: one batch per container received while another is being validated (see `Intake`).
+        public internal(set) var intake = Intake()
         /// Links on which a peer presented a peering key valid at our cost (reference
         /// `validated_peer_links`, LXMRouter.py:2649). Only such a link may deliver more than one
         /// message per container (:2716-2724). Cleared when the link closes and on node-mode disable.
@@ -107,8 +113,8 @@ public struct LXMFServiceNode {
         /// The node probe's later repairs that went unanswered in a row on each interface, since its
         /// hub last answered (ruling R52; see `NodeProbe`). Bound: one entry per probed interface id.
         public internal(set) var nodeUnansweredLaterRepairs: [InterfaceID: Int] = [:]
-        /// Stamped propagation entries addressed to us whose PN stamp validated, which `deliverOwn`
-        /// delivered (or tried to) and never stored. The packet path's stamp pre-scan treats a
+        /// Stamped propagation entries addressed to us whose PN stamp validated, which were
+        /// delivered (or tried to) and never stored. A packet's verdict (`startIntake`) treats a
         /// byte-identical replay of one as it treats a stored entry: already validated, so no
         /// workblock. Without it, a single valid entry addressed to us could be replayed on one link
         /// at two workblocks (~44 ms) per packet, each one proved (final re-review, I3). Bounded, as
@@ -280,6 +286,14 @@ public struct LXMFServiceNode {
         case setStaticPeers(Set<Data>)
         /// lxmd `autopeer` (default true).
         case setAutopeer(Bool)
+        /// The stamps of the incoming batch `batch` are judged (internal: the result of
+        /// `PropagationIntakeValidator.validate`). Applied only to the batch being validated, so a
+        /// result that arrives late or twice changes nothing.
+        case intakeValidated(batch: UInt64, PropagationIntake.Result)
+        /// A batch was applied and another waits (internal): the next one is handed to the validator.
+        /// Its own action, sent after the applied batch's signals, so the next batch is judged
+        /// against the store and the delivered ids those leave.
+        case intakeContinue
         case delegate(Delegate)
 
         public enum Delegate: Equatable {
@@ -370,6 +384,7 @@ public struct LXMFServiceNode {
     @Dependency(\.continuousClock) var clock
     @Dependency(\.withRandomNumberGenerator) var withRandomNumberGenerator
     @Dependency(\.lxmfStampGenerator) var stampGenerator
+    @Dependency(\.propagationIntakeValidator) var intakeValidator
     public init() {}
 
     /// Reference's hop count for a path or announce that ReTiCA holds at `wireHops`: reference adds
@@ -443,7 +458,7 @@ public struct LXMFServiceNode {
             else { return .none }
             return .send(.client(.router(.linkActivity(linkID: linkID))))
         }
-        Reduce { [date, clock, stampGenerator] state, action in
+        Reduce { [date, clock, stampGenerator, intakeValidator] state, action in
             /// True when this link terminates on the lxmf.propagation destination WE serve — i.e. the
             /// peer is a propagation client of ours, not a direct correspondent.
             func isPropagationLink(_ state: State, _ linkID: Data) -> Bool {
@@ -485,118 +500,264 @@ public struct LXMFServiceNode {
                 Destination.hash(identityHash: identity.hash, appName: LXMessage.appName, aspects: ["propagation"])
             }
 
-            /// Ingests a container that arrived on a propagation link and accounts it in the peer
-            /// table. `source` is the sending peer's propagation hash when that peer is in the table.
+            // --- Incoming batches: taken in hand, validated away from the reducer, then applied ---
+            //
+            // A container that arrived on a propagation link goes through three steps, each cheap:
+            // `takeIn` (the arrival), `startIntake` (the batch reaches the head of the queue and
+            // its entries go to the validator) and `applyIntake` (the reducer is handed the
+            // validator's result). The one expensive part, a 256 KB stamp workblock per entry, is
+            // the validator's (`PropagationIntakeValidator`), so no action here derives one. It was
+            // all one step inside the arrival's reduce, and a peer's sync of some 19,000 entries
+            // held a node's main thread for 31 minutes that way.
+            //
+            // One batch is validated at a time and the others wait in arrival order, so each batch
+            // meets the store exactly as the batches before it left it: what is stored, what is
+            // told to the host and to the peers, and in which order, is what handling each arrival
+            // in one step gave. What moved is when: everything below `applyIntake` happens after
+            // the arrival's action, not inside it.
+
+            /// Takes a container that arrived on a propagation link in hand. `source` is the sending
+            /// peer's propagation hash when that peer is in the table.
+            ///
+            /// Derives no workblock: each entry's transient id is one hash of the entry (the store's
+            /// preflight). The time is taken here, so every entry stored from the batch has the
+            /// `receivedAt` of its arrival, as before.
+            func takeIn(_ state: inout State, _ entries: [Data], bytes: Int, route: Intake.Batch.Route,
+                        from source: Data?) -> Effect<Action> {
+                let store = state.pn.store
+                let stamped = store.targetStampCost > 0
+                let delivery = state.client.deliveryDestinationHash
+                var ids: [Data?] = []
+                ids.reserveCapacity(entries.count)
+                var storable = Set<Data>()
+                for entry in entries {
+                    // The key `PropagationStore.ingest` deduplicates on: at a cost above 0 the
+                    // preflight id (nil for an entry too short to carry a stamp), at cost 0 the id
+                    // `admit` gives an unvalidated entry.
+                    let id = stamped
+                        ? store.preflightTransientId(ofStampedEntry: entry)
+                        : LXMFPropagation.transientId(lxmfData: LXMFPropagation.strippedCore(lxmfData: entry))
+                    ids.append(id)
+                    if let id, delivery == nil || LXMFPropagation.destinationHash(lxmfData: entry) != delivery {
+                        storable.insert(id)
+                    }
+                }
+                var intake = state.intake
+                intake.batches.append(Intake.Batch(id: intake.nextID, route: route, source: source,
+                                                   arrivedAt: date.now, bytes: bytes, transientIds: storable,
+                                                   entries: entries, ids: ids))
+                intake.nextID += 1
+                state.intake = intake
+                // Behind another batch it waits for `.intakeContinue`.
+                return state.intake.batches.count == 1 ? startIntake(&state) : .none
+            }
+
+            /// Hands the first batch in hand to the validator, unless it is there already.
+            ///
+            /// Everything that needs the store or the router is decided here, against what they hold
+            /// now, and costs no workblock: an entry the store holds is not validated again
+            /// (`PropagationStore.ingest`'s preflight), nor is one for this device that was already
+            /// delivered here. The rest become the request's items.
             ///
             /// Reference marks each validated id handled for the sending peer, fresh or duplicate
-            /// (`queue_handled_message` after every `lxmf_propagation`, LXMRouter.py:2765-2784), and
-            /// queues each FRESH id for every other peer (`enqueue_peer_distribution(transient_id,
-            /// from_peer)`, :2882, flushed by :2811-2824). The handled set here is the fresh ids
-            /// plus entries byte-identical to ones already stored: `ingest` skips a stored entry before
-            /// validating it, and a byte-identical one is known valid because it was accepted.
+            /// (`queue_handled_message` after every `lxmf_propagation`, LXMRouter.py:2765-2784). An
+            /// entry byte-identical to a stored one is known valid because it was accepted, and is
+            /// noted here as such a duplicate.
             ///
             /// Known divergence: an entry pairing a stored core with a DIFFERENT stamp is not counted.
             /// Reference validates it, and when that other stamp is also valid (a sender that stamped the
             /// same message twice, or a peer holding another copy) it marks the id handled for the peer;
-            /// we do not, because `ingest` skips the stored core before any validation and validating
-            /// here would cost a 256 KB workblock per such entry. The cost is one wasted offer round
+            /// we do not, because a stored core is skipped before any validation and validating it
+            /// would cost a 256 KB workblock per such entry. The cost is one wasted offer round
             /// trip: we offer the id back to that peer, it answers that it has it, and that marks it.
             /// An entry whose other stamp is invalid is not counted by reference either.
             ///
-            /// Done here rather than through `PropagationNode.ingestContainer` because only this
-            /// reducer knows the source, and the pre-ingest store state is needed for the duplicates.
-            /// The same `PropagationNode` delegates are sent, so the host-facing signals are unchanged.
-            func ingest(_ state: inout State, _ container: Data, from source: Data?) -> Effect<Action> {
-                let (container, local) = deliverOwn(&state, container, from: source)
-                var duplicates: [Data] = []
-                if source != nil, let (_, entries) = LXMFPropagation.parseContainer(container) {
-                    duplicates = entries.compactMap { entry in
-                        guard state.pn.store.containsIdenticalStampedEntry(entry) else { return nil }
-                        return state.pn.store.preflightTransientId(ofStampedEntry: entry)
-                    }
-                }
-                let (added, evicted) = state.pn.store.ingest(container: container, now: date.now)
-                if let source { state.peering.markHandled(added + duplicates, for: source) }
-                state.peering.distribute(added, from: source)
-                var effects: [Effect<Action>] = local + [
-                    .send(.pn(.delegate(.stored(transientIds: added)))),
-                    .send(.pn(.delegate(.storedEntries(entries: state.pn.store.entries(forTransientIds: added))))),
-                ]
-                // The `.purged` handler prunes the peer table, as it does for every removal route.
-                if !evicted.isEmpty { effects.append(.send(.pn(.delegate(.purged(transientIds: evicted))))) }
-                return .merge(effects)
-            }
-
-            /// Reference `lxmf_propagation` (LXMRouter.py:2852-2866): an entry addressed to one of OUR
-            /// delivery destinations is decrypted and delivered locally with method PROPAGATED, and is
-            /// neither stored nor queued for peer distribution. Final review I3: without this, a
-            /// message for this device that a peer synced to us (the normal route once we peer) was
-            /// stored, forwarded to every other peer, and never shown.
-            ///
-            /// Splits such entries off `container` and returns the rest, re-packed, for the store,
-            /// plus the delivery effects. Each split-off entry must carry a valid stamp at the store's
-            /// acceptance cost, as reference delivers only `validated_messages` (an invalid one is
-            /// dropped, as `ingest` drops it). Its transient id is marked handled for `source` (the
-            /// sending peer: reference `queue_handled_message` after every `lxmf_propagation`,
-            /// :2783-2784) and recorded as downloaded by our router, so a later `/get` at our own
-            /// propagation node purges it there as a have. One already downloaded is not delivered
-            /// again (reference's `locally_processed_transient_ids`); the router's message-hash dedup
-            /// backs that up. An entry that does not decrypt is dropped, as reference drops it.
-            ///
-            /// The delivery goes through `LXMFNode.propagatedDelivery`, the path `/get` downloads take:
-            /// this reducer composes the client (`state.client`), so its delivery destination,
-            /// identity and ratchets are right here, and the router's `messageDelivered` reaches the
-            /// host through `LXMFNode`'s delegate as any other delivery does.
-            func deliverOwn(_ state: inout State, _ container: Data,
-                            from source: Data?) -> (container: Data, effects: [Effect<Action>]) {
-                guard let delivery = state.client.deliveryDestinationHash,
-                      let (timestamp, entries) = LXMFPropagation.parseContainer(container),
-                      entries.contains(where: { LXMFPropagation.destinationHash(lxmfData: $0) == delivery })
-                else { return (container, []) }
+            /// A packet (reference LXMRouter.py:2252-2260) is proved only when every entry it carries
+            /// is valid, so each of its entries is `decisive`, except one whose validity is already
+            /// known, which costs nothing:
+            ///   * Byte-identical to a stored entry (`containsIdenticalStampedEntry`, not a
+            ///     stampless-core match). An entry that pairs a stored core with a different 32-byte
+            ///     tail may carry an invalid stamp and must still earn ERROR_INVALID_STAMP plus
+            ///     teardown, so it is validated for its verdict alone (`wanted: false`); a core-only
+            ///     match would silently convert that rejection into a prove. A replay used to pay a
+            ///     workblock per entry here (measured 21.67 ms versus 0.0021 ms). Reachable by any
+            ///     peer that can open a link to the propagation destination, with no identity check.
+            ///   * Byte-identical to an entry for this device that was validated and delivered
+            ///     (`ownDeliveredEntries`): such an entry is never stored, so the store cannot
+            ///     recognise its replay.
+            /// One accepted edge: a stored entry was validated at whatever acceptance cost was in
+            /// force when it was accepted, so raising the cost afterwards lets a replay of a
+            /// now-under-cost entry be proved rather than rejected. Deliberate: we already hold the
+            /// entry, so "I have this" is the true answer.
+            func startIntake(_ state: inout State) -> Effect<Action> {
+                guard var batch = state.intake.batches.first, !batch.isValidating else { return .none }
                 let store = state.pn.store
-                var kept: [Data] = [], handled: [Data] = [], effects: [Effect<Action>] = []
-                for entry in entries {
-                    guard LXMFPropagation.destinationHash(lxmfData: entry) == delivery else {
-                        kept.append(entry)
-                        continue
-                    }
-                    let core: Data
-                    if store.targetStampCost > 0 {
+                let stamped = store.targetStampCost > 0
+                let delivery = state.client.deliveryDestinationHash
+                let isPacket: Bool
+                if case .packet = batch.route { isPacket = true } else { isPacket = false }
+                var steps: [Intake.Batch.Step] = []
+                steps.reserveCapacity(batch.entries.count)
+                var items: [PropagationIntake.Item] = []
+                for (entry, id) in zip(batch.entries, batch.ids) {
+                    let decisive = isPacket && stamped && !store.containsIdenticalStampedEntry(entry)
+                        && !state.ownDeliveredEntries.contains(Crypto.fullHash(entry))
+                    if delivery != nil, LXMFPropagation.destinationHash(lxmfData: entry) == delivery {
                         // One we already delivered: the cheap id first, BEFORE the workblock, as the
                         // store's preflight does for stored entries. It is only marked handled again.
-                        if let known = store.preflightTransientId(ofStampedEntry: entry),
-                           state.client.router.downloadedTransientIds.contains(known) {
-                            handled.append(known)
-                            continue
+                        if stamped, let id, state.client.router.downloadedTransientIds.contains(id) {
+                            steps.append(.ownKnown(id))
+                            if decisive { items.append(.init(entry: entry, own: true, wanted: false, decisive: true)) }
+                        } else {
+                            steps.append(.judged(items.count))
+                            items.append(.init(entry: entry, own: true, decisive: decisive))
                         }
-                        guard let validated = LXStamper.validatePnStamp(transientData: entry,
-                                                                        targetCost: store.minAcceptedStampCost)
-                        else { continue }
-                        core = validated.lxmfData
-                        _ = state.ownDeliveredEntries.insert(Crypto.fullHash(entry))
+                    } else if let id, store.contains(transientId: id) {
+                        let identical = batch.source != nil && store.containsIdenticalStampedEntry(entry)
+                        steps.append(.held(duplicate: identical ? store.preflightTransientId(ofStampedEntry: entry) : nil))
+                        if decisive { items.append(.init(entry: entry, wanted: false, decisive: true)) }
                     } else {
-                        core = LXMFPropagation.strippedCore(lxmfData: entry)
-                        // Reference handles only `len(lxmf_data) >= LXMF_OVERHEAD` (LXMRouter.py:2832);
-                        // at cost 0 nothing else stops junk from growing `downloadedTransientIds`.
-                        guard core.count >= LXMessage.lxmfOverhead else { continue }
+                        steps.append(.judged(items.count))
+                        items.append(.init(entry: entry, decisive: decisive))
                     }
-                    let tid = LXMFPropagation.transientId(lxmfData: core)
-                    handled.append(tid)
-                    guard !state.client.router.downloadedTransientIds.contains(tid),
-                          let delivered = LXMFNode.propagatedDelivery(state.client, lxmfData: core) else { continue }
-                    effects.append(.send(.client(.router(delivered))))
                 }
+                let request = PropagationIntake.Request(items: items, targetStampCost: store.targetStampCost,
+                                                        stampCostFlexibility: store.stampCostFlexibility,
+                                                        receivedAt: batch.arrivedAt)
+                batch.steps = steps
+                batch.asked = items.count
+                // The validator has the entries now.
+                batch.entries = []
+                batch.ids = []
+                let id = batch.id
+                var intake = state.intake
+                intake.batches[0] = batch
+                state.intake = intake
+                // Nothing to validate (every entry is held, or already delivered here): the batch
+                // is applied in this same action, as it was before, with no round by another thread.
+                // A replayed packet is proved at once that way.
+                if items.isEmpty {
+                    return applyIntake(&state, id, PropagationIntake.Result(outcomes: [], rejected: false))
+                }
+                return intakeValidator.validate(request).map { .intakeValidated(batch: id, $0) }
+            }
+
+            /// Applies the validator's result for the batch being validated: stores what was
+            /// admitted, delivers what is for this device, accounts both in the peer table and tells
+            /// the host, in the order one step did. Derives no workblock.
+            ///
+            /// Entries for the store. The store may have changed since the batch was started (a
+            /// purge, a relaunch's back-fill), so it is asked again here: an admitted entry whose id
+            /// it holds by now is not stored twice (`insert(admitted:)`), and a duplicate noted at
+            /// the start counts only while it is still stored. Reference queues each FRESH id for
+            /// every other peer (`enqueue_peer_distribution(transient_id, from_peer)`, :2882, flushed
+            /// by :2811-2824) and marks the validated ids handled for the sender. The same
+            /// `PropagationNode` delegates are sent as before, so the host-facing signals are
+            /// unchanged.
+            ///
+            /// Entries for this device. Reference `lxmf_propagation` (LXMRouter.py:2852-2866): an entry
+            /// addressed to one of OUR delivery destinations is decrypted and delivered locally with
+            /// method PROPAGATED, and is neither stored nor queued for peer distribution. Final review
+            /// I3: without this, a message for this device that a peer synced to us (the normal route
+            /// once we peer) was stored, forwarded to every other peer, and never shown. Each must
+            /// carry a valid stamp at the store's acceptance cost, as reference delivers only
+            /// `validated_messages` (an invalid one is dropped). Its transient id is marked handled
+            /// for the sending peer (reference `queue_handled_message` after every
+            /// `lxmf_propagation`, :2783-2784) and recorded as downloaded by our router, so a later
+            /// `/get` at our own propagation node purges it there as a have. One already downloaded is
+            /// not delivered again (reference's `locally_processed_transient_ids`); the router's
+            /// message-hash dedup backs that up. An entry that does not decrypt is dropped, as
+            /// reference drops it. The delivery goes through `LXMFNode.propagatedDelivery`, the path
+            /// `/get` downloads take: this reducer composes the client (`state.client`), so its
+            /// delivery destination, identity and ratchets are right here, and the router's
+            /// `messageDelivered` reaches the host through `LXMFNode`'s delegate as any other
+            /// delivery does.
+            ///
+            /// A packet whose entries are not all valid is answered with ERROR_INVALID_STAMP and a
+            /// teardown of its link (reference LXMRouter.py:2258-2260) and nothing of it is stored or
+            /// delivered; otherwise it is proved, after its entries are stored. This is the ONLY
+            /// place ReTiCA proves an inbound data packet: RNS proves per-destination
+            /// (`proof_strategy`, default PROVE_NONE), so a blanket auto-prove would be wrong.
+            /// Resource-framed batches already got a resource proof from `ResourceTransfer`.
+            func applyIntake(_ state: inout State, _ id: UInt64, _ result: PropagationIntake.Result) -> Effect<Action> {
+                guard let batch = state.intake.batches.first, batch.id == id, let steps = batch.steps
+                else { return .none }
+                var intake = state.intake
+                intake.batches.removeFirst()
+                state.intake = intake
+                let next: Effect<Action> = state.intake.isEmpty ? .none : .send(.intakeContinue)
+                // A validator that breaks its contract (one outcome per item) costs this batch, not
+                // the queue behind it.
+                guard result.outcomes.count == batch.asked else { return next }
+
+                if result.rejected {
+                    guard case let .packet(linkID, _) = batch.route else { return next }
+                    // Reference LXMRouter.py:2258-2260: send the error as a plain data packet, then teardown.
+                    let errorBytes = MsgPack.encode(.array([.uint(LXMFPropagation.errorInvalidStamp)]))
+                    return .merge(
+                        .send(.client(.endpoint(.sendOverLink(linkID: linkID, data: errorBytes)))),
+                        .send(.client(.endpoint(.closeLink(linkID: linkID)))),
+                        next)
+                }
+
+                var handled: [Data] = [], duplicates: [Data] = [], admitted: [PropagationStore.Entry] = []
+                var effects: [Effect<Action>] = []
+                var ownDelivered = state.ownDeliveredEntries, ownDeliveredChanged = false
+                for step in steps {
+                    switch step {
+                    case let .ownKnown(known):
+                        handled.append(known)
+                    case let .held(duplicate):
+                        if let duplicate { duplicates.append(duplicate) }
+                    case let .judged(item):
+                        switch result.outcomes[item] {
+                        case let .admitted(entry):
+                            admitted.append(entry)
+                        case let .own(core, stampedHash):
+                            if let stampedHash {
+                                _ = ownDelivered.insert(stampedHash)
+                                ownDeliveredChanged = true
+                            }
+                            let tid = LXMFPropagation.transientId(lxmfData: core)
+                            handled.append(tid)
+                            guard !state.client.router.downloadedTransientIds.contains(tid),
+                                  let delivered = LXMFNode.propagatedDelivery(state.client, lxmfData: core)
+                            else { continue }
+                            effects.append(.send(.client(.router(delivered))))
+                        case .valid, .repeated, .refused, .unjudged:
+                            break
+                        }
+                    }
+                }
+                if ownDeliveredChanged { state.ownDeliveredEntries = ownDelivered }
                 if !handled.isEmpty {
                     // Only an id the store holds stays marked (one whose entry was stored before this
                     // destination was ours); the others were never stored, and nothing would take
                     // them out of the peer's set again.
-                    if let source {
+                    if let source = batch.source {
                         state.peering.markHandled(handled, for: source)
                         forgetUnheld(&state, handled)
                     }
                     effects.append(.send(.client(.router(.propagatedMessagesDeliveredLocally(transientIds: handled)))))
                 }
-                return (LXMFPropagation.container(timestamp: timestamp, entries: kept), effects)
+
+                // Validated, and stored by another route since the batch was started: held, and
+                // handled for the sender as any validated id is.
+                duplicates = (duplicates + admitted.map(\.transientId)).filter { state.pn.store.contains(transientId: $0) }
+                let (added, evicted) = state.pn.store.insert(admitted: admitted)
+                if let source = batch.source { state.peering.markHandled(added + duplicates, for: source) }
+                state.peering.distribute(added, from: batch.source)
+                effects.append(.send(.pn(.delegate(.stored(transientIds: added)))))
+                effects.append(.send(.pn(.delegate(.storedEntries(entries: state.pn.store.entries(forTransientIds: added))))))
+                // The `.purged` handler prunes the peer table, as it does for every removal route.
+                if !evicted.isEmpty { effects.append(.send(.pn(.delegate(.purged(transientIds: evicted))))) }
+                // A packet comes from a client, never a peer: reference's `propagation_packet` passes no
+                // `from_peer` (LXMRouter.py:2584), so every fresh id went to every peer above.
+                if case let .packet(linkID, packetHash) = batch.route {
+                    effects.append(.send(.client(.endpoint(.provePacketOverLink(linkID: linkID, packetHash: packetHash)))))
+                }
+                effects.append(next)
+                return .merge(effects)
             }
 
             /// The response body for a request: `umsgpack.packb(value)`.
@@ -1118,7 +1279,8 @@ public struct LXMFServiceNode {
                 if messages.count > 1, !state.validatedOfferLinks.contains(linkID) {
                     return .send(.client(.endpoint(.closeLink(linkID: linkID))))
                 }
-                return ingest(&state, data, from: source)
+                // Taken in hand; its stamps are validated away from this reducer (`takeIn`).
+                return takeIn(&state, messages, bytes: data.count, route: .resource, from: source)
 
             case let .client(.endpoint(.delegate(.linkDataReceived(linkID, data, packetHash)))):
                 guard state.nodeModeEnabled, isPropagationLink(state, linkID) else { return .none }
@@ -1128,70 +1290,19 @@ public struct LXMFServiceNode {
                 // If ALL entries pass (or the container is unstamped because targetStampCost == 0), prove the
                 // packet to complete the client's receipt (reference LXMRouter.py:2255).
                 //
-                // Deliberately scoped: this is the ONLY place ReTiCA proves an inbound data packet.
-                // RNS proves per-destination (`proof_strategy`, default PROVE_NONE), so a blanket
-                // auto-prove would be wrong; the decision lives here, in the composition that knows
-                // the link terminates on the lxmf.propagation destination we serve AND that node mode
-                // is on. Resource-framed offers already get a resource proof from `ResourceTransfer`.
+                // The decision lives in this reducer, the composition that knows the link terminates
+                // on the lxmf.propagation destination we serve AND that node mode is on.
                 //
                 // Unparseable containers: guard on parseContainer so a malformed wire payload neither
                 // proves nor ingests (reference LXMRouter.py:2262 except block skips the prove).
                 guard let (_, entries) = LXMFPropagation.parseContainer(data) else { return .none }
-                if state.pn.store.targetStampCost > 0 {
-                    let anyRejected = entries.contains {
-                        // Cheap dedup BEFORE the proof-of-work, and it has to be here rather than only
-                        // in `PropagationStore.ingest`: this pre-scan runs first, so a replay used to
-                        // pay a full 256 KB workblock per entry here and then hit ingest's dedup for
-                        // free — measured 21.67 ms versus 0.0021 ms, a 10 328x bypass of the fix that
-                        // was supposed to prevent exactly this. Reachable by any peer that can open a
-                        // link to the propagation destination; the branch is gated on nodeModeEnabled
-                        // and isPropagationLink only, with no identity check.
-                        //
-                        // Byte-identical replays only (`containsIdenticalStampedEntry`, not a
-                        // stampless-core match). An entry that pairs a stored core with a different
-                        // 32-byte tail carries a genuinely invalid stamp and must still earn
-                        // ERROR_INVALID_STAMP plus teardown — a core-only match would silently
-                        // convert that rejection into a prove. Such an entry therefore still pays the
-                        // workblock; that is the junk-flood residue filed with the admission-control
-                        // gap, not something dedup can close.
-                        //
-                        // One accepted edge: a stored entry was validated at whatever acceptance cost
-                        // was in force when it was accepted, so raising the cost afterwards lets
-                        // a replay of a now-under-cost entry be proved rather than rejected.
-                        // Deliberate — we already hold the entry, so "I have this" is the true
-                        // answer, and re-validating what we have already stored buys nothing.
-                        //
-                        // STILL OPEN, deliberately: an entry that is ACCEPTED is validated TWICE —
-                        // once here and once inside PropagationStore.ingest. Measured at 2 workblock
-                        // derivations per novel entry by
-                        // serviceNodeDoesNotRederiveWorkblockForStoredPacketOfferReplay's liveness
-                        // counter. Reference validates once and passes the validated lxmf_data
-                        // onward (LXMF 1.1.0 LXMRouter.py:2243-2249), so this is a parity regression.
-                        // Not fixed here: threading validated entries into ingest would give the
-                        // store a second entry point that trusts its caller's validation, and an
-                        // attacker can only reach this path at all by doing the ~2^cost work of a
-                        // valid stamp themselves. Filed with the admission-control gap.
-                        //
-                        // An entry addressed to us is never stored (`deliverOwn`), so a byte-identical
-                        // replay of one we delivered is recognised by `ownDeliveredEntries` instead.
-                        !state.pn.store.containsIdenticalStampedEntry($0)
-                            && !state.ownDeliveredEntries.contains(Crypto.fullHash($0))
-                            && LXStamper.validatePnStamp(transientData: $0,
-                                                         targetCost: state.pn.store.minAcceptedStampCost) == nil
-                    }
-                    if anyRejected {
-                        // Reference LXMRouter.py:2258-2260: send the error as a plain data packet, then teardown.
-                        let errorBytes = MsgPack.encode(.array([.uint(LXMFPropagation.errorInvalidStamp)]))
-                        return .merge(
-                            .send(.client(.endpoint(.sendOverLink(linkID: linkID, data: errorBytes)))),
-                            .send(.client(.endpoint(.closeLink(linkID: linkID)))))
-                    }
-                }
                 // A packet comes from a client, never a peer: reference's `propagation_packet` passes no
-                // `from_peer` (LXMRouter.py:2584), so every fresh id goes to every peer.
-                return .merge(
-                    ingest(&state, data, from: nil),
-                    .send(.client(.endpoint(.provePacketOverLink(linkID: linkID, packetHash: packetHash)))))
+                // `from_peer` (LXMRouter.py:2584). The verdict, and with it the proof or the error, comes
+                // once its stamps are validated away from this reducer (`startIntake`, `applyIntake`),
+                // where an accepted entry is validated ONCE: the pre-scan that used to run here
+                // validated it and `PropagationStore.ingest` validated it again.
+                return takeIn(&state, entries, bytes: data.count,
+                              route: .packet(linkID: linkID, packetHash: packetHash), from: nil)
 
             case let .client(.endpoint(.delegate(.linkIdentified(linkID, remoteIdentity)))):
                 // Only record identity for links to OUR served propagation destination (Minor-4 / reference
@@ -1245,8 +1356,17 @@ public struct LXMFServiceNode {
                     //
                     // An entry a relaunch has still to put back (`restorePending`) is one we hold: the
                     // host has its bytes and is admitting it, so it is not pulled a second time.
+                    //
+                    // So is an entry of a batch in hand whose stamps are still being validated
+                    // (`intake`): its bytes are here. Reference instead postpones the whole offer
+                    // while it validates (`ERROR_THROTTLED`, LXMRouter.py `offer_request`), an answer
+                    // this node does not send (ruling 5a). The cost of counting it as held: when the
+                    // entry is then refused, this peer was told we did not want it, and it marks the
+                    // id handled for us. An entry addressed to this device is not counted: it is
+                    // delivered, never stored, and an offer of it is answered as it always was.
                     let wanted = offered.filter {
                         !state.pn.store.contains(transientId: $0) && !state.restorePending.contains($0)
+                            && !state.intake.holds($0)
                     }
                     if wanted.isEmpty { return respond(linkID, requestID, .bool(false)) }
                     if wanted.count == offered.count { return respond(linkID, requestID, .bool(true)) }
@@ -1572,6 +1692,14 @@ public struct LXMFServiceNode {
             case let .setAutopeer(enabled):
                 state.peering.config.autopeer = enabled
                 return .none
+
+            // --- Incoming batches ---
+
+            case let .intakeValidated(batch, result):
+                return applyIntake(&state, batch, result)
+
+            case .intakeContinue:
+                return startIntake(&state)
 
             case .client, .pn, .delegate:
                 return .none

@@ -244,6 +244,34 @@ public struct PropagationStore: Equatable, Sendable {
                      lxmfData: lxmfData, stampValue: nil, receivedAt: receivedAt, sequence: 0)
     }
 
+    /// Stores entries that were admitted away from the store (`PropagationIntake.make`, which runs
+    /// `admit` on each), in the order given: the second half of `ingest`, for a holder that has the
+    /// stamps validated off its own thread. An entry whose transient id is stored by now (it arrived
+    /// by another route while this one was being validated, or twice in `entries`) is skipped, each
+    /// other entry takes the next place in the store's order, and the store then evicts down to
+    /// `storageLimitBytes`. Returns what `ingest` returns: `added` are the ids stored and still held
+    /// after the eviction, `evicted` the ids evicted.
+    ///
+    /// **Nothing is validated here.** The entries are trusted as given, as `restore` trusts a
+    /// host's: the caller admitted each with this store's costs. Each keeps the `receivedAt` it was
+    /// admitted with.
+    ///
+    /// `ingest(container:now:)` and `insert(admitted:)` over what `PropagationIntake.make` admits
+    /// from the same container leave equal stores (`PropagationIntakeTests`).
+    @discardableResult
+    public mutating func insert(admitted entries: [Entry]) -> (added: [Data], evicted: [Data]) {
+        var added: [Data] = []
+        for var entry in entries where stored[entry.transientId] == nil {
+            entry.sequence = nextSequence
+            stored[entry.transientId] = entry
+            nextSequence += 1
+            added.append(entry.transientId)
+        }
+        let evicted = evictOverLimit()
+        let evictedSet = Set(evicted)
+        return (added: added.filter { !evictedSet.contains($0) }, evicted: evicted)
+    }
+
     /// Stored entries a host persisted, ready for `restore`: built away from the reducer (the table
     /// is made here, once), so applying it to an empty store is a single assignment whatever the
     /// count. Entries are trusted as given (their ids, values and times are the ones the store

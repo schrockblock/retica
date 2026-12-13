@@ -933,7 +933,7 @@ private func peerWithOfferOut(_ h: Harness, unhandled: [UInt8] = [2]) async -> (
 
     await send(store, .client(.endpoint(.delegate(.resourceReceived(linkID: clientLink, data: container)))))
     // (The router's message-hash dedup also stops this one; `aDownloadedOwnEntryIsNotDeliveredAgain`
-    // pins `deliverOwn`'s own guard.)
+    // pins the node's own guard, `startIntake`'s and `applyIntake`'s.)
     #expect(h.log.value.filter { $0 == .delivered(content) }.count == 1, "a second copy is not delivered again")
     #expect(!store.state.pn.store.contains(transientId: transientID))
 }
@@ -978,7 +978,7 @@ private func stampedNodeState(_ ours: Identity, cost: Double) -> LXMFServiceNode
     #expect(store.state.client.router.downloadedTransientIds.contains(transientID))
 }
 
-/// `deliverOwn`'s own dedup, not the router's: an entry whose transient id we already downloaded (here
+/// The node's own dedup, not the router's: an entry whose transient id we already downloaded (here
 /// restored by `rehydrateDedup`, with an empty message-hash ring, so the router would deliver it) is
 /// not delivered again, at store cost 0 (the post-validation guard) and at cost 8 (the preflight
 /// guard, ahead of the workblock), and is not stored.

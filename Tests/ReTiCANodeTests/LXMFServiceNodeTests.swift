@@ -1562,7 +1562,7 @@ import ComposableArchitecture
 
 /// The same property for an entry addressed to US (final re-review, I3): it is delivered locally and
 /// never stored, so `containsIdenticalStampedEntry` cannot recognise its replay. Each byte-identical
-/// replay must still derive ZERO workblocks (neither in the pre-scan nor in `deliverOwn`), be proved,
+/// replay must still derive ZERO workblocks (it asks the validator for nothing), be proved,
 /// and deliver nothing; the first offer derives at least one (seam liveness).
 @MainActor @Test func serviceNodeDoesNotRederiveWorkblockForOwnPacketOfferReplay() async throws {
     let identity = Identity()
