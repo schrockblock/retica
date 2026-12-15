@@ -25,13 +25,14 @@ let package = Package(
         .library(name: "ReTiCARNodeLive", targets: ["ReTiCARNodeLive"]),
     ],
     dependencies: [
-        // A local copy of TCA 1.26.2 with upstream PR #3972 applied (branch
-        // `retica/release-finished-effect-tasks`). Stock 1.26.2 keeps the task of every action a
-        // running effect has sent for as long as that effect lives, and copies the list on each
+        // The branch of upstream PR #3972 (pointfreeco/swift-composable-architecture, open and
+        // unmerged on 2026-12-15), which lives in its author's fork: TCA main as of 2026-10-27
+        // (1.26.2 and two later commits) plus the fix. Stock 1.26.2 keeps the task of every action
+        // a running effect has sent for as long as that effect lives, and copies the list on each
         // send, so an interface's receive loop or timer gets slower and larger with every packet.
-        // Go back to the URL once a release carries the fix. (1.26.2 is the first TCA whose
-        // manifest requires swift-issue-reporting, from 2.1.0.)
-        .package(path: "../swift-composable-architecture"),
+        // Go back to the pointfreeco URL and a version once a release carries the fix. (1.26.2 is
+        // the first TCA whose manifest requires swift-issue-reporting, from 2.1.0.)
+        .package(url: "https://github.com/Reflow-AI/swift-composable-architecture", branch: "release-finished-effect-tasks"),
         // Test support only. 2.1.1 caches the "which test am I in?" lookup (#199), but only a
         // successful one, so the TCA test targets below also link IssueReportingTestSupport.
         .package(url: "https://github.com/pointfreeco/swift-issue-reporting", from: "2.1.1"),

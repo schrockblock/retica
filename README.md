@@ -50,9 +50,9 @@ sibling packages by local path:
 .package(path: "../RNodeKit"),       // RNode radio client, used by ReTiCARNodeLive
 ```
 
-To build ReTiCA you need a checkout of each next to the ReTiCA directory (and of the patched TCA
-described below), and your app depends on ReTiCA by path as well. FCB and MeshtasticKit are on
-GitHub; clone each into a directory with the name the manifest uses:
+To build ReTiCA you need a checkout of each next to the ReTiCA directory, and your app depends
+on ReTiCA by path as well. FCB and MeshtasticKit are on GitHub; clone each into a directory with
+the name the manifest uses:
 
 ```sh
 git clone git@github.com:schrockblock/fcb.git FCB
@@ -76,15 +76,20 @@ targets: [
 ]
 ```
 
-swift-composable-architecture is also a path dependency for now
-(`.package(path: "../swift-composable-architecture")`): a checkout of TCA 1.26.2 with upstream
-PR #3972 applied, which releases the tasks of the actions a long-living effect has sent. Stock
-1.26.2 keeps every one of them, so an instance that stays up for days slows down and grows with
-each packet. You need that checkout next to the ReTiCA directory too. Name the same path in your
-app's own manifest: SwiftPM 6.4 lets a path dependency anywhere in the graph win over a URL
-dependency of the same identity, but it warns ("Conflicting identity", to become an error) for
-every package that still names the URL, and the root of the build is the one place where the
-choice is explicit. This goes back to a URL once a TCA release carries the fix.
+swift-composable-architecture comes from a branch, not a release, for now:
+
+```swift
+.package(url: "https://github.com/Reflow-AI/swift-composable-architecture", branch: "release-finished-effect-tasks"),
+```
+
+That is the branch of upstream PR #3972 (open and unmerged on 2026-12-15), in its author's fork:
+TCA main as of 2026-10-27 with the fix, which releases the tasks of the actions a long-living
+effect has sent. Stock 1.26.2 keeps every one of them, so an instance that stays up for days
+slows down and grows with each packet. SwiftPM fetches it; `Package.resolved` records the commit
+that was tested. Name the same URL and branch in your app's own manifest: the sibling packages
+still name the pointfreeco URL, SwiftPM warns about each of them ("Conflicting identity", to
+become an error), and the root of the build is the one place where the choice is explicit. This
+goes back to the pointfreeco URL and a version once a TCA release carries the fix.
 
 SwiftPM fetches the remaining dependencies: SwiftEdDSA 4.1.0 (exact; used only for IFAC, see
 Part 2) and IOS-CoreBluetooth-Mock (tests only). libbzip2 is vendored as the `Cbzip2` target.
@@ -795,8 +800,8 @@ swift test --filter ReTiCATransportTests   # transport, proofs, IFAC, relaying
 swift test                                 # everything, including BLE, Meshtastic and node tests
 ```
 
-The build needs the sibling checkouts listed in Part 1: FCB, MeshtasticKit, MeshCoreKit,
-RNodeKit and the patched TCA.
+The build needs the sibling checkouts listed in Part 1: FCB, MeshtasticKit, MeshCoreKit and
+RNodeKit.
 
 ### 3. Regenerate the fixtures against your RNS
 

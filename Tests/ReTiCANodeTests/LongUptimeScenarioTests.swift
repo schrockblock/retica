@@ -16,9 +16,9 @@ import ComposableArchitecture
 // handling starts another effect, appends that effect's task to the list. Nothing took a finished
 // task out again, and each append copied the list. So an effect that lives as long as the process
 // (a socket's receive loop, a timer) made every one of its actions dearer than the one before, and
-// kept every task it had ever started. The fix is in the TCA copy this package depends on
-// (`Package.swift`: `../swift-composable-architecture`, upstream PR #3972), not in this repo: these
-// scenarios are what fails if the package is built against a TCA without it.
+// kept every task it had ever started. The fix is in the TCA branch this package depends on
+// (`Package.swift`: the branch of upstream PR #3972), not in this repo: these scenarios are what
+// fails if the package is built against a TCA without it.
 //
 // THE DIMENSION: which long-lived effect sends the actions. Every `.run` in `Sources` that loops
 // for the life of a session and calls `await send(…)`:
