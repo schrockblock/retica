@@ -40,20 +40,31 @@ package no longer declares them.
 ## Getting the package
 
 **There is no published package URL.** The git remote is `git@github.com:schrockblock/retica.git`,
-but the package cannot be consumed from a URL as it stands, because `Package.swift` has two
-local path dependencies:
+but the package cannot be consumed from a URL as it stands, because `Package.swift` names its
+sibling packages by local path:
 
 ```swift
 .package(path: "../FCB"),            // CoreBluetooth wrapper, used by the BLE interface
 .package(path: "../MeshtasticKit"),  // Meshtastic radio client, used by ReTiCAMeshtasticLive
+.package(path: "../MeshCoreKit"),    // MeshCore radio client, used by ReTiCAMeshCoreLive
+.package(path: "../RNodeKit"),       // RNode radio client, used by ReTiCARNodeLive
 ```
 
-Neither of those has a public remote. To build ReTiCA you need checkouts of `FCB` and
-`MeshtasticKit` next to the ReTiCA directory, and your app depends on ReTiCA by path as well.
+To build ReTiCA you need a checkout of each next to the ReTiCA directory (and of the patched TCA
+described below), and your app depends on ReTiCA by path as well. FCB and MeshtasticKit are on
+GitHub; clone each into a directory with the name the manifest uses:
+
+```sh
+git clone git@github.com:schrockblock/fcb.git FCB
+git clone git@github.com:schrockblock/meshtastickit.git MeshtasticKit
+```
+
+MeshCoreKit and RNodeKit have no public remote yet.
+
 This is how the one known consumer (the ReTiCAMsgr app) does it:
 
 ```swift
-// In your app's Package.swift, with ReTiCA, FCB and MeshtasticKit checked out side by side:
+// In your app's Package.swift, with ReTiCA and its sibling packages checked out side by side:
 dependencies: [
     .package(path: "../pods/ReTiCA"),
 ],
@@ -88,6 +99,8 @@ Part 2) and IOS-CoreBluetooth-Mock (tests only). libbzip2 is vendored as the `Cb
 | `ReTiCANode` | the three above | The compositions you run: `TransportEndpoint` (one shared router and link plane over any mix of TCP client, TCP server, BLE, Meshtastic and AutoInterface slots), `LXMFNode` (LXMF client), `LXMFServiceNode` (client plus optional propagation node), `PNNode` (standalone propagation node). **Most apps depend on this.** |
 | `ReTiCAKeychain` | `ReTiCA` | `IdentityKeychain`: one Reticulum identity per device in a Keychain access group, with rules that refuse to silently replace an existing identity. `IdentityBackup`: a base32 codec for backing a key up. Optional. |
 | `ReTiCAMeshtasticLive` | `ReTiCAInterfaces`, MeshtasticKit, FCB | The live `MeshtasticDriver` (`MeshtasticDriver.live(session:)`, `MeshtasticLive.makeSession()`, `MeshtasticLive.scanRadios()`). Only needed if you use a Meshtastic radio as an interface. |
+| `ReTiCAMeshCoreLive` | `ReTiCAInterfaces`, MeshCoreKit, FCB | The live `MeshCoreDriver` (`MeshCoreDriver.live(session:)`, `MeshCoreLive.makeSession(appName:)`, `MeshCoreLive.scanRadios()`). Only needed if you use a MeshCore radio as an interface. |
+| `ReTiCARNodeLive` | `ReTiCAInterfaces`, RNodeKit, FCB | The live `RNodeDriver` (`RNodeDriver.live(session:)`, `RNodeLive.makeSession()`, `RNodeLive.scanRadios()`). Only needed if you use an RNode as an interface. |
 
 `ReTiCANode` does not re-export the lower targets, so import `ReTiCA` and `ReTiCATransport` as
 well when you name their types (`Identity`, `InterfaceID`, ...).
@@ -782,7 +795,8 @@ swift test --filter ReTiCATransportTests   # transport, proofs, IFAC, relaying
 swift test                                 # everything, including BLE, Meshtastic and node tests
 ```
 
-The build needs the `FCB` and `MeshtasticKit` sibling checkouts (see Part 1).
+The build needs the sibling checkouts listed in Part 1: FCB, MeshtasticKit, MeshCoreKit,
+RNodeKit and the patched TCA.
 
 ### 3. Regenerate the fixtures against your RNS
 
