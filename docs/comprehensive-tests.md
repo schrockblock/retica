@@ -156,6 +156,7 @@ tier keeps its own gate (`Scripts/run-live-tests.sh`, docs/messaging-scenarios.m
 | IS-13, IS-20, IS-26 | none: a departure and two reference-equal behaviours, not fixes |
 | IS-23 | none: a harness artefact |
 | IS-33 | app only (ReTiCAMsgr's main run) |
+| the store kept every finished effect task of a long-lived effect (TCA 1.26.2; fixed in the TCA copy `Package.swift` names, 2026-12-10) | `LongUptimeScenarioTests.aRelayedFrameCostsTheSameAfterManyFrames`, `.anAnnounceTickCostsTheSameAfterManyTicks` (no world: a real `Store` over `TransportEndpoint` and over `AutoInterface`; serial tier). With `Core.swift` of tag 1.26.2 put back, both fail on retained bytes per event (about 2,370 B against a bound of 200) |
 
 The three IS-21, IS-22 and IS-25 cells also run in their matrix suites, so they run in both tiers.
 
@@ -205,10 +206,12 @@ process uses about one core, which is why this is faster.
 - **The serial tier.** After the lanes end, one process at a time, each alone: the wall-clock
   benchmarks (`RehydrationScaleTests.swift`'s four, `AnnounceScaleTests.swift`'s two,
   `SplitTableTests.swift`'s two timed ones), `AutoInterfaceDriverLiveTests` (its held-delivery
-  test fails under load only, even beside the rest of its own bundle), the rest of the interfaces
+  test fails under load only, even beside the rest of its own bundle), `LongUptimeScenarioTests`
+  (its bounds are on what the whole process keeps on its heap and on the instructions it retires
+  per event; 14 to 47 s alone, by the machine's load), the rest of the interfaces
   bundle in one process (it holds the tests over real sockets, which failed now and then beside
   busy lanes), and `ReTiCAWriterRaceTests`. The list is `SERIAL_UNITS` and `SERIAL_TARGETS` in
-  `mainrun.py`. It takes about 40 s.
+  `mainrun.py`. It took about 40 s before `LongUptimeScenarioTests` joined it (2026-12-10).
 - **Weights.** `Scripts/main-run/weights.txt` holds the CPU seconds each unit costs.
   `Scripts/main-run/measure-weights.sh <log-dir>` regenerates it on a quiet machine: every unit
   alone in its own process (about 4 minutes, 4 at once), then every bundle whole in one process

@@ -31,8 +31,13 @@ private struct Recorded: Reducer {
     typealias State = LXMFServiceNode.State
     typealias Action = LXMFServiceNode.Action
     let log: LockIsolated<[Out]>
+    /// What the host is told to persist and to delete (`messagesStored`, `messagesPurged`).
+    let stored: LockIsolated<[PropagationStore.Entry]>
+    let purged: LockIsolated<[Data]>
     var body: some ReducerOf<Self> {
         Reduce { _, action in
+            if case let .delegate(.messagesStored(entries)) = action { stored.withValue { $0 += entries } }
+            if case let .delegate(.messagesPurged(ids)) = action { purged.withValue { $0 += ids } }
             let out: Out?
             switch action {
             case let .client(.endpoint(.openOwnedLink(dest, .propagationPeerSync))): out = .openLink(dest)
@@ -110,6 +115,8 @@ private func nodeState(_ ours: Identity, peering: PNPeerTable.Config = .init(pee
 
 private final class Harness: @unchecked Sendable {
     let log = LockIsolated<[Out]>([])
+    let stored = LockIsolated<[PropagationStore.Entry]>([])
+    let purged = LockIsolated<[Data]>([])
     let now = LockIsolated(t0)
     let clock = TestClock()
     var emitted: UInt64 = 1_700_000_000
@@ -118,7 +125,7 @@ private final class Harness: @unchecked Sendable {
 @MainActor
 private func makeStore(_ state: LXMFServiceNode.State, _ h: Harness,
                        peeringKey: (@Sendable (Data, Double) async -> Data?)? = nil) async -> TestStoreOf<Recorded> {
-    let store = TestStore(initialState: state) { Recorded(log: h.log) } withDependencies: {
+    let store = TestStore(initialState: state) { Recorded(log: h.log, stored: h.stored, purged: h.purged) } withDependencies: {
         $0.continuousClock = h.clock
         $0.date = DateGenerator { h.now.value }
         $0.transportDate = DateGenerator { h.now.value }
@@ -888,8 +895,11 @@ private func peerWithOfferOut(_ h: Harness, unhandled: [UInt8] = [2]) async -> (
 
 /// I3, one node: a propagated message for THIS node's delivery destination, synced in by a peer, is
 /// delivered locally (method PROPAGATED, through the same path a `/get` download takes), and neither
-/// stored nor queued for any other peer; the sending peer has it handled and our router records it as
-/// downloaded (LXMRouter.py:2852-2866, :2783-2784). A second copy is not delivered again.
+/// stored nor queued for any other peer; our router records it as downloaded (LXMRouter.py:2852-2866).
+/// Its id joins no peer's sets, the sender's included: reference queues it as handled for the sender
+/// (:2783-2784) and then drops it, because the store does not hold it (`add_handled_message`,
+/// LXMPeer.py:611-615); kept here, nothing would ever take it out again. A second copy is not
+/// delivered again.
 @MainActor @Test func aPeerSyncedMessageForUsIsDeliveredNotStored() async throws {
     let h = Harness()
     let ours = Identity()
@@ -917,12 +927,13 @@ private func peerWithOfferOut(_ h: Harness, unhandled: [UInt8] = [2]) async -> (
     #expect(!store.state.pn.store.contains(transientId: transientID), "not stored")
     #expect(store.state.pn.store.contains(transientId: tid(7)))
     #expect(store.state.peering.peers[otherHash]?.unhandled == [tid(7)], "only the foreign one is for the other peer")
-    #expect(store.state.peering.peers[fromHash]?.handled.contains(transientID) == true, "handled for the sender")
+    #expect(store.state.peering.peers[fromHash]?.handled == [tid(7)],
+            "the sender has handled the stored one; the id of the one never stored is not kept")
     #expect(store.state.client.router.downloadedTransientIds.contains(transientID))
 
     await send(store, .client(.endpoint(.delegate(.resourceReceived(linkID: clientLink, data: container)))))
     // (The router's message-hash dedup also stops this one; `aDownloadedOwnEntryIsNotDeliveredAgain`
-    // pins `deliverOwn`'s own guard.)
+    // pins the node's own guard, `startIntake`'s and `applyIntake`'s.)
     #expect(h.log.value.filter { $0 == .delivered(content) }.count == 1, "a second copy is not delivered again")
     #expect(!store.state.pn.store.contains(transientId: transientID))
 }
@@ -967,7 +978,7 @@ private func stampedNodeState(_ ours: Identity, cost: Double) -> LXMFServiceNode
     #expect(store.state.client.router.downloadedTransientIds.contains(transientID))
 }
 
-/// `deliverOwn`'s own dedup, not the router's: an entry whose transient id we already downloaded (here
+/// The node's own dedup, not the router's: an entry whose transient id we already downloaded (here
 /// restored by `rehydrateDedup`, with an empty message-hash ring, so the router would deliver it) is
 /// not delivered again, at store cost 0 (the post-validation guard) and at cost 8 (the preflight
 /// guard, ahead of the workblock), and is not stored.
@@ -986,4 +997,407 @@ private func stampedNodeState(_ ours: Identity, cost: Double) -> LXMFServiceNode
         #expect(!h.log.value.contains(.delivered(content)), "cost \(cost): already downloaded")
         #expect(store.state.pn.store.count == 0, "cost \(cost)")
     }
+}
+
+// MARK: - Launch restore
+//
+// A relaunch hands the stored entries back with `.restore`, built by the host away from the reducer:
+// entries that were persisted with their stamp value go straight into the store, and the ids of the
+// ones persisted without it (rows from before the value was kept) are `pending` until the host has
+// admitted each and sends `.restoreBackfilled`.
+//
+// | restore carries                  | then                         | expected                                              | test |
+// |----------------------------------|------------------------------|-------------------------------------------------------|------|
+// | entries with values, peers       | first sync                   | 0 workblocks in the reducer; the offer (ids, order, key) is the one before the restart; nothing reported stored | restoreDerivesNoStampWorkblockAndOffersAsBeforeTheRestart |
+// | the same bytes via `.rehydrate`  | (control)                    | one workblock per entry                               | same |
+// | entries, pending ids, peers      | a sync, an eviction          | pending ids are not in the store, not offered, and stay in the peers' sets | pendingEntriesStayWithThePeersUntilTheyJoin |
+// | pending ids                      | `.restoreBackfilled`         | they join and are offered; a refused id is forgotten  | backfilledEntriesJoinAndARefusedOneIsForgotten |
+// | pending ids                      | a peer offers one            | not wanted (LXMFServiceNodeOfferTests.anOfferOfAPendingEntryIsNotWanted) | there |
+// | more than the storage limit      | n/a                          | the oldest are evicted and reported purged            | restoreOverTheLimitReportsThePurge |
+// | a peer in the middle of a sync   | n/a                          | its link is closed, as `.rehydrate` does              | restoreMidSyncClosesTheReplacedPeersLink |
+// | nothing                          | n/a                          | no change, nothing reported                           | anEmptyRestoreChangesNothing |
+
+/// A peer's announce asking for PN stamps worth 4.
+private let asksFour = PNAnnounce(timebase: 1, nodeState: true, perTransferLimit: 256, perSyncLimit: 10240,
+                                  targetStampCost: 4, stampCostFlexibility: 0, peeringCost: 2)
+
+/// A propagation entry for somebody else with a PN stamp worth at least 4.
+private func stampedEntry(_ label: String) async -> (bytes: Data, tid: Data) {
+    let core = Data(repeating: 0xD7, count: 16) + Data(label.utf8) + Data(repeating: 0x5E, count: LXMessage.lxmfOverhead)
+    let tid = LXMFPropagation.transientId(lxmfData: core)
+    let stamp = await LXStamper.generatePnStamp(transientId: tid, targetCost: 4)!
+    return (core + stamp, tid)
+}
+
+/// What the host keeps of an entry it was told to store.
+private func row(_ e: PropagationStore.Entry) -> PropagationStore.Entry {
+    PropagationStore.Entry(transientId: e.transientId, destinationHash: e.destinationHash, lxmfData: e.lxmfData,
+                           stampValue: e.stampValue, receivedAt: e.receivedAt)
+}
+
+/// A synthetic entry as a cost-0 store admits it, received `seconds` after `t0`.
+private func admitted(_ byte: UInt8, at seconds: Double = 0) -> PropagationStore.Entry {
+    PropagationStore.admit(lxmfData: entry(byte), receivedAt: t0.addingTimeInterval(seconds), targetStampCost: 0)!
+}
+
+@MainActor
+private func counted(_ body: @MainActor () async -> Void) async -> Int {
+    let counter = LXStamper.WorkblockCounter()
+    await LXStamper.$workblockCounter.withValue(counter) { await body() }
+    return counter.count
+}
+
+/// The regression (library level). Before: a relaunch sent every stored entry through `ingest` in the
+/// reducer, one stamp workblock each. Now a node that stored three stamped entries and had offered
+/// them to a peer is relaunched from what its host persisted, and the reducer derives no workblock,
+/// the store holds the same entries with the same values and times, and the first sync offers the
+/// peer the same ids in the same order with the cached key.
+@MainActor @Test func restoreDerivesNoStampWorkblockAndOffersAsBeforeTheRestart() async {
+    let ours = Identity(), peer = Identity(), dest = propagationHash(peer)
+    let entries = [await stampedEntry("one"), await stampedEntry("two!"), await stampedEntry("three")]
+    let key = Data(repeating: 0x4B, count: 32)
+
+    // Before the restart: three uploads, three days apart, then a sync twelve days in (inside the
+    // fourteen a peer stays reachable).
+    let syncTime = t0.addingTimeInterval(12 * 86_400)
+    let h1 = Harness()
+    let before = await makeStore(stampedNodeState(ours, cost: 4), h1, peeringKey: { _, _ in nil })
+    for (i, e) in entries.enumerated() {
+        h1.now.setValue(t0.addingTimeInterval(Double(i) * 3 * 86_400))
+        await send(before, .client(.endpoint(.delegate(.resourceReceived(linkID: clientLink,
+            data: LXMFPropagation.container(timestamp: 1_700_000_000, entries: [e.bytes]))))))
+    }
+    #expect(before.state.pn.store.count == 3)
+    #expect(h1.stored.value.map(\.transientId) == entries.map(\.tid))
+    h1.now.setValue(syncTime)
+    await hear(before, h1, peer, announce: asksFour)
+    await send(before, .rehydrate(entries: [], peers: [cachedPeer(dest, announce: asksFour,
+                                                                  unhandled: Set(entries.map(\.tid)), key: key)]))
+    let rows = h1.stored.value.map(row)
+    let peers = before.state.peering.persisted
+    await send(before, .peerSyncTick)
+    await established(before, Data(repeating: 0x11, count: 16), dest)
+    let offeredBefore = offers(h1.log).first
+    #expect(offeredBefore?.ids.count == 3)
+    #expect(offeredBefore?.ids != entries.map(\.tid), "weighted by age: not ingest order")
+
+    // The seam is live, and this is the defect: the same rows through `.rehydrate` cost a workblock each.
+    let h0 = Harness()
+    let old = await makeStore(stampedNodeState(ours, cost: 4), h0, peeringKey: { _, _ in nil })
+    #expect(await counted { await send(old, .rehydrate(entries: rows.map(\.lxmfData), peers: peers)) } == 3)
+
+    // After the restart.
+    let h2 = Harness()
+    h2.now.setValue(syncTime)
+    let after = await makeStore(stampedNodeState(ours, cost: 4), h2, peeringKey: { _, _ in nil })
+    await hear(after, h2, peer, announce: asksFour)
+    let restore = LXMFServiceNode.Restore(entries: rows, peers: peers)   // built in the host's effect
+    #expect(restore.entryCount == 3 && restore.pendingCount == 0 && restore.peerHashes == [dest])
+    #expect(await counted { await send(after, .restore(restore)) } == 0)
+
+    let ids = entries.map(\.tid)
+    #expect(after.state.pn.store.transientIds == before.state.pn.store.transientIds)
+    #expect(after.state.pn.store.entries(forTransientIds: ids).map(row)
+            == before.state.pn.store.entries(forTransientIds: ids).map(row))
+    #expect(after.state.pn.store.entries(forDestination: Data(repeating: 0xD7, count: 16)).map(\.lxmfData)
+            == entries.map(\.bytes), "what a client's /get is served from")
+    #expect(h2.stored.value.isEmpty, "nothing is reported stored again")
+    #expect(h2.purged.value.isEmpty)
+    #expect(after.state.restorePending.isEmpty)
+    #expect(after.state.peering.peers[dest]?.unhandled == Set(ids))
+
+    await send(after, .peerSyncTick)
+    await established(after, Data(repeating: 0x11, count: 16), dest)
+    #expect(offers(h2.log).count == 1)
+    #expect(offers(h2.log).first?.ids == offeredBefore?.ids)
+    #expect(offers(h2.log).first?.key == key)
+}
+
+/// Entries the host is still admitting are not in the store, so they are neither served nor offered;
+/// but their ids stay in each peer's handled and unhandled sets through a sync (which drops unhandled
+/// ids the store lacks) and through a prune (which an eviction triggers), so they are offered once
+/// they join.
+@MainActor @Test func pendingEntriesStayWithThePeersUntilTheyJoin() async {
+    let h = Harness()
+    var state = nodeState(Identity())
+    state.pn.store.storageLimitBytes = 3 * 120
+    let store = await makeStore(state, h, peeringKey: { _, _ in nil })
+    let peer = Identity(), dest = propagationHash(peer)
+    await hear(store, h, peer)
+
+    // Rows 1 and 2 had values; rows 3, 4, 5 did not. The peer had handled 1 and 3; 2, 4, 5 were
+    // unhandled. Id 9 is in no row at all.
+    let persisted = cachedPeer(dest, handled: [tid(1), tid(3)], unhandled: [tid(2), tid(4), tid(5), tid(9)])
+    await send(store, .restore(.init(entries: [admitted(1), admitted(2, at: 1)], pending: [tid(3), tid(4), tid(5)],
+                                     peers: [persisted])))
+    #expect(store.state.pn.store.transientIds == [tid(1), tid(2)])
+    #expect(store.state.restorePending == [tid(3), tid(4), tid(5)])
+    #expect(store.state.peering.peers[dest]?.handled == [tid(1), tid(3)])
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(2), tid(4), tid(5)], "pruned to stored and pending")
+
+    // A sync during the back-fill offers what is in the store and leaves the pending ids unhandled.
+    await send(store, .peerSyncTick)
+    let link = Data(repeating: 0x11, count: 16)
+    await established(store, link, dest)
+    #expect(offers(h.log).map(\.ids) == [[tid(2)]])
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(2), tid(4), tid(5)])
+    await respond(store, link, .bool(false))            // the peer has it
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(4), tid(5)])
+
+    // An eviction during the back-fill (two uploads take the store past three entries) prunes the
+    // peers to the store; the pending ids survive it.
+    h.now.setValue(t0.addingTimeInterval(10))
+    await upload(store, 6, 7)
+    #expect(h.purged.value == [tid(1)])
+    #expect(store.state.peering.peers[dest]?.handled == [tid(2), tid(3)])
+    #expect(store.state.peering.peers[dest]?.unhandled.isSuperset(of: [tid(4), tid(5)]) == true)
+}
+
+/// A back-filled batch joins the store where its received time puts it, leaves the pending set, and
+/// is offered at the next sync; an id the host could not admit is forgotten by the peers.
+@MainActor @Test func backfilledEntriesJoinAndARefusedOneIsForgotten() async {
+    let h = Harness()
+    let store = await makeStore(nodeState(Identity()), h, peeringKey: { _, _ in nil })
+    let peer = Identity(), dest = propagationHash(peer)
+    await hear(store, h, peer)
+    let persisted = cachedPeer(dest, handled: [tid(3)], unhandled: [tid(4), tid(5), tid(6)])
+    await send(store, .restore(.init(entries: [admitted(2, at: 50)], pending: [tid(3), tid(4), tid(5), tid(6)],
+                                     peers: [persisted])))
+    let changesBefore = h.log.value.filter { $0 == .peersChanged }.count
+
+    // Batch one: 4 joins (it was received before 2). Nothing else moves.
+    await send(store, .restoreBackfilled(.init([admitted(4, at: 10)]), refused: []))
+    #expect(store.state.pn.store.transientIds == [tid(4), tid(2)])
+    #expect(store.state.restorePending == [tid(3), tid(5), tid(6)])
+    #expect(h.log.value.filter { $0 == .peersChanged }.count == changesBefore, "a join does not touch the peers")
+    #expect(h.stored.value.isEmpty, "a join is not reported stored")
+
+    // Batch two: 3 and 5 join, 6 was refused (its stamp did not validate).
+    await send(store, .restoreBackfilled(.init([admitted(5, at: 20), admitted(3, at: 5)]), refused: [tid(6)]))
+    #expect(store.state.pn.store.transientIds == [tid(3), tid(4), tid(5), tid(2)])
+    #expect(store.state.restorePending.isEmpty)
+    #expect(store.state.peering.peers[dest]?.handled == [tid(3)])
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(4), tid(5)])
+    #expect(h.log.value.filter { $0 == .peersChanged }.count == changesBefore + 1, "the refused id left a peer")
+
+    await send(store, .peerSyncTick)
+    await established(store, Data(repeating: 0x11, count: 16), dest)
+    #expect(Set(offers(h.log).first?.ids ?? []) == [tid(4), tid(5)])
+}
+
+@MainActor @Test func restoreOverTheLimitReportsThePurge() async {
+    let h = Harness()
+    var state = nodeState(Identity())
+    state.pn.store.storageLimitBytes = 2 * 120
+    let store = await makeStore(state, h, peeringKey: { _, _ in nil })
+    let peer = Identity(), dest = propagationHash(peer)
+    await hear(store, h, peer)
+    let rows = [admitted(1), admitted(2, at: 1), admitted(3, at: 2)]
+    await send(store, .restore(.init(entries: rows, peers: [cachedPeer(dest, handled: [tid(1)], unhandled: [tid(2)])])))
+    #expect(store.state.pn.store.transientIds == [tid(2), tid(3)])
+    #expect(h.purged.value == [tid(1)], "the host deletes the evicted row")
+    #expect(store.state.peering.peers[dest]?.handled == [])
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(2)])
+}
+
+@MainActor @Test func restoreMidSyncClosesTheReplacedPeersLink() async {
+    let h = Harness()
+    let (store, dest, link) = await peerWithOfferOut(h)
+    await send(store, .restore(.init(entries: [], peers: [cachedPeer(dest, unhandled: [tid(2)])])))
+    #expect(closes(h.log) == [link])
+    #expect(store.state.peering.peers[dest]?.state == .idle)
+    #expect(store.state.peering.peers[dest]?.linkID == nil)
+    #expect(store.state.peering.peers[dest]?.unhandled == [], "pruned to what the restore brought")
+}
+
+@MainActor @Test func anEmptyRestoreChangesNothing() async {
+    let h = Harness()
+    let store = await makeStore(nodeState(Identity()), h, peeringKey: { _, _ in nil })
+    let peer = Identity()
+    await hear(store, h, peer)
+    await upload(store, 1)
+    let was = store.state
+    let logged = h.log.value
+    await send(store, .restore(.init(entries: [], peers: [])))
+    await send(store, .restoreBackfilled(.init([]), refused: []))
+    #expect(store.state == was)
+    #expect(h.log.value == logged)
+    #expect(h.purged.value.isEmpty)
+}
+
+// MARK: - Purges and the peer table
+//
+// A peer's handled and unhandled sets hold only ids the store holds or a relaunch has still to put
+// back. Reference gets that for nothing (the lists are fields of the store entries); here the node
+// keeps it by naming the ids concerned at each point one can leave the store or enter a set without
+// being in it, never by going through the whole store: with the store at its limit every message
+// stored evicts one, and a purge that sorted the store and intersected every peer's sets with it
+// held the main thread for 0.3 s at 40,000 entries and 20 peers (release build).
+//
+// | what happens                                         | the id                        | expected                                   | test |
+// |------------------------------------------------------|-------------------------------|--------------------------------------------|------|
+// | a client confirms a delivery (purge)                 | in peers' sets                | leaves every peer; no other id moves       | aPurgedEntryLeavesEveryPeerAndNothingElseDoes |
+// | an upload evicts the oldest entry                    | in a peer's handled set       | leaves it; pending ids stay                | pendingEntriesStayWithThePeersUntilTheyJoin, restoreOverTheLimitReportsThePurge |
+// | a purge is reported for an id the store holds again  | stored / pending              | no peer loses it                           | aPurgeReportForAnEntryStillHeldTouchesNoPeer |
+// | a peer syncs us a message for this device            | never stored                  | joins no peer's sets                       | aPeerSyncedMessageForUsIsDeliveredNotStored |
+// | a peer answers an offer after an offered entry went  | purged since the offer        | does not come back as handled              | anOfferAnswerDoesNotBringBackAPurgedEntry |
+// | the same, the peer wants nothing                     | purged since the offer        | none: `offerResponse` marks only ids still unhandled, and the purge took it out |
+// | a transfer concludes after a sent entry went         | purged during the transfer    | does not come back as handled              | aConcludedTransferDoesNotBringBackAPurgedEntry |
+// | a purge, store of 500 entries or of 32,000           | in no peer's sets             | the same work                              | aPurgeCostsTheSameInALargeStoreAsInASmallOne |
+// | a purge, the id in a peer's sets                     | in peers' sets                | none: each set that held it is copied once (the table is a value in observed state), so the cost follows those sets, not the store |
+//
+// Not modelled: the host's persistence of the table (the app's), and real links (the endpoint's
+// delegate actions are sent by hand).
+
+/// A client confirming a delivery, which is one of the three ways an entry leaves the store.
+@MainActor
+private func purge(_ store: TestStoreOf<Recorded>, _ bytes: UInt8...) async {
+    await send(store, .pn(.messagesDelivered(transientIds: bytes.map(tid))))
+}
+
+@MainActor @Test func aPurgedEntryLeavesEveryPeerAndNothingElseDoes() async {
+    let h = Harness()
+    let store = await makeStore(nodeState(Identity()), h, peeringKey: { _, _ in nil })
+    let a = propagationHash(Identity()), b = propagationHash(Identity())
+    await upload(store, 1, 2, 3)
+    await send(store, .rehydrate(entries: [], peers: [
+        cachedPeer(a, handled: [tid(1), tid(2)], unhandled: [tid(3)]),
+        cachedPeer(b, unhandled: [tid(1), tid(2), tid(3)]),
+    ]))
+    let changesBefore = h.log.value.filter { $0 == .peersChanged }.count
+
+    await purge(store, 1)
+    #expect(h.purged.value == [tid(1)], "the host deletes its row")
+    #expect(store.state.pn.store.transientIds == [tid(2), tid(3)])
+    #expect(store.state.peering.peers[a]?.handled == [tid(2)])
+    #expect(store.state.peering.peers[a]?.unhandled == [tid(3)])
+    #expect(store.state.peering.peers[b]?.handled == [])
+    #expect(store.state.peering.peers[b]?.unhandled == [tid(2), tid(3)])
+    #expect(h.log.value.filter { $0 == .peersChanged }.count == changesBefore + 1, "the host is told once")
+}
+
+/// The report is handled after the removal, as an action of its own. An entry that has joined the
+/// store again by then (or one named that a relaunch has still to put back) is held, and its id
+/// stays with every peer.
+@MainActor @Test func aPurgeReportForAnEntryStillHeldTouchesNoPeer() async {
+    let h = Harness()
+    let store = await makeStore(nodeState(Identity()), h, peeringKey: { _, _ in nil })
+    let dest = propagationHash(Identity())
+    let persisted = cachedPeer(dest, handled: [tid(1), tid(4)], unhandled: [tid(2), tid(5)])
+    await send(store, .restore(.init(entries: [admitted(1), admitted(2, at: 1)], pending: [tid(4), tid(5)],
+                                     peers: [persisted])))
+    let changesBefore = h.log.value.filter { $0 == .peersChanged }.count
+
+    await send(store, .pn(.delegate(.purged(transientIds: [tid(1), tid(2), tid(4), tid(5)]))))
+    #expect(store.state.peering.peers[dest]?.handled == [tid(1), tid(4)])
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(2), tid(5)])
+    #expect(h.log.value.filter { $0 == .peersChanged }.count == changesBefore, "nothing changed for the host to write")
+}
+
+/// An entry purged between our offer and the peer's answer: the answer marks every offered id the
+/// peer did not ask for as handled, and that must not put the purged one back into the peer's set,
+/// where nothing would take it out again.
+@MainActor @Test func anOfferAnswerDoesNotBringBackAPurgedEntry() async {
+    let h = Harness()
+    let (store, dest, link) = await peerWithOfferOut(h, unhandled: [2, 3])
+    #expect(Set(offers(h.log).first?.ids ?? []) == [tid(2), tid(3)])
+
+    await purge(store, 2)
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(3)])
+    await respond(store, link, .array([.bin(tid(3))]))      // the peer wants 3; it has 2
+    #expect(store.state.peering.peers[dest]?.handled == [], "2 is not held: not kept as handled")
+    #expect(store.state.peering.peers[dest]?.unhandled == [tid(3)])
+    let container = resources(h.log).first
+    #expect(container.flatMap { LXMFPropagation.parseContainer($0)?.1 } == [entry(3)], "the transfer goes on")
+}
+
+/// The same for an entry purged while its transfer was under way: a concluded transfer marks every
+/// id it sent as handled.
+@MainActor @Test func aConcludedTransferDoesNotBringBackAPurgedEntry() async {
+    let h = Harness()
+    let (store, dest, link) = await peerWithOfferOut(h, unhandled: [2, 3])
+    await respond(store, link, .bool(true))                 // the peer wants both
+    #expect(resources(h.log).count == 1)
+
+    await purge(store, 3)
+    let resourceHash = Data(repeating: 0x5E, count: 32)
+    await send(store, .client(.endpoint(.delegate(.resourceConcluded(linkID: link, resourceHash: resourceHash)))))
+    #expect(store.state.peering.peers[dest]?.state == .idle, "the transfer concluded")
+    #expect(store.state.peering.peers[dest]?.handled == [tid(2)], "3 is not held: not kept as handled")
+    #expect(store.state.peering.peers[dest]?.unhandled == [])
+}
+
+/// The service node, with the main thread's CPU time for each purge report it handles.
+private struct PurgeTimed: Reducer {
+    typealias State = LXMFServiceNode.State
+    typealias Action = LXMFServiceNode.Action
+    let nanoseconds: LockIsolated<[UInt64]>
+
+    func reduce(into state: inout State, action: Action) -> Effect<Action> {
+        guard case .pn(.delegate(.purged)) = action else { return LXMFServiceNode().reduce(into: &state, action: action) }
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let effect = LXMFServiceNode().reduce(into: &state, action: action)
+        let spent = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- start
+        nanoseconds.withValue { $0.append(spent) }
+        return effect
+    }
+}
+
+/// A node restored with `count` entries and four peers that hold every id but those of the first
+/// `loose` entries (half handled, half unhandled), and those loose ids.
+@MainActor
+private func restoredNode(entries count: Int, loose: Int,
+                          timings: LockIsolated<[UInt64]>) -> (StoreOf<PurgeTimed>, [Data]) {
+    let rows = (0..<count).map { i -> PropagationStore.Entry in
+        var bytes = Data(repeating: 0xE1, count: 120)
+        withUnsafeBytes(of: UInt32(i).bigEndian) { bytes.replaceSubrange(16..<20, with: $0) }
+        return PropagationStore.admit(lxmfData: bytes, receivedAt: t0.addingTimeInterval(Double(i)), targetStampCost: 0)!
+    }
+    let ids = rows.map(\.transientId)
+    let held = Array(ids.dropFirst(loose))
+    let peers = (0..<4).map { p -> PNPeerTable.Peer in
+        let split = held.count / 2
+        return cachedPeer(Data(repeating: UInt8(0xA0 + p), count: 16),
+                          handled: Set(held.prefix(split)), unhandled: Set(held.dropFirst(split)))
+    }
+    let store = Store(initialState: nodeState(Identity())) { PurgeTimed(nanoseconds: timings) } withDependencies: {
+        $0.continuousClock = TestClock()
+        $0.date = DateGenerator { t0 }
+        $0.transportDate = DateGenerator { t0 }
+        $0.uuid = .incrementing
+        $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+    }
+    store.send(.restore(.init(entries: rows, peers: peers)))
+    return (store, Array(ids.prefix(loose)))
+}
+
+/// The regression's cost guard. Before: each purge sorted the whole store, built a set of its ids and
+/// intersected both sets of every peer with it, so its cost grew with the store (64 times the entries,
+/// at least 64 times the work). Now a purge of entries no peer holds does the same work whatever the
+/// store holds.
+///
+/// Measured as the main thread's CPU time inside the reducer call that handles the purge report, the
+/// least of twelve purges for each store, the two stores taking turns. CPU time for the same work
+/// moves by two or three times on a loaded machine, so the bound is 8 against a ratio of about 1 now
+/// and of 64 or more before.
+@MainActor @Test func aPurgeCostsTheSameInALargeStoreAsInASmallOne() async {
+    let purges = 12
+    let smallTimes = LockIsolated<[UInt64]>([]), largeTimes = LockIsolated<[UInt64]>([])
+    let (small, smallLoose) = restoredNode(entries: 500, loose: purges, timings: smallTimes)
+    let (large, largeLoose) = restoredNode(entries: 32_000, loose: purges, timings: largeTimes)
+    #expect(small.withState(\.pn.store.count) == 500)
+    #expect(large.withState(\.pn.store.count) == 32_000)
+    #expect(large.withState { $0.peering.persisted.map { $0.handled.count + $0.unhandled.count } }
+            == Array(repeating: 32_000 - purges, count: 4))
+
+    for i in 0..<purges {
+        small.send(.pn(.messagesDelivered(transientIds: [smallLoose[i]])))
+        large.send(.pn(.messagesDelivered(transientIds: [largeLoose[i]])))
+    }
+    #expect(smallTimes.value.count == purges && largeTimes.value.count == purges, "every purge was reported")
+    #expect(large.withState(\.pn.store.count) == 32_000 - purges)
+    let least = (small: Double(smallTimes.value.min() ?? 0), large: Double(largeTimes.value.min() ?? 0))
+    print(String(format: "purge report, least of %d: %.1f µs with 500 entries, %.1f µs with 32,000; ratio %.2f",
+                 purges, least.small / 1e3, least.large / 1e3, least.large / max(least.small, 1)))
+    #expect(least.large < least.small * 8, "a purge's cost must not follow the size of the store")
 }

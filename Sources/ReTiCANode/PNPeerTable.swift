@@ -292,7 +292,9 @@ public struct PNPeerTable: Equatable, Sendable {
     /// Keeps only ids the store holds, as reference's lists live inside the store entries
     /// (LXMPeer.py:118-128 on load, :579-593 always).
     ///
-    /// **Mandatory after every store eviction or removal.** Reference needs no such call, because a
+    /// **Mandatory after every store eviction or removal, this or `forget(_:)` with the ids that
+    /// left** (what `LXMFServiceNode` calls: this one costs a pass over every id of every peer, and
+    /// its caller a set of every stored id). Reference needs no such call, because a
     /// peer's handled and unhandled lists ARE fields of the store entries and leave with them. Here
     /// they are separate sets, so without `prune`: they grow without bound with every id ever
     /// distributed, and an evicted id stays in `unhandled`, keeping the peer selectable for a sync
@@ -584,17 +586,53 @@ public struct PNPeerTable: Equatable, Sendable {
     /// pruned to `stored`; the transient state (link, offer, transfer, backoff, next attempt) starts
     /// afresh. A peer already in the table is replaced in place.
     public mutating func rehydrate(_ loaded: [Peer], stored: Set<Data>) {
-        for var p in loaded {
-            p.handled.formIntersection(stored)
-            p.unhandled.formIntersection(stored)
-            p.state = .idle
-            p.linkID = nil
-            p.lastOffer = []
-            p.transferring = nil
-            p.syncBackoff = 0
-            p.nextSyncAttempt = Self.never
+        rehydrate(Restoration(loaded, stored: stored))
+    }
+
+    /// Persisted peers made ready to load: the part of `rehydrate(_:stored:)` whose cost grows with
+    /// the store (two set intersections per peer, over every id the peer was ever told of), done
+    /// where it is built so a host can build it away from the reducer holding the table. Applying it
+    /// (`rehydrate(_:)`) is one insert per peer.
+    public struct Restoration: Equatable, Sendable {
+        var peers: [Peer]
+
+        /// `stored` is every transient id the store will hold once the restore is complete.
+        public init(_ loaded: [Peer], stored: Set<Data>) {
+            peers = loaded.map { loaded in
+                var p = loaded
+                p.handled.formIntersection(stored)
+                p.unhandled.formIntersection(stored)
+                p.state = .idle
+                p.linkID = nil
+                p.lastOffer = []
+                p.transferring = nil
+                p.syncBackoff = 0
+                p.nextSyncAttempt = PNPeerTable.never
+                return p
+            }
+        }
+
+        public var destinationHashes: [Data] { peers.map(\.destinationHash) }
+    }
+
+    /// Loads peers prepared by `Restoration`. A peer already in the table is replaced in place.
+    public mutating func rehydrate(_ restoration: Restoration) {
+        for p in restoration.peers {
             transferStarted[p.destinationHash] = nil
             insert(p)
+        }
+    }
+
+    /// Drops ids from every peer's handled and unhandled sets: `prune(toStored:)` for a host that
+    /// knows which ids left and would otherwise have to rebuild the set of every id that stayed.
+    public mutating func forget(_ ids: Set<Data>) {
+        guard !ids.isEmpty else { return }
+        for dest in order {
+            guard var p = peers[dest], !p.handled.isDisjoint(with: ids) || !p.unhandled.isDisjoint(with: ids)
+            else { continue }
+            p.handled.subtract(ids)
+            p.unhandled.subtract(ids)
+            peers[dest] = p
         }
     }
 

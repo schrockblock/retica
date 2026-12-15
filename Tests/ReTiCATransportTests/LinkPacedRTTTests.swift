@@ -249,6 +249,8 @@ private func advance(_ clock: TestClock<Duration>, _ seconds: Int,
     let (store, _, _) = await pacedInitiator(owner: Identity(), bitrate: nil, clock: clock)
     #expect(store.state.timingRTT == 0)
     await store.send(.sendRequest(path: "/big", data: MsgPack.encode(.bin(Data(repeating: 0x5A, count: 2_000)))))
+    // The Resource is prepared away from the reducer and advertised when that is done.
+    await store.receive { if case .transfer(.element(_, .prepared)) = $0 { return true }; return false }
     let transfer = try #require(store.state.transfers.first)
     #expect(transfer.advertisement?.requestID != nil)
     await clock.advance(by: .milliseconds(12_200))

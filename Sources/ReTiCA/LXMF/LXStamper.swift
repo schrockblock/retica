@@ -206,12 +206,39 @@ public enum LXStamper {
     /// it on length (`minimumStampedEntryLength`).
     public static func validatePnStamp(transientData: Data, targetCost: Double)
         -> (transientId: Data, lxmfData: Data, value: Double, stamp: Data)? {
-        guard transientData.count >= minimumStampedEntryLength else { return nil }
+        guard case let .valid(transientId, lxmfData, value, stamp) =
+                assessPnStamp(transientData: transientData, targetCost: targetCost) else { return nil }
+        return (transientId, lxmfData, value, stamp)
+    }
+
+    /// What `validatePnStamp` found, with the reason when it refuses.
+    public enum PnStampAssessment: Equatable, Sendable {
+        /// 144 bytes or fewer: refused on length, and no workblock was derived.
+        case tooShort
+        /// The stamp is worth `value` (`stampValue`, on the 1/256 grid), which does not meet the
+        /// cost asked. One workblock was derived.
+        case underCost(value: Double)
+        /// The stamp meets the cost asked: what `validatePnStamp` returns. One workblock was derived.
+        case valid(transientId: Data, lxmfData: Data, value: Double, stamp: Data)
+    }
+
+    /// `validatePnStamp`, saying why when it refuses: the entry is too short to carry a stamp, or
+    /// its stamp is worth less than `targetCost`, and then what it IS worth. For a holder that has
+    /// to explain what it refused (a propagation node's per-batch report).
+    ///
+    /// `validatePnStamp` is defined through this, so the two cannot disagree on what is valid. The
+    /// rule is the one it always had: `stampValid` over the PN workblock. The hash of
+    /// `workblock ‖ stamp` is taken once here and serves both the verdict and the value, where
+    /// `stampValid` and `stampValue` each took it; a refused stamp's value costs nothing more.
+    public static func assessPnStamp(transientData: Data, targetCost: Double) -> PnStampAssessment {
+        guard transientData.count >= minimumStampedEntryLength else { return .tooShort }
         let lxmfData = Data(transientData.dropLast(stampSize))
         let stamp = Data(transientData.suffix(stampSize))
         let transientId = Crypto.fullHash(lxmfData)
         let wb = stampWorkblock(material: transientId, expandRounds: workblockExpandRoundsPN)
-        guard stampValid(stamp: stamp, targetCost: targetCost, workblock: wb) else { return nil }
-        return (transientId, lxmfData, stampValue(workblock: wb, stamp: stamp), stamp)
+        let hash = Crypto.fullHash(wb + stamp)
+        let value = NetworkStamp.value(hash: hash)
+        guard hashValid(hash, targetCost: targetCost) else { return .underCost(value: value) }
+        return .valid(transientId: transientId, lxmfData: lxmfData, value: value, stamp: stamp)
     }
 }

@@ -5,8 +5,8 @@ import Foundation
 /// storage limit, and serves entries by recipient destination. Pure value type — a propagation node (or
 /// its future reducer) holds one. Mirrors lxmf 1.1.0 LXMRouter message storage (propagation_resource_
 /// concluded / clean_message_store); peering, stamps, and persistence are out of scope.
-public struct PropagationStore: Equatable {
-    public struct Entry: Equatable {
+public struct PropagationStore: Equatable, Sendable {
+    public struct Entry: Equatable, Sendable {
         public var transientId: Data
         public var destinationHash: Data
         public var lxmfData: Data
@@ -14,13 +14,15 @@ public struct PropagationStore: Equatable {
         /// (reference stores `quantize_cost` of the validated value, LXMRouter.py:2582/2768, and reads
         /// it back with `get_stamp_value` when filtering a peer offer, LXMPeer.py:345). nil when the
         /// store accepted the entry without validation (`targetStampCost == 0`); an offer counts nil as
-        /// 0. Not persisted by hosts: rehydration re-runs `ingest`, which recomputes it.
+        /// 0. A host persists it with the entry and hands it back through `restore`, as reference
+        /// keeps it in the stored file's name and reads it back without validating again
+        /// (LXMRouter.py:2876-2877, :656).
         public internal(set) var stampValue: Double?
         /// When `ingest` accepted the entry: its `now` argument. A peer offer weights entries by age
         /// from this (reference `lxm_rcvd`, `propagation_entries[tid][2]`, LXMRouter.py:1190, set at
-        /// :2881). Not persisted by hosts: rehydration re-runs `ingest`, so a relaunch resets every
-        /// entry's age to 0 where reference keeps `lxm_rcvd` in the stored file name (:2877). The cost
-        /// is only offer order (an old entry is offered earlier after a relaunch than it would be).
+        /// :2881), and the store's oldest-first order is by it. A host persists it with the entry and
+        /// hands it back through `restore`, as reference keeps `lxm_rcvd` in the stored file's name
+        /// (:2877, read back at :655).
         public internal(set) var receivedAt: Date
         var sequence: Int
 
@@ -36,6 +38,15 @@ public struct PropagationStore: Equatable {
             self.stampValue = nil
             self.receivedAt = receivedAt
             self.sequence = 0
+        }
+
+        /// A stored entry as a host persisted it (from `Delegate.messagesStored`), to hand back through
+        /// `PropagationStore.Restoration`: `stampValue` and `receivedAt` are the ones the store
+        /// reported then. Nothing is validated here or in `restore`.
+        public init(transientId: Data, destinationHash: Data, lxmfData: Data, stampValue: Double?,
+                    receivedAt: Date) {
+            self.init(transientId: transientId, destinationHash: destinationHash, lxmfData: lxmfData,
+                      stampValue: stampValue, receivedAt: receivedAt, sequence: 0)
         }
 
         /// Internal construction used by the store itself, preserving the insertion-order sequence.
@@ -153,9 +164,6 @@ public struct PropagationStore: Equatable {
         guard let (_, lxmfDatas) = LXMFPropagation.parseContainer(container) else { return ([], []) }
         var added: [Data] = []
         for lxmfData in lxmfDatas {
-            let tid: Data
-            let destData: Data
-            var stampValue: Double? = nil
             if targetStampCost > 0 {
                 // Cheap pre-filter: compute transient_id without PoW and reject duplicates before
                 // spending any effort. Entries of 144 bytes or fewer are skipped here — they
@@ -185,47 +193,176 @@ public struct PropagationStore: Equatable {
                 // LXMFServiceNodeTests.serviceNodeDoesNotRederiveWorkblockForStoredPacketOfferReplay.
                 guard let preflightTid = preflightTransientId(ofStampedEntry: lxmfData) else { continue }
                 if stored[preflightTid] != nil { continue }   // duplicate: skip before PoW
-
-                // Require a valid PN stamp at minAcceptedStampCost (max(0, cost - flex), as reference).
-                // validatePnStamp strips the trailing
-                // 32-byte stamp and returns transient_id = full_hash(stampless_entry) — the canonical dedup
-                // key matching the sender (LXMFPropagation.pack) and peer re-sync. Entries with an absent
-                // or under-cost stamp are silently skipped. With flexibility at least the target the
-                // acceptance cost is 0: every stamp is valid, but the length rule still applies, as in
-                // reference.
-                guard let validated = LXStamper.validatePnStamp(transientData: lxmfData,
-                                                                targetCost: minAcceptedStampCost) else {
-                    continue
-                }
-                guard let dest = LXMFPropagation.destinationHash(lxmfData: validated.lxmfData) else {
-                    continue
-                }
-                tid = validated.transientId
-                destData = dest
-                stampValue = validated.value
-            } else {
-                // targetStampCost == 0: accept without stamp validation (backward-compat / test helper path).
-                // Strip the trailing stamp if present (> destHash(16) + stamp(32) bytes), otherwise use as-is.
-                guard let dest = LXMFPropagation.destinationHash(lxmfData: lxmfData) else { continue }
-                let lxmfCore = LXMFPropagation.strippedCore(lxmfData: lxmfData)
-                tid = LXMFPropagation.transientId(lxmfData: lxmfCore)
-                destData = dest
             }
-            if stored[tid] != nil { continue }   // dedup by transient_id
-            // Store the full stamped bytes (lxmfData) so PN→PN sync re-delivers the stamped entry,
-            // letting the receiving PN validate and arrive at the same transient_id.
-            stored[tid] = Entry(transientId: tid, destinationHash: destData, lxmfData: lxmfData,
-                                stampValue: stampValue, receivedAt: now, sequence: nextSequence)
+            guard var entry = Self.admit(lxmfData: lxmfData, receivedAt: now, targetStampCost: targetStampCost,
+                                         stampCostFlexibility: stampCostFlexibility) else { continue }
+            if stored[entry.transientId] != nil { continue }   // dedup by transient_id
+            entry.sequence = nextSequence
+            stored[entry.transientId] = entry
             nextSequence += 1
-            added.append(tid)
+            added.append(entry.transientId)
         }
         let evicted = evictOverLimit()
         let evictedSet = Set(evicted)
         return (added: added.filter { !evictedSet.contains($0) }, evicted: evicted)
     }
 
+    /// What `ingest` stores for one container entry (`lxmf_data ‖ stamp`) at these costs, or nil when
+    /// it refuses the entry. It is `ingest`'s own admission rule, without a store: no dedup, nothing
+    /// stored. For a host that has to admit entries away from the reducer holding the store (a
+    /// one-time back-fill of entries it persisted without their stamp value), which then hands the
+    /// results to `restore`.
+    ///
+    /// With `targetStampCost` above 0 this derives one stamp workblock (about 17 ms): the entry needs
+    /// a valid PN stamp at `max(0, cost - flex)` (reference's `min_accepted_cost`, LXMRouter.py:2577),
+    /// and its value is recorded. `validatePnStamp` strips the trailing 32-byte stamp and returns
+    /// transient_id = full_hash(stampless_entry), the canonical dedup key matching the sender
+    /// (LXMFPropagation.pack) and peer re-sync. With flexibility at least the target the acceptance
+    /// cost is 0: every stamp is valid, but the length rule still applies, as in reference. At cost 0
+    /// the entry is accepted unvalidated with no value (tests using synthetic entries).
+    ///
+    /// The costs are sanitized as the store's own are, so a host passes `store.targetStampCost` and
+    /// `store.stampCostFlexibility` as it read them.
+    public static func admit(lxmfData: Data, receivedAt: Date, targetStampCost: Double,
+                             stampCostFlexibility: Double = 0) -> Entry? {
+        guard case let .admitted(entry) = assess(lxmfData: lxmfData, receivedAt: receivedAt,
+                                                 targetStampCost: targetStampCost,
+                                                 stampCostFlexibility: stampCostFlexibility) else { return nil }
+        return entry
+    }
+
+    /// Why `admit` refuses an entry.
+    public enum Refusal: Equatable, Sendable {
+        /// Too short to carry a stamp (144 bytes or fewer); at cost 0, too short to carry a
+        /// destination hash. No workblock was derived.
+        case tooShort
+        /// The stamp was validated and is worth `value`, less than the acceptance cost.
+        case underCost(value: Double)
+    }
+
+    /// `admit`'s verdict with its reason.
+    public enum Admission: Equatable, Sendable {
+        case admitted(Entry)
+        case refused(Refusal)
+    }
+
+    /// `admit`, saying why when it refuses: the same rule (`admit` is defined by this), the same one
+    /// workblock at a cost above 0, and for a stamp under the cost the value it does have, from the
+    /// hash that decided it. For a holder that reports what became of a batch
+    /// (`LXMFServiceNode.IntakeReport`).
+    public static func assess(lxmfData: Data, receivedAt: Date, targetStampCost: Double,
+                              stampCostFlexibility: Double = 0) -> Admission {
+        let target = sanitizedTarget(targetStampCost, otherwise: LXMFPropagation.defaultPropagationStampCost)
+        let flexibility = sanitizedNonNegative(stampCostFlexibility, otherwise: 0)
+        if target > 0 {
+            switch LXStamper.assessPnStamp(transientData: lxmfData, targetCost: max(0, target - flexibility)) {
+            case .tooShort:
+                return .refused(.tooShort)
+            case let .underCost(value):
+                return .refused(.underCost(value: value))
+            case let .valid(transientId, stampless, value, _):
+                // An entry long enough to carry a stamp is long enough to carry a destination hash.
+                guard let dest = LXMFPropagation.destinationHash(lxmfData: stampless) else { return .refused(.tooShort) }
+                // The full stamped bytes are kept, so PN→PN sync re-delivers the stamped entry and the
+                // receiving PN validates it and arrives at the same transient_id.
+                return .admitted(Entry(transientId: transientId, destinationHash: dest, lxmfData: lxmfData,
+                                       stampValue: value, receivedAt: receivedAt, sequence: 0))
+            }
+        }
+        // targetStampCost == 0: accept without stamp validation (backward-compat / test helper path).
+        // Strip the trailing stamp if present (> destHash(16) + stamp(32) bytes), otherwise use as-is.
+        guard let dest = LXMFPropagation.destinationHash(lxmfData: lxmfData) else { return .refused(.tooShort) }
+        let core = LXMFPropagation.strippedCore(lxmfData: lxmfData)
+        return .admitted(Entry(transientId: LXMFPropagation.transientId(lxmfData: core), destinationHash: dest,
+                               lxmfData: lxmfData, stampValue: nil, receivedAt: receivedAt, sequence: 0))
+    }
+
+    /// Stores entries that were admitted away from the store (`PropagationIntake.make`, which runs
+    /// `admit` on each), in the order given: the second half of `ingest`, for a holder that has the
+    /// stamps validated off its own thread. An entry whose transient id is stored by now (it arrived
+    /// by another route while this one was being validated, or twice in `entries`) is skipped, each
+    /// other entry takes the next place in the store's order, and the store then evicts down to
+    /// `storageLimitBytes`. Returns what `ingest` returns: `added` are the ids stored and still held
+    /// after the eviction, `evicted` the ids evicted.
+    ///
+    /// **Nothing is validated here.** The entries are trusted as given, as `restore` trusts a
+    /// host's: the caller admitted each with this store's costs. Each keeps the `receivedAt` it was
+    /// admitted with.
+    ///
+    /// `ingest(container:now:)` and `insert(admitted:)` over what `PropagationIntake.make` admits
+    /// from the same container leave equal stores (`PropagationIntakeTests`).
+    @discardableResult
+    public mutating func insert(admitted entries: [Entry]) -> (added: [Data], evicted: [Data]) {
+        var added: [Data] = []
+        for var entry in entries where stored[entry.transientId] == nil {
+            entry.sequence = nextSequence
+            stored[entry.transientId] = entry
+            nextSequence += 1
+            added.append(entry.transientId)
+        }
+        let evicted = evictOverLimit()
+        let evictedSet = Set(evicted)
+        return (added: added.filter { !evictedSet.contains($0) }, evicted: evicted)
+    }
+
+    /// Stored entries a host persisted, ready for `restore`: built away from the reducer (the table
+    /// is made here, once), so applying it to an empty store is a single assignment whatever the
+    /// count. Entries are trusted as given (their ids, values and times are the ones the store
+    /// reported when it accepted them); of two with one transient id the first is kept.
+    public struct Restoration: Equatable, Sendable {
+        var table: [Data: Entry]
+
+        public init(_ entries: [Entry]) {
+            var table: [Data: Entry] = [:]
+            table.reserveCapacity(entries.count)
+            var sequence = 0
+            for var entry in entries where table[entry.transientId] == nil {
+                entry.sequence = sequence
+                sequence += 1
+                table[entry.transientId] = entry
+            }
+            self.table = table
+        }
+
+        public var count: Int { table.count }
+        public var isEmpty: Bool { table.isEmpty }
+        public var transientIds: Dictionary<Data, Entry>.Keys { table.keys }
+    }
+
+    /// Puts back entries a previous run stored, as reference's restart does from its stored files
+    /// (LXMRouter.py:648-671): each keeps the stamp value and received time it had, and **nothing is
+    /// validated** (no stamp workblock is derived), whatever the store's current cost. An entry whose
+    /// transient id is already stored is skipped. Returns the transient ids evicted to stay under
+    /// `storageLimitBytes` (oldest first, restored or not), for the host to delete.
+    ///
+    /// An entry accepted under a lower cost than the current one stays, as in reference, whose restart
+    /// does not compare a stored value with the configured cost; the value still keeps it out of an
+    /// offer to a peer that asks for more (`offerCandidates`).
+    @discardableResult
+    public mutating func restore(_ restoration: Restoration) -> [Data] {
+        if stored.isEmpty {
+            stored = restoration.table
+            nextSequence = max(nextSequence, restoration.table.count)
+        } else {
+            let base = nextSequence
+            for var entry in restoration.table.values where stored[entry.transientId] == nil {
+                entry.sequence += base
+                stored[entry.transientId] = entry
+            }
+            nextSequence = base + restoration.table.count
+        }
+        return evictOverLimit()
+    }
+
+    /// Oldest first: by received time, then by the order the store took them in. Restored entries
+    /// carry the time they were first received, so an entry that joins late (a back-filled one) still
+    /// sorts where it belongs; within one run times never decrease, so this is ingest order.
+    private static func older(_ a: Entry, _ b: Entry) -> Bool {
+        a.receivedAt != b.receivedAt ? a.receivedAt < b.receivedAt : a.sequence < b.sequence
+    }
+
     public func entries(forDestination destinationHash: Data) -> [Entry] {
-        stored.values.filter { $0.destinationHash == destinationHash }.sorted { $0.sequence < $1.sequence }
+        stored.values.filter { $0.destinationHash == destinationHash }.sorted(by: Self.older)
     }
 
     /// The entries this store holds for a set of transient_ids — used to build a peer-sync transfer of the
@@ -249,7 +386,7 @@ public struct PropagationStore: Equatable {
     /// All stored transient_ids, oldest-first. NOT an offer set: a peer refuses entries below its own
     /// acceptance cost and above its limits, so an offer goes through `offerCandidates`.
     public var transientIds: [Data] {
-        stored.values.sorted { $0.sequence < $1.sequence }.map { $0.transientId }
+        stored.values.sorted(by: Self.older).map { $0.transientId }
     }
 
     /// The offer a sync sends a peer: reference's `LXMPeer.sync` selection (LXMPeer.py:339-384), over
@@ -263,8 +400,9 @@ public struct PropagationStore: Equatable {
     ///   receiving reference node tears the link down and throttles the sender on any entry it finds
     ///   invalid (LXMRouter.py:2786-2793). `minimum` comes from
     ///   `LXMFPropagation.peerMinimumAcceptedCost`; +infinity keeps nothing.
-    /// - The rest are sorted by weight ascending (LXMPeer.py:363), ties in ingest order as Python's
-    ///   stable sort over `propagation_entries` order leaves them. Weight is reference's `get_weight`
+    /// - The rest are sorted by weight ascending (LXMPeer.py:363), ties oldest first (received time,
+    ///   then ingest order: the same thing on a running node, and what Python's stable sort over
+    ///   `propagation_entries` order leaves). Weight is reference's `get_weight`
     ///   (LXMRouter.py:1188-1199): `priority_weight * max(1, age_seconds/60/60/24/4) * size`.
     ///   `priority_weight` is always 1.0 here: reference uses 0.1 for destinations on its
     ///   `prioritised_list`, and ReTiCA has no such list. `size` is the stored stamped bytes, as
@@ -286,15 +424,24 @@ public struct PropagationStore: Equatable {
                                 among candidates: Set<Data>? = nil,
                                 excluding handled: Set<Data>,
                                 now: Date) -> (offer: [Data], oversized: [Data], lowValue: [Data]) {
-        var lowValue: [Data] = []
+        // The peer's ids are looked up, so an offer to a peer with little left to get costs what
+        // those ids cost and not a pass over the store. Neither list depends on the order the
+        // entries are met in: each is sorted below, and `older` never ties (a sequence is unique).
+        var low: [Entry] = []
         var weighted: [(entry: Entry, weight: Double)] = []
-        for entry in stored.values.sorted(by: { $0.sequence < $1.sequence })
-        where !handled.contains(entry.transientId) && candidates?.contains(entry.transientId) ?? true {
-            if (entry.stampValue ?? 0) < minimum { lowValue.append(entry.transientId); continue }
+        func consider(_ entry: Entry) {
+            guard !handled.contains(entry.transientId) else { return }
+            if (entry.stampValue ?? 0) < minimum { low.append(entry); return }
             weighted.append((entry, Self.offerWeight(entry, now: now)))
         }
-        // Ascending; equal weights keep ingest order, as Python's stable sort does.
-        weighted.sort { $0.weight != $1.weight ? $0.weight < $1.weight : $0.entry.sequence < $1.entry.sequence }
+        if let candidates {
+            for id in candidates { if let entry = stored[id] { consider(entry) } }
+        } else {
+            for entry in stored.values { consider(entry) }
+        }
+        let lowValue = low.sorted(by: Self.older).map(\.transientId)
+        // Ascending; equal weights stay oldest first, as Python's stable sort leaves them.
+        weighted.sort { $0.weight != $1.weight ? $0.weight < $1.weight : Self.older($0.entry, $1.entry) }
 
         let perMessageOverhead = 16                 // LXMPeer.py:364
         var cumulativeSize = 24                     // LXMPeer.py:365
@@ -342,14 +489,50 @@ public struct PropagationStore: Equatable {
 
     /// Evicts oldest entries until `sizeBytes <= storageLimitBytes`. Returns the evicted transient_ids
     /// so the caller can surface them for host-mirror cleanup.
+    ///
+    /// The sizes are summed once and the oldest entries found in one pass: a full store evicts about as
+    /// many entries as it has just taken (a sync container's worth), and a sum and a search of the
+    /// whole store for each of them was most of what an eviction cost. Only when more than
+    /// `evictionBatch` have to go (a restore well over the limit) is the store sorted, once.
     @discardableResult
     private mutating func evictOverLimit() -> [Data] {
         guard let limit = storageLimitBytes else { return [] }
+        var size = sizeBytes
+        guard size > limit else { return [] }
         var evicted: [Data] = []
-        while sizeBytes > limit, let oldest = stored.values.min(by: { $0.sequence < $1.sequence }) {
-            stored[oldest.transientId] = nil
-            evicted.append(oldest.transientId)
+        /// Takes `entries`, oldest first, out of the store while it is over its limit.
+        func evict(_ entries: [Entry]) {
+            for entry in entries {
+                guard size > limit else { return }
+                stored[entry.transientId] = nil
+                size -= entry.lxmfData.count
+                evicted.append(entry.transientId)
+            }
         }
+        evict(oldest(Self.evictionBatch))
+        if size > limit { evict(stored.values.sorted(by: Self.older)) }
         return evicted
+    }
+
+    /// How many of the oldest entries an eviction picks out before it falls back to sorting the store.
+    static let evictionBatch = 32
+
+    /// The `count` oldest entries, oldest first, from one pass over the store: the oldest seen so far
+    /// are kept in order, and an entry no older than the last of them is passed over.
+    private func oldest(_ count: Int) -> [Entry] {
+        var kept: [Entry] = []
+        kept.reserveCapacity(count + 1)
+        for entry in stored.values {
+            if kept.count == count, let last = kept.last, !Self.older(entry, last) { continue }
+            var index = kept.count
+            kept.append(entry)
+            while index > 0, Self.older(entry, kept[index - 1]) {
+                kept[index] = kept[index - 1]
+                index -= 1
+            }
+            kept[index] = entry
+            if kept.count > count { kept.removeLast() }
+        }
+        return kept
     }
 }

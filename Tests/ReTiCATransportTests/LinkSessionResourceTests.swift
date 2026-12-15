@@ -300,7 +300,8 @@ private func incompressibleData(count: Int, seed: UInt8 = 0) -> Data {
     // 2 segments: maxEfficientSize + 100. Use incompressible so it doesn't shrink under threshold.
     let whole = incompressibleData(count: LinkSession.maxEfficientSize + 100)
     await store.send(.sendResource(whole))
-    // Segment 1 is advertised now: i=1, l=2, isSplit, d=whole.
+    // Segment 1 is advertised once it is prepared: i=1, l=2, isSplit, d=whole.
+    await store.receive { if case .transfer(.element(_, .prepared)) = $0 { return true }; return false }
     let t0 = store.state.transfers[0]
     #expect(t0.advertisement!.segmentIndex == 1)
     #expect(t0.advertisement!.totalSegments == 2)
@@ -310,6 +311,7 @@ private func incompressibleData(count: Int, seed: UInt8 = 0) -> Data {
     let oh = store.state.segmentedSend!.originalHash
     // Segment 1 concludes → segment 2 is advertised (i=2, same originalHash), no resourceConcluded yet.
     await store.send(.transfer(.element(id: t0.id, action: .delegate(.concluded))))
+    await store.receive { if case .transfer(.element(_, .prepared)) = $0 { return true }; return false }
     let t1 = store.state.transfers.first { $0.advertisement?.segmentIndex == 2 }
     #expect(t1 != nil)
     #expect(t1!.advertisement!.originalHash == oh)

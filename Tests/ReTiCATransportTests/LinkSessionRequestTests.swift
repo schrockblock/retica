@@ -171,6 +171,8 @@ private func bigData() -> Data { MsgPack.encode(.array(Array(repeating: .null, c
     let store = activeStore(role: .initiator, clock)
     await store.send(.sendRequest(path: "svc/big", data: bigData()))
     #expect(store.state.transfers.count == 1)
+    // The Resource is prepared away from the reducer; its advertisement exists once that is done.
+    await store.receive { if case .transfer(.element(_, .prepared)) = $0 { return true }; return false }
     let adv = store.state.transfers[0].advertisement!
     #expect(adv.isRequest == true)
     // request_id = truncatedHash(packed) where packed uses the deterministic epoch timestamp (0.0).
@@ -189,6 +191,7 @@ private func bigData() -> Data { MsgPack.encode(.array(Array(repeating: .null, c
     let rid = Data(repeating: 0xCD, count: 16)
     await store.send(.sendResponse(requestID: rid, data: bigData()))
     #expect(store.state.transfers.count == 1)
+    await store.receive { if case .transfer(.element(_, .prepared)) = $0 { return true }; return false }
     let adv = store.state.transfers[0].advertisement!
     #expect(adv.isResponse == true)
     #expect(adv.requestID == rid)

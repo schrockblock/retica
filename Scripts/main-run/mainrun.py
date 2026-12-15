@@ -42,6 +42,9 @@ SERIAL_UNITS = [
     # parallel runs and once in the bundle run whole on 2026-12-03, 0 of 10 alone); about 5 s
     # alone, nearly all of it waiting.
     "ReTiCAInterfacesTests.AutoInterfaceDriverLiveTests/",
+    # Its bounds are on what the whole process keeps on its heap and on the instructions it
+    # retires per event, so it needs the process to itself; about 14 s alone on a quiet machine.
+    "ReTiCANodeTests.LongUptimeScenarioTests/",
 ]
 # Whole targets in the serial tier, each in one process, as a plain `swift test` runs them (less
 # any of their units named above, which run alone). The interfaces bundle holds the tests over

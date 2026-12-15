@@ -235,8 +235,8 @@ private func serviceState(_ identity: Identity, _ endpoint: TransportEndpoint.St
 
 /// Final review I3, whole slice: S sends B's OWN client a message through A. A syncs it to B, its
 /// peer, and B delivers it to its inbox (reference `lxmf_propagation`, LXMRouter.py:2852-2866)
-/// instead of storing it and distributing it to its other peers. It is handled for A (so A never
-/// offers it again) and nothing is left for B's other peer.
+/// instead of storing it and distributing it to its other peers. A marks it handled for B (so A
+/// never offers it again); B keeps its id in no peer's sets, since B does not store it.
 ///
 ///   S (LXMFNode) --tcp--> A (service node, listener) <--tcp-- B (service node, its client registered)
 @MainActor @Test func aPeerSyncedMessageForTheNodesOwnClientIsDeliveredNotStored() async throws {
@@ -324,7 +324,8 @@ private func serviceState(_ identity: Identity, _ endpoint: TransportEndpoint.St
     #expect(!b.pn.store.contains(transientId: tid), "not stored at B")
     #expect(b.pn.store.count == 0)
     #expect(b.peering.peers[elsewhere]?.unhandled.isEmpty == true, "not queued for B's other peer")
-    #expect(b.peering.peers[aProp]?.handled.contains(tid) == true, "handled for A, the sender")
+    #expect(b.peering.peers[aProp]?.handled.isEmpty == true,
+            "nor kept for A, the sender: B does not store it (reference drops it too, LXMPeer.py:611-615)")
     #expect(b.client.router.downloadedTransientIds.contains(tid))
     #expect(bDelivered.value == [content])
 

@@ -325,9 +325,10 @@ public struct LinkSession {
         /// policy flag: RNS proves per-destination (`proof_strategy`, default `PROVE_NONE`), so the
         /// decision belongs to whichever composition classified the packet — see `LXMFServiceNode`.
         case provePacket(packetHash: Data)
-        /// Cancel OUR plain outbound Resource `hash` — the hash `resourceProgress` and
-        /// `resourceConcluded` report, i.e. a split send's original hash. The transfer in flight
-        /// sends the standard RESOURCE_ICL, segments not yet sent are dropped, and no
+        /// Cancel OUR plain outbound Resource `hash` — the hash `resourceStarted`, `resourceProgress`
+        /// and `resourceConcluded` report, i.e. a split send's original hash. The transfer in flight
+        /// sends the standard RESOURCE_ICL (one not yet advertised has nothing on the wire to
+        /// cancel and sends nothing), segments not yet sent are dropped, and no
         /// `resourceFailed` follows. Unknown hash: no-op. Mirrors reference `Resource.cancel()`
         /// (RNS/Resource.py:1084-1117) as driven by `LXMRouter.cancel_outbound`.
         case cancelResource(hash: Data)
@@ -376,6 +377,11 @@ public struct LinkSession {
             case dataReceived(data: Data, packetHash: Data)
             case closed(CloseReason)
             case resourceReceived(Data)
+            /// A plain outbound Resource was taken on by `.sendResource`, under `hash`: what its
+            /// `resourceProgress`, `resourceConcluded` and `resourceFailed` will carry and what
+            /// `.cancelResource` takes. Emitted at once, before the Resource is prepared and so
+            /// before anything of it is sent: its owner can name it while it is being prepared.
+            case resourceStarted(hash: Data)
             case resourceConcluded(Data)
             /// A plain Resource on this link failed. `rejected` is true when the peer refused it (see
             /// `ResourceTransfer.Action.Delegate.failed`). Not emitted for a `.cancelResource`.
@@ -507,13 +513,32 @@ public struct LinkSession {
         let randomHash = Data(rnd[rnd.startIndex + 4 ..< rnd.startIndex + 8])
         let newID = uuid()
         state.transfers.append(ResourceTransfer.State(
-            sending: data, linkID: state.linkID, sessionKey: state.sessionKey,
-            interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
-            sdu: Self.resourceSDU, requestID: requestID, isResponse: isResponse,
-            segmentIndex: index, totalSegments: total, originalHash: originalHash,
-            totalDataSize: totalDataSize, rtt: .seconds(state.timingRTT ?? 1),
+            preparing: ResourcePreparation.Request(
+                data: data, sessionKey: state.sessionKey, prefix: prefix, randomHash: randomHash,
+                sdu: Self.resourceSDU, requestID: requestID, isResponse: isResponse,
+                segmentIndex: index, totalSegments: total, originalHash: originalHash,
+                totalDataSize: totalDataSize),
+            linkID: state.linkID, interfaceID: state.interfaceID, rtt: .seconds(state.timingRTT ?? 1),
             advertisementTimeout: advertisementTimeout, id: newID))
         return newID
+    }
+
+    /// Have the link's next outbound Resource prepared and advertised: the first sender still to
+    /// be prepared, and only when none is being prepared now.
+    ///
+    /// An outbound Resource is hosted unprepared (`ResourceTransfer.State.init(preparing:)`): the
+    /// compression, encryption and hashing happen away from the reducer, and the advertisement goes
+    /// out when they are done. One at a time, in the order the sends were asked for, so the
+    /// advertisements leave the link in that order however long each preparation takes. Every place
+    /// that hosts a sender returns this, and so does every place a preparation ends (`.prepared`, or
+    /// the transfer failing first).
+    func advertiseNext(_ state: State) -> Effect<Action> {
+        guard !state.transfers.contains(where: { $0.isPreparing }),
+              let next = state.transfers.first(where: {
+                  $0.role == .sender && $0.status == .idle && $0.preparation != nil
+              })
+        else { return .none }
+        return .send(.transfer(.element(id: next.id, action: .advertise)))
     }
 
     public var body: some ReducerOf<Self> {
@@ -1184,12 +1209,18 @@ public struct LinkSession {
                 let prefix = Data(rnd[rnd.startIndex ..< rnd.startIndex + 4])
                 let randomHash = Data(rnd[rnd.startIndex + 4 ..< rnd.startIndex + 8])
                 let newID = uuid()
+                // Hosted unprepared: the hash names it at once (`resourceStarted`), the heavy work
+                // runs away from the reducer and the advertisement follows it (`advertiseNext`).
                 if data.count <= Self.maxEfficientSize {
-                    state.transfers.append(ResourceTransfer.State(
-                        sending: data, linkID: state.linkID, sessionKey: state.sessionKey,
-                        interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
-                        sdu: Self.resourceSDU, rtt: .seconds(state.timingRTT ?? 1), id: newID))
-                    return .send(.transfer(.element(id: newID, action: .advertise)))
+                    let transfer = ResourceTransfer.State(
+                        preparing: ResourcePreparation.Request(
+                            data: data, sessionKey: state.sessionKey, prefix: prefix,
+                            randomHash: randomHash, sdu: Self.resourceSDU),
+                        linkID: state.linkID, interfaceID: state.interfaceID,
+                        rtt: .seconds(state.timingRTT ?? 1), id: newID)
+                    state.transfers.append(transfer)
+                    return .concatenate(.send(.delegate(.resourceStarted(hash: transfer.resourceHash))),
+                                        advertiseNext(state))
                 }
                 // Split into ceil(count / maxEfficientSize) segments (index order).
                 var segments: [Data] = []
@@ -1201,17 +1232,20 @@ public struct LinkSession {
                 }
                 let total = UInt64(segments.count)
                 let seg0 = segments[0]
-                state.transfers.append(ResourceTransfer.State(
-                    sending: seg0, linkID: state.linkID, sessionKey: state.sessionKey,
-                    interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
-                    sdu: Self.resourceSDU, segmentIndex: 1, totalSegments: total,
-                    originalHash: nil, totalDataSize: UInt64(data.count),
-                    rtt: .seconds(state.timingRTT ?? 1), id: newID))
-                let originalHash = state.transfers[id: newID]?.resourceHash ?? Data()
+                let first = ResourceTransfer.State(
+                    preparing: ResourcePreparation.Request(
+                        data: seg0, sessionKey: state.sessionKey, prefix: prefix, randomHash: randomHash,
+                        sdu: Self.resourceSDU, segmentIndex: 1, totalSegments: total,
+                        originalHash: nil, totalDataSize: UInt64(data.count)),
+                    linkID: state.linkID, interfaceID: state.interfaceID,
+                    rtt: .seconds(state.timingRTT ?? 1), id: newID)
+                state.transfers.append(first)
+                let originalHash = first.resourceHash
                 state.segmentedSend = State.SegmentedSend(
                     remaining: Array(segments.dropFirst()), nextIndex: 2, total: total,
                     originalHash: originalHash, totalDataSize: UInt64(data.count), currentTransferID: newID)
-                return .send(.transfer(.element(id: newID, action: .advertise)))
+                return .concatenate(.send(.delegate(.resourceStarted(hash: originalHash))),
+                                    advertiseNext(state))
 
             case let .identify(identity):
                 guard state.role == .initiator, state.status == .active else { return .none }
@@ -1251,14 +1285,13 @@ public struct LinkSession {
                     if let maxResponseSize { state.responseLimits[requestID] = maxResponseSize }
                     // The request's timeout is the advertisement's too (Link.py:592, Resource.py:386).
                     // Over MAX_EFFICIENT_SIZE it goes in segments, as every reference Resource does.
-                    let newID = startReplySend(&state, packed, requestID: requestID, isResponse: false,
-                                               advertisementTimeout: .seconds(timeout))
-                    return .merge(
-                        .concatenate(.send(.delegate(.requestSent(requestID: requestID, path: path))),
-                                     .send(.transfer(.element(id: newID, action: .advertise)))),
-                        .run { send in
-                            try await clock.sleep(for: .seconds(timeout)); await send(.requestDeadline(requestID))
-                        }.cancellable(id: CancelID.request(requestID), cancelInFlight: true))
+                    // The request's deadline starts when its first segment is prepared and advertised
+                    // (`.prepared` below), as it did when that happened inside this action: the time
+                    // the preparation takes is not taken out of it.
+                    _ = startReplySend(&state, packed, requestID: requestID, isResponse: false,
+                                       advertisementTimeout: .seconds(timeout))
+                    return .concatenate(.send(.delegate(.requestSent(requestID: requestID, path: path))),
+                                        advertiseNext(state))
                 }
 
             case let .sendResponse(requestID, data):
@@ -1274,9 +1307,9 @@ public struct LinkSession {
                     // MAX_EFFICIENT_SIZE (Resource.py:278-312): a reference requester refuses an
                     // unsplit advertisement whose `t` is over MAX_EFFICIENT_SIZE·3 (Resource.py:1407)
                     // and tears the link down on it (Link.py:1164-1166).
-                    let newID = startReplySend(&state, packed, requestID: requestID, isResponse: true,
-                                               advertisementTimeout: nil)
-                    return .send(.transfer(.element(id: newID, action: .advertise)))
+                    _ = startReplySend(&state, packed, requestID: requestID, isResponse: true,
+                                       advertisementTimeout: nil)
+                    return advertiseNext(state)
                 }
 
             case let .send(plaintext):
@@ -1411,8 +1444,7 @@ public struct LinkSession {
                     return .send(.transfer(.element(id: send.currentTransferID, action: .cancel)))
                 }
                 guard let target = state.transfers.first(where: {
-                    $0.role == .sender && $0.resourceHash == hash
-                        && $0.advertisement?.isRequest != true && $0.advertisement?.isResponse != true
+                    $0.role == .sender && $0.resourceHash == hash && !$0.isRequest && !$0.isResponse
                 }) else { return .none }
                 state.cancelledTransferIDs.insert(target.id)
                 return .send(.transfer(.element(id: target.id, action: .cancel)))
@@ -1424,6 +1456,20 @@ public struct LinkSession {
                 return .send(.delegate(.resourceProgress(hash: adv.isSplit ? adv.originalHash : t.resourceHash,
                                                          role: t.role, bytesDone: done, bytesTotal: total,
                                                          segment: segment, segments: segments)))
+            case let .transfer(.element(elementID, .prepared)):
+                // That sender is prepared and (the child ran first) advertised: the next one's turn.
+                let next = advertiseNext(state)
+                // A request's deadline runs from its first advertisement (see `.sendRequest`). Until
+                // then the request ends only with its transfer: a cancel, or the link closing.
+                guard let t = state.transfers[id: elementID], let adv = t.advertisement,
+                      adv.isRequest, adv.segmentIndex == 1, let requestID = adv.requestID,
+                      state.pendingRequests.contains(requestID), let timeout = t.advertisementTimeout
+                else { return next }
+                return .merge(
+                    next,
+                    .run { send in
+                        try await clock.sleep(for: timeout); await send(.requestDeadline(requestID))
+                    }.cancellable(id: CancelID.request(requestID), cancelInFlight: true))
             case let .transfer(.element(_, .delegate(.transmit(ifID, raw)))):
                 return .send(.delegate(.transmit(ifID, raw)))
             case let .transfer(.element(elementID, .delegate(.received(payload)))):
@@ -1505,7 +1551,7 @@ public struct LinkSession {
                     send.nextIndex += 1
                     send.currentTransferID = nextID
                     state.segmentedReplies[at] = send
-                    return .send(.transfer(.element(id: nextID, action: .advertise)))
+                    return advertiseNext(state)
                 }
                 if adv?.isRequest == true || adv?.isResponse == true { return .none }   // internal req/resp delivery
                 // Segmented send in progress on this element?
@@ -1522,47 +1568,61 @@ public struct LinkSession {
                     let randomHash = Data(rnd[rnd.startIndex + 4 ..< rnd.startIndex + 8])
                     let nextID = uuid()
                     state.transfers.append(ResourceTransfer.State(
-                        sending: nextData, linkID: state.linkID, sessionKey: state.sessionKey,
-                        interfaceID: state.interfaceID, prefix: prefix, randomHash: randomHash,
-                        sdu: Self.resourceSDU, segmentIndex: idx, totalSegments: send.total,
-                        originalHash: send.originalHash, totalDataSize: send.totalDataSize,
+                        preparing: ResourcePreparation.Request(
+                            data: nextData, sessionKey: state.sessionKey, prefix: prefix,
+                            randomHash: randomHash, sdu: Self.resourceSDU, segmentIndex: idx,
+                            totalSegments: send.total, originalHash: send.originalHash,
+                            totalDataSize: send.totalDataSize),
+                        linkID: state.linkID, interfaceID: state.interfaceID,
                         rtt: .seconds(state.timingRTT ?? 1), id: nextID))
                     send.nextIndex += 1
                     send.currentTransferID = nextID
                     state.segmentedSend = send
-                    return .send(.transfer(.element(id: nextID, action: .advertise)))
+                    return advertiseNext(state)
                 }
                 guard let hash else { return .none }
                 return .send(.delegate(.resourceConcluded(hash)))
             case let .transfer(.element(elementID, .delegate(.failed(rejected)))):
                 let t = state.transfers[id: elementID]
                 state.transfers.remove(id: elementID)
-                // Ended by `.cancelResource`: the owner asked for it.
-                if state.cancelledTransferIDs.remove(elementID) != nil { return .none }
-                // A split request or response stops with any segment's failure (reference's next
-                // segment is prepared only from a proven one, Resource.py:807-820).
-                state.segmentedReplies.removeAll { $0.currentTransferID == elementID }
-                if let a = t?.advertisement, a.isSplit, t?.role == .receiver {
-                    state.incomingSegments[a.originalHash] = nil
+                // What the failure means to the link's owner. A sender that failed before it was
+                // prepared has no advertisement, so what it is comes from `requestID`, `isRequest`
+                // and `isResponse`, which fall back to what it was to be prepared from.
+                func outcome(_ state: inout State) -> Effect<Action> {
+                    // Ended by `.cancelResource`: the owner asked for it.
+                    if state.cancelledTransferIDs.remove(elementID) != nil { return .none }
+                    // A split request or response stops with any segment's failure (reference's next
+                    // segment is prepared only from a proven one, Resource.py:807-820).
+                    state.segmentedReplies.removeAll { $0.currentTransferID == elementID }
+                    if let a = t?.advertisement, a.isSplit, t?.role == .receiver {
+                        state.incomingSegments[a.originalHash] = nil
+                    }
+                    if let rid = t?.requestID, state.pendingRequests.contains(rid) {
+                        state.pendingRequests.remove(rid)
+                        state.responseLimits[rid] = nil
+                        return .merge(.cancel(id: CancelID.request(rid)),
+                                      .send(.delegate(.requestFailed(requestID: rid))))
+                    }
+                    if t?.isRequest == true || t?.isResponse == true { return .none }
+                    // Segmented send in progress on this element?
+                    if let send = state.segmentedSend, send.currentTransferID == elementID {
+                        state.segmentedSend = nil
+                        return .send(.delegate(.resourceFailed(send.originalHash, rejected: rejected)))
+                    }
+                    if let a = t?.advertisement, a.isSplit == true {
+                        state.incomingSegments[a.originalHash] = nil
+                        return .send(.delegate(.resourceFailed(a.originalHash, rejected: rejected)))
+                    }
+                    if let t, let p = t.preparation, p.isSplit {
+                        return .send(.delegate(.resourceFailed(p.originalHash ?? t.resourceHash, rejected: rejected)))
+                    }
+                    guard let hash = t?.resourceHash else { return .none }
+                    return .send(.delegate(.resourceFailed(hash, rejected: rejected)))
                 }
-                if let rid = t?.advertisement?.requestID, state.pendingRequests.contains(rid) {
-                    state.pendingRequests.remove(rid)
-                    state.responseLimits[rid] = nil
-                    return .merge(.cancel(id: CancelID.request(rid)),
-                                  .send(.delegate(.requestFailed(requestID: rid))))
-                }
-                if t?.advertisement?.isRequest == true || t?.advertisement?.isResponse == true { return .none }
-                // Segmented send in progress on this element?
-                if let send = state.segmentedSend, send.currentTransferID == elementID {
-                    state.segmentedSend = nil
-                    return .send(.delegate(.resourceFailed(send.originalHash, rejected: rejected)))
-                }
-                if let a = t?.advertisement, a.isSplit == true {
-                    state.incomingSegments[a.originalHash] = nil
-                    return .send(.delegate(.resourceFailed(a.originalHash, rejected: rejected)))
-                }
-                guard let hash = t?.resourceHash else { return .none }
-                return .send(.delegate(.resourceFailed(hash, rejected: rejected)))
+                // The failure may have ended a preparation (a cancel before the advertisement), so
+                // the next sender still to be prepared takes its turn.
+                let result = outcome(&state)
+                return .merge(result, advertiseNext(state))
             case .transfer:
                 return .none
 
