@@ -154,7 +154,9 @@ public struct LinkSession {
         public var responseLimits: [Data: Int] = [:]
         /// Transfers ended by `.cancelResource`. Their `.failed` is not surfaced as
         /// `resourceFailed`: the owner asked for the cancel, so it is not news, and a late report
-        /// could otherwise be mistaken for the failure of whatever the owner sends next.
+        /// could otherwise be mistaken for the failure of whatever the owner sends next. A later
+        /// segment of a split send cancelled while it was still to be prepared stays here, and in
+        /// `transfers`, until it has been prepared, advertised and cancelled (or the link closes).
         public internal(set) var cancelledTransferIDs: Set<UUID> = []
         public struct SegmentAccumulator: Equatable, Sendable {
             public var total: UInt64
@@ -331,6 +333,14 @@ public struct LinkSession {
         /// cancel and sends nothing), segments not yet sent are dropped, and no
         /// `resourceFailed` follows. Unknown hash: no-op. Mirrors reference `Resource.cancel()`
         /// (RNS/Resource.py:1084-1117) as driven by `LXMRouter.cancel_outbound`.
+        ///
+        /// One case goes beyond the reference. A split send cancelled BETWEEN segments (the last
+        /// one proven, the next still to be prepared) has nothing on the wire, yet the receiver
+        /// holds the proven segments and would keep them, untold, until the link closed. So the
+        /// next segment's preparation is not stopped: when it is done the segment is advertised
+        /// and its RESOURCE_ICL follows at once, which the receiver handles as any cancelled
+        /// transfer. The owner sees no difference (the send is over when this returns); a later
+        /// send on this link waits behind that one preparation.
         case cancelResource(hash: Data)
         /// Open this link's channel (RNS `Link.get_channel()`, Link.py:1007-1014). Idempotent; there
         /// is no wire handshake. Until a channel is open, inbound CHANNEL packets are dropped
@@ -1439,8 +1449,16 @@ public struct LinkSession {
                 if let send = state.segmentedSend, send.originalHash == hash {
                     // A split send: drop the segments not yet sent, then cancel the one in flight.
                     state.segmentedSend = nil
-                    guard state.transfers[id: send.currentTransferID] != nil else { return .none }
+                    guard let current = state.transfers[id: send.currentTransferID] else { return .none }
                     state.cancelledTransferIDs.insert(send.currentTransferID)
+                    // Between segments nothing is in flight: the next segment is still to be
+                    // prepared, so there is no transfer on the wire to cancel, while the receiver
+                    // holds every segment already proven. That segment stays, is prepared in its
+                    // turn, and `.prepared` below cancels it the moment it is advertised: the one
+                    // way to tell the receiver without a new packet type. (The FIRST segment still
+                    // being prepared is cancelled here, as any send not yet advertised is: the
+                    // receiver holds nothing of it.)
+                    if let preparation = current.preparation, preparation.segmentIndex > 1 { return .none }
                     return .send(.transfer(.element(id: send.currentTransferID, action: .cancel)))
                 }
                 guard let target = state.transfers.first(where: {
@@ -1450,15 +1468,28 @@ public struct LinkSession {
                 return .send(.transfer(.element(id: target.id, action: .cancel)))
 
             case let .transfer(.element(elementID, .delegate(.progress(done, total, segment, segments)))):
-                // Request/response Resources are this link's own plumbing, not deliveries.
+                // Request/response Resources are this link's own plumbing, not deliveries. Nor is a
+                // segment advertised only to be cancelled (`.cancelResource`) progress of anything:
+                // its owner cancelled that send and may by now be watching another on this link.
                 guard let t = state.transfers[id: elementID], let adv = t.advertisement,
-                      !adv.isRequest, !adv.isResponse else { return .none }
+                      !adv.isRequest, !adv.isResponse, !state.cancelledTransferIDs.contains(elementID)
+                else { return .none }
                 return .send(.delegate(.resourceProgress(hash: adv.isSplit ? adv.originalHash : t.resourceHash,
                                                          role: t.role, bytesDone: done, bytesTotal: total,
                                                          segment: segment, segments: segments)))
             case let .transfer(.element(elementID, .prepared)):
                 // That sender is prepared and (the child ran first) advertised: the next one's turn.
                 let next = advertiseNext(state)
+                // A later segment of a split send whose owner cancelled it while it was still to be
+                // prepared (`.cancelResource`): its advertisement has just gone out, and the
+                // ordinary cancel follows it in the same step. The receiver matches the cancel to
+                // the transfer it has just accepted, drops the segments it holds and reports the
+                // failure. The transfer ends here, so nothing retransmits the advertisement and no
+                // part request is answered.
+                if state.cancelledTransferIDs.contains(elementID),
+                   state.transfers[id: elementID]?.status == .advertised {
+                    return .merge(.send(.transfer(.element(id: elementID, action: .cancel))), next)
+                }
                 // A request's deadline runs from its first advertisement (see `.sendRequest`). Until
                 // then the request ends only with its transfer: a cancel, or the link closing.
                 guard let t = state.transfers[id: elementID], let adv = t.advertisement,

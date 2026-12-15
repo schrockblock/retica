@@ -501,7 +501,9 @@ private final class TransferPair {
 // reducer and advertised when the result comes back (`ResourcePreparer`). In every other scenario
 // of this bundle the test default prepares it in place, so that gap has no width. These two hold
 // it open with a `PreparationGate` on A and let the two things a person can do in it happen there:
-// cancel the message, and lose the link. The session's own behaviour in the gap is covered in
+// cancel the message, and lose the link. A message over a megabyte has the same gap again before
+// each later segment; `SplitDeliveryCancelledBetweenSegmentsTests`, at the end of this file,
+// cancels the message there. The session's own behaviour in the gap is covered in
 // ReTiCATransportTests (ResourcePreparationOffMainTests, whose header has the scenario matrix).
 
 /// A message cancelled while its Resource is still being prepared: the preparation is dropped,
@@ -609,4 +611,100 @@ private final class TransferPair {
     #expect(gate.started.count == 2 && gate.cancelled == 1, "one preparation per attempt")
     #expect(p.a.state.outboundTransfers.isEmpty && p.a.state.router.linkResourceInFlight.isEmpty)
     await p.stop()
+}
+
+/// Bytes bzip2 shrinks to a few percent, so a megabyte of them crosses the link in a few hundred
+/// packets while the message that carries them is still over MAX_EFFICIENT_SIZE and is split.
+private func transferCompressible(count: Int) -> Data {
+    var result = Data(capacity: count)
+    var i = 0
+    while result.count < count {
+        let line = Data("row \(i): the same few words over and over, as a log or a table has them\n".utf8)
+        result.append(line.prefix(count - result.count))
+        i += 1
+    }
+    return result
+}
+
+/// The node-level cell of the "a split send is cancelled" matrix (ResourcePreparationOffMainTests'
+/// header, ReTiCATransportTests): a message over a megabyte, cancelled after its first segment has
+/// arrived and while its second is still being prepared. Not the fix's regression scenario (that
+/// one is in the main run at the session's level), so it runs in the comprehensive run.
+@Suite(.comprehensive, .tags(.comprehensive), .timeLimit(.minutes(5)))
+@MainActor
+struct SplitDeliveryCancelledBetweenSegmentsTests {
+    /// What the two people see. A's message is cancelled, and reported cancelled, at once. B, whose
+    /// node held the first segment and showed a transfer coming in, stops showing it and keeps
+    /// nothing of it: the second segment is advertised and cancelled the moment it is prepared (two
+    /// frames, and B's request for its parts goes unanswered). A's next message on the same link
+    /// waits behind that one preparation, then is delivered, once, and is the only thing B is shown.
+    @Test func aMessageCancelledBetweenItsSegmentsIsDroppedByTheRecipientAndTheNextOneArrives() async {
+        let gate = PreparationGate()
+        let p = TransferPair(configureB: { $0.deliveryTransferLimitKB = 4000 }, preparerA: gate.preparer)
+        await p.connectAndIntroduce()
+        let msg = p.attachmentMessage(bytes: transferCompressible(count: 1_100_000))
+        #expect(msg.packed.count > LinkSession.maxEfficientSize && msg.packed.count < 2 * LinkSession.maxEfficientSize,
+                "two segments")
+        let key = LXMFRouter.DeliveryKey.delivery(msg.hash)
+        await p.a.send(.sendMessage(message: msg, fallbackToPropagation: false))
+        let held = await p.pump(skipEvery: 5, until: { gate.started.count == 1 })
+        #expect(held, "the first segment was never handed to the preparer")
+        #expect(gate.release())
+        let between = await p.pump(skipEvery: 5, until: { gate.started.count == 2 })
+        #expect(between, "the first segment was never proven")
+        await p.settle()
+        guard let link = p.a.state.directLinks[p.bDeliveryHash] else {
+            Issue.record("no link to B")
+            return
+        }
+        #expect(gate.started.map(\.segmentIndex) == [1, 2] && gate.waiting == 1, "the second segment is being prepared")
+        #expect(p.a.state.router.linkResourceInFlight[link] == key && p.a.state.outboundTransfers[link] != nil)
+        #expect(p.b.state.endpoint.links.contains { !$0.incomingSegments.isEmpty }, "B holds the first segment")
+        #expect(p.b.state.inboundProgress[link] != nil, "and shows a transfer coming in")
+        #expect(p.b.state.endpoint.links.allSatisfy { $0.transfers.isEmpty }, "nothing is on the wire")
+        let wrote = p.sentA.value.count
+
+        await p.a.send(.cancelOutbound(messageHash: msg.hash))
+        await p.a.receive(.delegate(.deliveryCancelled(messageHash: msg.hash)))
+        await p.settle()
+        #expect(gate.cancelled == 0 && gate.waiting == 1, "the preparation is finished, not dropped")
+        #expect(p.sentA.value.count == wrote, "nothing can be written yet")
+        #expect(p.a.state.router.pendingDeliveries[key] == nil && p.a.state.transferProgress[key] == nil)
+        #expect(p.a.state.outboundTransfers.isEmpty && p.a.state.router.linkResourceInFlight.isEmpty,
+                "for A's node the link is free at once")
+
+        // The next message is asked for while the cancelled segment is still being prepared.
+        let next = p.attachmentMessage(bytes: transferIncompressible(count: 50_000))
+        let nextKey = LXMFRouter.DeliveryKey.delivery(next.hash)
+        await p.a.send(.sendMessage(message: next, fallbackToPropagation: false))
+        await p.settle()
+        #expect(gate.started.count == 2 && p.sentA.value.count == wrote, "it waits behind that one preparation")
+
+        #expect(gate.release())
+        let nextHeld = await p.pump(skipEvery: 5, until: { gate.started.count == 3 })
+        #expect(nextHeld, "the next message never reached the preparer")
+        await p.settle()
+        #expect(p.sentA.value.count == wrote + 2, "the advertisement and its cancel, and no answer to B's request")
+        #expect(p.b.state.endpoint.links.allSatisfy { $0.incomingSegments.isEmpty && $0.transfers.isEmpty },
+                "B drops the segment it held")
+        #expect(p.b.state.inboundProgress.isEmpty, "and no longer shows a transfer coming in")
+        #expect(p.shownToB.value.isEmpty)
+        #expect(p.a.state.transferProgress[nextKey] == LXMFNode.linkActiveProgress,
+                "the next message's progress is a message's that has just started, not the cancelled segment's")
+
+        #expect(gate.release())
+        let delivered = await p.pump(skipEvery: 5, until: {
+            p.a.state.router.succeededMessages.contains(next.hash) && p.b.state.router.seen.contains(next.hash)
+        })
+        #expect(delivered, "the next message was not delivered")
+        await p.settle()
+        #expect(p.shownToB.value == [next.hash], "B is shown the next message once, and never the cancelled one")
+        #expect(p.a.state.directLinks[p.bDeliveryHash] == link, "on the same link")
+        #expect(p.a.state.router.pendingDeliveries[nextKey] == nil && !p.a.state.router.succeededMessages.contains(msg.hash))
+        #expect(gate.started.count == 3 && gate.cancelled == 0 && gate.waiting == 0,
+                "one preparation per segment asked for and one for the next message")
+        #expect(p.a.state.outboundTransfers.isEmpty && p.a.state.router.linkResourceInFlight.isEmpty)
+        #expect(p.a.state.endpoint.links.allSatisfy { $0.transfers.isEmpty && $0.cancelledTransferIDs.isEmpty })
+        await p.stop()
+    }
 }

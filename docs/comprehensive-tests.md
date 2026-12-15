@@ -48,6 +48,7 @@ regression whose family it is. "Main" names what stays in the main run.
 | Time: the announce governor | restarts, quiet announces, a week | `AnnounceRateScenarioTests` (4 of 5) | the governor. Main: twenty reconnects flood one announce |
 | Failures before a send | topology, size, twins | `SendAfterFailureTests` (the relay topology, the other relaunch sizes, the recipient-relaunch Resource, the node-named-first and dropped-route twins) | `4d1d775`/`1b7cbd3`, `00cd77e`/`c004603` |
 | Pushed link requests | replay order | `PushedLinkRequestTests` (two of three orders) | `1d38170`, `dbf878c`. Main: the push wake (`beforeSocket`) |
+| Resource sends: a split send is cancelled | when the cancel lands (during a segment's transfer, as the last proof is due, between the segments of a two- and a three-segment send, with the next segment waiting its turn, after the last proof) × what happens while the cancelled segment is prepared (the link closes from either end, a second cancel, another send) × which of the fix's two packets is lost; the cost guard; a real thread; the node | the gated tests under "A split send is cancelled" in `ResourcePreparationOffMainTests` (ReTiCATransportTests, 12 tests, 17 cases; its header has the matrix), `SplitDeliveryCancelledBetweenSegmentsTests` | a cancel between segments reaches the receiver. Main: `aSplitSendCancelledBetweenSegmentsIsAdvertisedAndCancelledSoTheReceiverIsTold` |
 
 ## Slow unit suites gated by decision
 
@@ -157,6 +158,7 @@ tier keeps its own gate (`Scripts/run-live-tests.sh`, docs/messaging-scenarios.m
 | IS-23 | none: a harness artefact |
 | IS-33 | app only (ReTiCAMsgr's main run) |
 | the store kept every finished effect task of a long-lived effect (TCA 1.26.2; fixed in the TCA copy `Package.swift` names, 2026-12-10) | `LongUptimeScenarioTests.aRelayedFrameCostsTheSameAfterManyFrames`, `.anAnnounceTickCostsTheSameAfterManyTicks` (no world: a real `Store` over `TransportEndpoint` and over `AutoInterface`; serial tier). With `Core.swift` of tag 1.26.2 put back, both fail on retained bytes per event (about 2,370 B against a bound of 200) |
+| a split send cancelled between segments left the receiver holding the proven segments, untold (since `904344d`; the segment being prepared is now advertised and cancelled at once) | `ResourcePreparationOffMainTests.aSplitSendCancelledBetweenSegmentsIsAdvertisedAndCancelledSoTheReceiverIsTold` (ReTiCATransportTests; no world: two `LinkSession`s and a held preparer). With the cancel stopping the preparation again, it fails with 8 issues |
 
 The three IS-21, IS-22 and IS-25 cells also run in their matrix suites, so they run in both tiers.
 
