@@ -39,34 +39,28 @@ package no longer declares them.
 
 ## Getting the package
 
-**There is no published package URL.** The git remote is `git@github.com:schrockblock/retica.git`,
-but the package cannot be consumed from a URL as it stands, because `Package.swift` names its
-sibling packages by local path:
+The git remote is `git@github.com:schrockblock/retica.git`. Its sibling packages are on GitHub
+too, and `Package.swift` fetches them by URL, following each one's `main` branch (none has a
+tagged release yet):
+
+| Package | Repository | Used by |
+|---|---|---|
+| FCB | <https://github.com/schrockblock/fcb> | the BLE interface, and every radio driver |
+| MeshtasticKit | <https://github.com/schrockblock/meshtastickit> | `ReTiCAMeshtasticLive` |
+| MeshCoreKit | <https://github.com/schrockblock/meshcorekit> | `ReTiCAMeshCoreLive` |
+| RNodeKit | <https://github.com/schrockblock/rnodekit> | `ReTiCARNodeLive` |
+
+To work on one of them alongside ReTiCA, check it out and add it to your root package by path:
+a root path dependency takes the place of the URL one with the same identity.
+
+Every dependency comes from a URL, so your app can fetch ReTiCA the same way, from its `main`
+branch. Name the patched TCA described below in your manifest too:
 
 ```swift
-.package(path: "../FCB"),            // CoreBluetooth wrapper, used by the BLE interface
-.package(path: "../MeshtasticKit"),  // Meshtastic radio client, used by ReTiCAMeshtasticLive
-.package(path: "../MeshCoreKit"),    // MeshCore radio client, used by ReTiCAMeshCoreLive
-.package(path: "../RNodeKit"),       // RNode radio client, used by ReTiCARNodeLive
-```
-
-To build ReTiCA you need a checkout of each next to the ReTiCA directory, and your app depends
-on ReTiCA by path as well. FCB and MeshtasticKit are on GitHub; clone each into a directory with
-the name the manifest uses:
-
-```sh
-git clone git@github.com:schrockblock/fcb.git FCB
-git clone git@github.com:schrockblock/meshtastickit.git MeshtasticKit
-```
-
-MeshCoreKit and RNodeKit have no public remote yet.
-
-This is how the one known consumer (the ReTiCAMsgr app) does it:
-
-```swift
-// In your app's Package.swift, with ReTiCA and its sibling packages checked out side by side:
+// In your app's Package.swift:
 dependencies: [
-    .package(path: "../pods/ReTiCA"),
+    .package(url: "https://github.com/schrockblock/retica.git", branch: "main"),
+    .package(url: "https://github.com/Reflow-AI/swift-composable-architecture", branch: "release-finished-effect-tasks"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -86,7 +80,7 @@ That is the branch of upstream PR #3972 (open and unmerged on 2026-12-15), in it
 TCA main as of 2026-10-27 with the fix, which releases the tasks of the actions a long-living
 effect has sent. Stock 1.26.2 keeps every one of them, so an instance that stays up for days
 slows down and grows with each packet. SwiftPM fetches it; `Package.resolved` records the commit
-that was tested. Name the same URL and branch in your app's own manifest: the sibling packages
+that was tested. Name the same URL and branch in your app's own manifest, as above: the sibling packages
 still name the pointfreeco URL, SwiftPM warns about each of them ("Conflicting identity", to
 become an error), and the root of the build is the one place where the choice is explicit. This
 goes back to the pointfreeco URL and a version once a TCA release carries the fix.
@@ -800,8 +794,7 @@ swift test --filter ReTiCATransportTests   # transport, proofs, IFAC, relaying
 swift test                                 # everything, including BLE, Meshtastic and node tests
 ```
 
-The build needs the sibling checkouts listed in Part 1: FCB, MeshtasticKit, MeshCoreKit and
-RNodeKit.
+SwiftPM fetches every dependency (see Part 1); no sibling checkouts are needed.
 
 ### 3. Regenerate the fixtures against your RNS
 

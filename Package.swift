@@ -36,10 +36,13 @@ let package = Package(
         // Test support only. 2.1.1 caches the "which test am I in?" lookup (#199), but only a
         // successful one, so the TCA test targets below also link IssueReportingTestSupport.
         .package(url: "https://github.com/pointfreeco/swift-issue-reporting", from: "2.1.1"),
-        .package(path: "../FCB"),
-        .package(path: "../MeshtasticKit"),
-        .package(path: "../MeshCoreKit"),
-        .package(path: "../RNodeKit"),
+        // No tagged releases yet, so these follow each repository's main branch. To work on one
+        // alongside ReTiCA, add its checkout to your root package by path: a root path dependency
+        // takes the place of the URL one with the same identity.
+        .package(url: "https://github.com/schrockblock/fcb.git", branch: "main"),
+        .package(url: "https://github.com/schrockblock/meshtastickit.git", branch: "main"),
+        .package(url: "https://github.com/schrockblock/meshcorekit.git", branch: "main"),
+        .package(url: "https://github.com/schrockblock/rnodekit.git", branch: "main"),
         .package(url: "https://github.com/NordicSemiconductor/IOS-CoreBluetooth-Mock.git", from: "1.0.0"),
         .package(url: "https://github.com/leif-ibsen/SwiftEdDSA", exact: "4.1.0"),
     ],

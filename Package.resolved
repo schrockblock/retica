@@ -1,5 +1,5 @@
 {
-  "originHash" : "08f3fd1e094b93a6b1d5d0ccc7258a31ec75a8ec741631133c0b4f2b011b16f0",
+  "originHash" : "01c9fbecb6b83d0cdffabdf92e2ba72c62d408d8526629da31cae1973ff9eff1",
   "pins" : [
     {
       "identity" : "asn1",
@@ -38,12 +38,48 @@
       }
     },
     {
+      "identity" : "fcb",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/fcb.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "98dd4b9560f9ea6b9ba1eea8d0c3aada279663da"
+      }
+    },
+    {
       "identity" : "ios-corebluetooth-mock",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/NordicSemiconductor/IOS-CoreBluetooth-Mock.git",
       "state" : {
         "revision" : "5748c9e8b1750e0d7bc09243c099ff618f211cdf",
         "version" : "1.0.6"
+      }
+    },
+    {
+      "identity" : "meshcorekit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/meshcorekit.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "2e43cac2816825034008e7c40d1003410e26d435"
+      }
+    },
+    {
+      "identity" : "meshtastickit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/meshtastickit.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "12b7ac9bef072a8322c5236aefd43f61faee61c1"
+      }
+    },
+    {
+      "identity" : "rnodekit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/rnodekit.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "9f3fcde95d0b1a023fcecec381fe163cc055d7b1"
       }
     },
     {
