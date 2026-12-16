@@ -270,8 +270,9 @@ actor NWConnectionActor {
     }
 
     /// The race started its off-Wi-Fi leg. Said only while this dial is still the current one and
-    /// has not connected, so a hop that lands after a later `start`, a `close` or the win says
-    /// nothing.
+    /// has not connected, so a hop that lands after a later `start`, a `close` or the dial's
+    /// outcome is dropped. A dial whose off-Wi-Fi leg fails at once may therefore never report
+    /// the event (the next dial is `.avoidWiFi` and reports it up front).
     private func offWiFiStarted(generation gen: UInt64) {
         guard gen == generation, !connected, race != nil else { return }
         continuation?.yield(.dialingOffWiFi)

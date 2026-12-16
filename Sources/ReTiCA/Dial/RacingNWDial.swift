@@ -12,7 +12,8 @@ import Network
 /// `onWon` and `onFailed` run on `queue`, at most one of them, at most once, and never after
 /// `cancel()` has returned unless the race was decided before `cancel()` was called. The winner
 /// keeps running on `queue` with its state handler cleared, so the caller installs its own; a
-/// loser is cancelled.
+/// loser is cancelled. `onOffWiFiStarted` also runs on `queue`, at most once, before either of
+/// them (see `start` for its race with `cancel()`).
 ///
 /// A leg reporting `.waiting` (connection refused, no route: NWConnection would keep retrying)
 /// counts as failed, as `.failed` does, and is cancelled and forgotten at once.
@@ -75,7 +76,9 @@ public final class RacingNWDial: @unchecked Sendable {
     ///     instance if it installs it after hopping off `queue`) reaches no handler.
     ///   - onFailed: every started leg failed; the reason names each leg's failure.
     ///   - onOffWiFiStarted: the off-Wi-Fi leg has just been started. On `queue`, at most once,
-    ///     before `onWon` or `onFailed`, and never after `cancel()` has returned.
+    ///     before `onWon` or `onFailed`, and not once `cancel()` has returned, unless `cancel()`
+    ///     raced the leg's start (it can return between the open check and the call): the caller
+    ///     must tolerate one late call.
     public func start(
         onWon: @escaping @Sendable (NWConnection, DialLeg) -> Void,
         onFailed: @escaping @Sendable (String) -> Void,

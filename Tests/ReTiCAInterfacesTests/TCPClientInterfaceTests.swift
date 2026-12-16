@@ -60,12 +60,15 @@ private func makeStore(reconnect: Bool = true)
     let (store, _, _, _) = makeStore()
     await store.send(.connect) { $0.status = .connecting }
 
+    // Exhaustive from here to teardown: any state change, effect or action the event started
+    // would be reported.
     store.exhaustivity = .on
     await store.send(.connectionEvent(.dialingOffWiFi))
-    #expect(store.state.status == .connecting)
-    store.exhaustivity = .off
 
-    await store.send(.disconnect) { $0.status = .disconnected }
+    await store.send(.disconnect) {
+        $0.status = .disconnected
+        $0.writerGeneration = 2   // leaveOnline restarts the writer
+    }
 }
 
 @Test @MainActor func connectsThenDeframesInboundIntoPacketDelegate() async {
