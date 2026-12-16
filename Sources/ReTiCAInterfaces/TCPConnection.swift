@@ -420,6 +420,12 @@ actor NWConnectionActor {
         continuation?.finish()
         continuation = nil
         connection = nil
+        // A route chosen because a dial failed must not outlive a close. Otherwise the first dial
+        // after a foreground, hours later on a good network, starts off Wi-Fi, reports
+        // `.dialingOffWiFi`, and stays on cellular for the connection's life. On a truly blocking
+        // network the cost of starting over is only the 2 s race.
+        route = .any
+        nextRoute = .any
     }
 }
 #endif
