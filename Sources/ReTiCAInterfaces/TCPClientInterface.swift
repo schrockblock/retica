@@ -210,6 +210,11 @@ public struct TCPClientInterface {
                 state.connectedPath = path
                 return .none
 
+            case .connectionEvent(.dialingOffWiFi):
+                // Nothing to change here; the app watches this action to tell the person why the
+                // connection is taking longer.
+                return .none
+
             case let .connectionEvent(.data(bytes)):
                 let frames = state.deframer.ingest(bytes)
                 return .merge(frames.map { .send(.delegate(.packetReceived($0))) })

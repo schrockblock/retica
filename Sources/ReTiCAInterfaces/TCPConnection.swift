@@ -12,6 +12,10 @@ public enum TCPEvent: Sendable, Equatable {
     case path(TCPPath)
     case data(Data)
     case disconnected(reason: String?)
+    /// This dial is now trying a connection kept off Wi-Fi: the race started its off-Wi-Fi leg, or
+    /// the dial itself started off Wi-Fi after a Wi-Fi dial failed (`DialRoute.avoidWiFi`). At most
+    /// once per dial, before that dial's `.connected` or `.disconnected`.
+    case dialingOffWiFi
 }
 
 /// The network a connected socket uses.
@@ -251,14 +255,26 @@ actor NWConnectionActor {
             queue: queue
         )
         self.race = race
+        if primaryRoute == .avoidWiFi { continuation.yield(.dialingOffWiFi) }
         race.start(
             onWon: { [weak self] connection, leg in
                 Task { await self?.won(connection, leg: leg, generation: gen) }
             },
             onFailed: { [weak self] reason in
                 Task { await self?.dialFailed(reason, generation: gen) }
+            },
+            onOffWiFiStarted: { [weak self] in
+                Task { await self?.offWiFiStarted(generation: gen) }
             }
         )
+    }
+
+    /// The race started its off-Wi-Fi leg. Said only while this dial is still the current one and
+    /// has not connected, so a hop that lands after a later `start`, a `close` or the win says
+    /// nothing.
+    private func offWiFiStarted(generation gen: UInt64) {
+        guard gen == generation, !connected, race != nil else { return }
+        continuation?.yield(.dialingOffWiFi)
     }
 
     /// Adopts the race's winner. `generation` is the dial's: a win that hops onto the actor after

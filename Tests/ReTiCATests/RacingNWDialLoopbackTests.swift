@@ -53,6 +53,15 @@ private final class Recorder: @unchecked Sendable {
     private var _won: [DialLeg] = []
     private var _failed: [String] = []
     private var winners: [NWConnection] = []
+    private var _events: [String] = []
+
+    /// Every callback in the order it ran: "offWiFiStarted", "won", "failed".
+    var events: [String] { lock.withLock { _events } }
+    var offWiFiStartedCount: Int { lock.withLock { _events.filter { $0 == "offWiFiStarted" }.count } }
+
+    func onOffWiFiStarted() {
+        lock.withLock { _events.append("offWiFiStarted") }
+    }
 
     var made: [DialLeg] { lock.withLock { _made } }
     var won: [DialLeg] { lock.withLock { _won } }
@@ -64,11 +73,11 @@ private final class Recorder: @unchecked Sendable {
     }
 
     func onWon(_ connection: NWConnection, _ leg: DialLeg) {
-        lock.withLock { _won.append(leg); winners.append(connection) }
+        lock.withLock { _won.append(leg); winners.append(connection); _events.append("won") }
     }
 
     func onFailed(_ reason: String) {
-        lock.withLock { _failed.append(reason) }
+        lock.withLock { _failed.append(reason); _events.append("failed") }
     }
 
     func cancelWinners() {
@@ -98,11 +107,13 @@ struct RacingNWDialLoopbackTests {
             isOverWiFi: { _ in true },
             queue: DispatchQueue(label: "dial")
         )
-        dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed)
+        dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed,
+                   onOffWiFiStarted: recorder.onOffWiFiStarted)
         try await waitUntil { !recorder.won.isEmpty }
         #expect(recorder.won == [.primary])
         try await Task.sleep(for: .milliseconds(2_500))   // past RacingNWDial.fallbackDelay (2 s)
         #expect(recorder.won == [.primary])
+        #expect(recorder.offWiFiStartedCount == 0)
         #expect(recorder.failed.isEmpty)
         #expect(recorder.made == [.primary])
         #expect(live.acceptedCount == 1)
@@ -130,6 +141,46 @@ struct RacingNWDialLoopbackTests {
         #expect(live.acceptedCount == 1)
         recorder.cancelWinners()
         live.stop()
+    }
+
+    /// The app is told the dial is trying a connection kept off Wi-Fi: once, and before the outcome.
+    @Test func offWiFiStartedFiresWhenTheFallbackLegStarts() async throws {
+        let refused = try await closedPort()
+        let live = try CountingListener()
+        let livePort = try await live.port()
+        let recorder = Recorder()
+        let dial = RacingNWDial(
+            makeConnection: { recorder.make($0, port: $0 == .primary ? refused : livePort) },
+            fallbackAllowed: true,
+            isOverWiFi: { _ in true },
+            queue: DispatchQueue(label: "dial")
+        )
+        dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed,
+                   onOffWiFiStarted: recorder.onOffWiFiStarted)
+        try await waitUntil { !recorder.won.isEmpty || !recorder.failed.isEmpty }
+        try await Task.sleep(for: .milliseconds(300))   // room for a second callback
+        #expect(recorder.events == ["offWiFiStarted", "won"])
+        recorder.cancelWinners()
+        live.stop()
+    }
+
+    /// Fallback disallowed (a LAN host): the app is never told of an off-Wi-Fi leg.
+    @Test func offWiFiStartedNeverFiresWithoutFallback() async throws {
+        let refused = try await closedPort()
+        let recorder = Recorder()
+        let dial = RacingNWDial(
+            makeConnection: { recorder.make($0, port: refused) },
+            fallbackAllowed: false,
+            fallbackDelay: .zero,
+            isOverWiFi: { _ in true },
+            queue: DispatchQueue(label: "dial")
+        )
+        dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed,
+                   onOffWiFiStarted: recorder.onOffWiFiStarted)
+        try await waitUntil { !recorder.failed.isEmpty }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(recorder.events == ["failed"])
+        #expect(recorder.offWiFiStartedCount == 0)
     }
 
     /// Fallback disallowed (a LAN host): neither the timer, which fires at once here, nor the
@@ -220,8 +271,10 @@ struct RacingNWDialLoopbackTests {
             queue: queue
         )
         box.dial = dial
-        dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed)
+        dial.start(onWon: recorder.onWon, onFailed: recorder.onFailed,
+                   onOffWiFiStarted: recorder.onOffWiFiStarted)
         try await Task.sleep(for: .milliseconds(600))
+        #expect(recorder.offWiFiStartedCount == 0)
         #expect(recorder.made == [.primary])
         #expect(recorder.won.isEmpty)
         #expect(recorder.failed.isEmpty)

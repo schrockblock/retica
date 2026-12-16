@@ -36,6 +36,7 @@ public final class RacingNWDial: @unchecked Sendable {
     private var done = false
     private var onWon: (@Sendable (NWConnection, DialLeg) -> Void)?
     private var onFailed: (@Sendable (String) -> Void)?
+    private var onOffWiFiStarted: (@Sendable () -> Void)?
 
     /// Whether the outcome is still open, read and written from any thread under `lock`.
     /// `cancel()` closes it synchronously, so a `.ready` already queued when `cancel()` is called
@@ -73,15 +74,19 @@ public final class RacingNWDial: @unchecked Sendable {
     ///     `connection.state`: a change that happened before its handler was installed (for
     ///     instance if it installs it after hopping off `queue`) reaches no handler.
     ///   - onFailed: every started leg failed; the reason names each leg's failure.
+    ///   - onOffWiFiStarted: the off-Wi-Fi leg has just been started. On `queue`, at most once,
+    ///     before `onWon` or `onFailed`, and never after `cancel()` has returned.
     public func start(
         onWon: @escaping @Sendable (NWConnection, DialLeg) -> Void,
-        onFailed: @escaping @Sendable (String) -> Void
+        onFailed: @escaping @Sendable (String) -> Void,
+        onOffWiFiStarted: (@Sendable () -> Void)? = nil
     ) {
         queue.async { [self] in
             guard !started, !done, isOpen else { return }
             started = true
             self.onWon = onWon
             self.onFailed = onFailed
+            self.onOffWiFiStarted = onOffWiFiStarted
             startLeg(.primary)
             queue.asyncAfter(deadline: .now() + Self.dispatchInterval(fallbackDelay)) { [self] in
                 guard !done else { return }
@@ -169,6 +174,7 @@ public final class RacingNWDial: @unchecked Sendable {
                 // still sees the race not done. Build no leg once the outcome is closed.
                 guard isOpen else { continue }
                 startLeg(.offWiFi)
+                onOffWiFiStarted?()
             case let .cancel(leg):
                 connections[leg]?.stateUpdateHandler = nil
                 connections[leg]?.cancel()
@@ -203,6 +209,7 @@ public final class RacingNWDial: @unchecked Sendable {
         connections = [:]
         onWon = nil
         onFailed = nil
+        onOffWiFiStarted = nil
     }
 
     private static func dispatchInterval(_ duration: Duration) -> DispatchTimeInterval {

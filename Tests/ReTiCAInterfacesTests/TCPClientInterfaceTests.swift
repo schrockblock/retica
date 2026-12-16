@@ -54,6 +54,20 @@ private func makeStore(reconnect: Bool = true)
     #expect(store.state.connectedPath == nil)
 }
 
+// `.dialingOffWiFi` is for the app, which watches the action: the interface itself changes
+// nothing and runs nothing.
+@Test @MainActor func dialingOffWiFiChangesNothing() async {
+    let (store, _, _, _) = makeStore()
+    await store.send(.connect) { $0.status = .connecting }
+
+    store.exhaustivity = .on
+    await store.send(.connectionEvent(.dialingOffWiFi))
+    #expect(store.state.status == .connecting)
+    store.exhaustivity = .off
+
+    await store.send(.disconnect) { $0.status = .disconnected }
+}
+
 @Test @MainActor func connectsThenDeframesInboundIntoPacketDelegate() async {
     let (store, events, _, _) = makeStore()
     await store.send(.connect) { $0.status = .connecting }
