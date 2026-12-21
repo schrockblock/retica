@@ -207,9 +207,33 @@ actor NWConnectionActor {
     /// The host the current dial is to: a LAN address never makes the next dial avoid Wi-Fi.
     private var host: String?
 
+    /// What the current dial's connection has carried, for `WireDiagnostics`. From `start` to the
+    /// connection's end, which writes it out as one `tcp.end` line.
+    struct WireStats: Equatable {
+        let generation: UInt64
+        let target: String
+        let dialedAt: Date
+        var connectedAt: Date?
+        /// `send` calls that reached a connection, and their bytes.
+        var sendCalls = 0
+        var bytesQueued = 0
+        /// Bytes whose send completed without error: the stack took them (not proof the far end
+        /// read them).
+        var bytesProcessed = 0
+        var sendErrors = 0
+        /// `send` calls made while no connection was adopted (the dial still racing): dropped.
+        var droppedSends = 0
+        var droppedBytes = 0
+        var bytesReceived = 0
+        var reads = 0
+    }
+    private(set) var stats: WireStats?
+
     func start(host: String, port: UInt16, continuation: AsyncStream<TCPEvent>.Continuation) {
         generation &+= 1
         let gen = generation
+        endStats("superseded")
+        stats = WireStats(generation: gen, target: "\(host):\(port)", dialedAt: Date())
         self.host = host
         route = nextRoute
         nextRoute = .any
@@ -226,6 +250,7 @@ actor NWConnectionActor {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             continuation.yield(.disconnected(reason: "invalid port")); continuation.finish()
             self.continuation = nil
+            endStats("invalid port")
             return
         }
         let endpointHost = NWEndpoint.Host(host)
@@ -303,8 +328,10 @@ actor NWConnectionActor {
         default:
             break
         }
+        let path = Self.path(of: winner, leg: leg)
+        noteConnected(winner, leg: leg, path: path, generation: gen)
         continuation?.yield(.connected)
-        continuation?.yield(.path(Self.path(of: winner, leg: leg)))
+        continuation?.yield(.path(path))
         receiveNext(generation: gen)
     }
 
@@ -312,9 +339,58 @@ actor NWConnectionActor {
     private func dialFailed(_ reason: String, generation gen: UInt64) {
         guard gen == generation else { return }
         race = nil
-        continuation?.yield(.disconnected(reason: endOfDial(reason)))
+        let text = endOfDial(reason)
+        continuation?.yield(.disconnected(reason: text))
         continuation?.finish()
         primaryOverWiFi = nil
+        endStats("dialFailed(\(text))")
+    }
+
+    // MARK: Wire diagnostics
+
+    /// Records the adoption and says where the socket came up: the local address is what the hub's
+    /// log names for this connection.
+    private func noteConnected(_ winner: NWConnection, leg: DialLeg, path: TCPPath, generation gen: UInt64) {
+        guard var current = stats, current.generation == gen else { return }
+        let now = Date()
+        current.connectedAt = now
+        stats = current
+        guard WireDiagnostics.isEnabled else { return }
+        let local = winner.currentPath?.localEndpoint.map { "\($0)" } ?? "?"
+        let remote = winner.currentPath?.remoteEndpoint.map { "\($0)" } ?? "?"
+        WireDiagnostics.log("tcp.up gen=\(gen) to=\(current.target) leg=\(leg) via=\(path.interface) "
+            + "local=\(local) remote=\(remote) dialMs=\(Self.ms(from: current.dialedAt, to: now))")
+    }
+
+    /// Writes the current connection's counters out as one `tcp.end` line and forgets them. Called
+    /// once per connection, at whichever end comes first; later calls find nothing.
+    private func endStats(_ why: String) {
+        guard let ended = stats else { return }
+        stats = nil
+        guard WireDiagnostics.isEnabled else { return }
+        let now = Date()
+        let upMs = ended.connectedAt.map { String(Self.ms(from: $0, to: now)) } ?? "-"
+        WireDiagnostics.log("tcp.end gen=\(ended.generation) to=\(ended.target) why=\(why) upMs=\(upMs) "
+            + "sendCalls=\(ended.sendCalls) queued=\(ended.bytesQueued) processed=\(ended.bytesProcessed) "
+            + "sendErrors=\(ended.sendErrors) dropped=\(ended.droppedSends)/\(ended.droppedBytes) "
+            + "rx=\(ended.bytesReceived) reads=\(ended.reads)")
+    }
+
+    private func sendCompleted(bytes: Int, error: NWError?, generation gen: UInt64) {
+        guard gen == generation, var current = stats, current.generation == gen else { return }
+        if let error {
+            current.sendErrors += 1
+            if current.sendErrors <= 3 {
+                WireDiagnostics.log("tcp.sendError gen=\(gen) to=\(current.target) bytes=\(bytes) error=\(error)")
+            }
+        } else {
+            current.bytesProcessed += bytes
+        }
+        stats = current
+    }
+
+    private static func ms(from start: Date, to end: Date) -> Int {
+        Int((end.timeIntervalSince(start) * 1000).rounded())
     }
 
     /// Where `connection` came up, for `TCPEvent.path`.
@@ -345,8 +421,10 @@ actor NWConnectionActor {
         guard gen == generation else { return }
         switch state {
         case let .failed(error):
-            continuation?.yield(.disconnected(reason: endOfDial(error.localizedDescription)))
+            let text = endOfDial(error.localizedDescription)
+            continuation?.yield(.disconnected(reason: text))
             continuation?.finish()
+            endStats("failed(\(text))")
         case let .waiting(error):
             // `.waiting` means "cannot connect right now, will keep retrying internally" — it is
             // what NWConnection reports for connection-refused and no-route, NOT `.failed`. It was
@@ -357,10 +435,13 @@ actor NWConnectionActor {
             // Surfacing it as a drop hands retry to `TCPClientInterface`, which bounds it with
             // `reconnectDelay` — so this fail-fast has a rate limiter rather than becoming a spin.
             // Reference RNS bounds the same case with `INITIAL_CONNECT_TIMEOUT` (TCPInterface.py).
-            continuation?.yield(.disconnected(reason: endOfDial("waiting: \(error)")))
+            let text = endOfDial("waiting: \(error)")
+            continuation?.yield(.disconnected(reason: text))
             continuation?.finish()
+            endStats("waiting(\(text))")
         case .cancelled:
             continuation?.finish()
+            endStats("cancelled")
         default:
             break
         }
@@ -395,21 +476,57 @@ actor NWConnectionActor {
         // Same staleness rule as `handleState`: a receive completion for a superseded connection
         // must not yield into — or finish — the current connection's stream.
         guard gen == generation else { return }
-        if let data, !data.isEmpty { continuation?.yield(.data(data)) }
+        if let data, !data.isEmpty {
+            if var current = stats, current.generation == gen {
+                if current.reads == 0, WireDiagnostics.isEnabled {
+                    let upMs = current.connectedAt.map { String(Self.ms(from: $0, to: Date())) } ?? "-"
+                    WireDiagnostics.log("tcp.firstRx gen=\(gen) to=\(current.target) bytes=\(data.count) "
+                        + "afterUpMs=\(upMs) processedBefore=\(current.bytesProcessed)")
+                }
+                current.reads += 1
+                current.bytesReceived += data.count
+                stats = current
+            }
+            continuation?.yield(.data(data))
+        }
         if let error {
-            continuation?.yield(.disconnected(reason: error.localizedDescription)); continuation?.finish(); return
+            continuation?.yield(.disconnected(reason: error.localizedDescription)); continuation?.finish()
+            endStats("rxError(\(error.localizedDescription))")
+            return
         }
         if isComplete {
-            continuation?.yield(.disconnected(reason: nil)); continuation?.finish(); return
+            continuation?.yield(.disconnected(reason: nil)); continuation?.finish()
+            endStats("eof")
+            return
         }
         receiveNext(generation: gen)
     }
 
     func send(_ data: Data) {
-        connection?.send(content: data, completion: .contentProcessed { _ in })
+        guard let connection else {
+            // Nothing adopted yet (the dial is racing) or already closed: the bytes go nowhere.
+            if var current = stats {
+                current.droppedSends += 1
+                current.droppedBytes += data.count
+                stats = current
+            }
+            return
+        }
+        guard WireDiagnostics.isEnabled, var current = stats, current.generation == generation else {
+            connection.send(content: data, completion: .contentProcessed { _ in })
+            return
+        }
+        current.sendCalls += 1
+        current.bytesQueued += data.count
+        stats = current
+        let gen = generation, count = data.count
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            Task { await self?.sendCompleted(bytes: count, error: error, generation: gen) }
+        })
     }
 
     func close() {
+        endStats("closed")
         // Bump the generation so any callback still in flight for the connection being closed is
         // rejected rather than acting on a later connection's stream.
         generation &+= 1
