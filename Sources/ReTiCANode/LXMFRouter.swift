@@ -391,6 +391,16 @@ public struct LXMFRouter {
         /// LXMRouter.py:2020, 3124): the path's arrival (`.learnedPath`) runs its next attempt at
         /// once, and its path wait timer (`CancelID.pathWait`) runs it if no path comes.
         public var awaitingPath: Bool
+        /// Counted attempts this copy may make before it fails. An opportunistic copy makes
+        /// reference's six: `delivery_attempts` 0 through `MAX_DELIVERY_ATTEMPTS` (5) are each
+        /// processed (`<= attempt_limit`, LXMF 1.3.0 LXMRouter.py:3108) and the next fails
+        /// (:3147-3149). Link and propagated copies keep `maxAttempts`, which already allows more
+        /// than reference's direct rule (`delivery_attempts < attempt_limit` after counting,
+        /// :3216-3220: four links). A host showing "attempt n of m" reads m here.
+        public var attemptLimit: Int {
+            if case .opportunistic = resend { return LXMFDelivery.opportunisticAttemptLimit }
+            return LXMFDelivery.maxAttempts
+        }
         /// Explicit because the synthesised memberwise init on a `public struct` is INTERNAL,
         /// which made this type public in name only — no other module could construct one.
         public init(resend: ResendInfo, attempts: Int, phase: Phase = .retrying,
@@ -1521,18 +1531,7 @@ public struct LXMFRouter {
                     return resend(&state, key, pending.resend)
                 }
                 pending.attempts += 1
-                // An opportunistic copy makes reference's six attempts: `delivery_attempts` 0
-                // through `MAX_DELIVERY_ATTEMPTS` (5) are each processed (`<= attempt_limit`, LXMF
-                // 1.3.0 LXMRouter.py:3108) and the next fails (:3147-3149). Link and propagated
-                // copies keep `maxAttempts`, which already allows more than reference's direct rule
-                // (`delivery_attempts < attempt_limit` after counting, :3216-3220: four links).
-                let limit: Int
-                if case .opportunistic = pending.resend {
-                    limit = LXMFDelivery.opportunisticAttemptLimit
-                } else {
-                    limit = LXMFDelivery.maxAttempts
-                }
-                if pending.attempts > limit {
+                if pending.attempts > pending.attemptLimit {   // `PendingDelivery.attemptLimit`
                     return fail(&state, key)
                 }
                 state.pendingDeliveries[key] = pending
