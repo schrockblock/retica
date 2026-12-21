@@ -91,6 +91,19 @@ public struct AutoInterface {
         public var index: UInt32
         public var lastHeard: Date
         public var lastOutbound: Date
+        /// The peer has shown that it has US as a peer: it sent a unicast reverse announce (which a
+        /// reference peer sends only to peers it holds, `AI:399-405`) or a data packet (which it
+        /// sends only to them). Until then the host is not told of it (`peerAdded`), so nothing is
+        /// routed to a peer that would drop it: a reference peer takes data only from an address it
+        /// has peered with (`AI:613-615`). DIVERGENCE: the reference trusts a peer on its multicast
+        /// alone. Field failure 2026-12-19: a phone heard the hub's multicast, routed through it,
+        /// and every packet was dropped, because the hub had never peered back.
+        ///
+        /// A confirmation lapses like peering does: with no reverse announce or data for the peering
+        /// timeout (22 s; a reference peer reverse-announces every 5.2 s, `AI:147`), the peer has
+        /// dropped us, and the host is told it is gone (`peersRemoved`) although we still hear it.
+        public var confirmedAt: Date?
+        public var confirmed: Bool { confirmedAt != nil }
     }
 
     /// Announces failing one after another with a denial errno: when the run began and its latest
@@ -404,13 +417,17 @@ public struct AutoInterface {
         case let .datagram(_, .data, source, _, payload):
             return dataDatagram(from: AutoInterfaceWire.descope(source), payload, &state)
 
-        case let .datagram(_, _, source, sourceScope, payload):
-            return discoveryDatagram(from: AutoInterfaceWire.descope(source), scope: sourceScope, payload, &state)
+        case let .datagram(_, plane, source, sourceScope, payload):
+            return discoveryDatagram(from: AutoInterfaceWire.descope(source), scope: sourceScope,
+                                     unicast: plane == .unicastDiscovery, payload, &state)
         }
     }
 
-    /// `discovery_handler` + `add_peer` (`AI:358-374`, `AI:526-607`, spec §4.5-4.6).
-    private func discoveryDatagram(from src: String, scope: UInt32, _ payload: Data, _ state: inout State) -> Effect<Action> {
+    /// `discovery_handler` + `add_peer` (`AI:358-374`, `AI:526-607`, spec §4.5-4.6). A token sent to
+    /// our unicast discovery port is a reverse announce: the sender holds us as a peer, which
+    /// confirms it (`Peer.confirmed`).
+    private func discoveryDatagram(from src: String, scope: UInt32, unicast: Bool, _ payload: Data,
+                                   _ state: inout State) -> Effect<Action> {
         // Dropped until the initial peering wait has passed (`AI:368`).
         guard state.accepting else { return .none }
         // `data[:32] == SHA-256(group_id || src)`: shorter fails, trailing bytes are ignored (`AI:369-371`).
@@ -437,12 +454,19 @@ public struct AutoInterface {
 
         if state.peers[src] != nil {
             state.peers[src]?.lastHeard = now   // `refresh_peer` (`AI:606-611`)
-            return .none
+            return unicast ? confirm(src, &state) : .none
         }
         // D4 (spec R4): the reference has no cap.
         guard state.peers.count < state.config.peerCap else { return .none }
         state.peers[src] = Peer(nic: name, index: nic.index, lastHeard: now, lastOutbound: now)
-        return .send(.delegate(.peerAdded(addr: src, nic: name)))
+        return unicast ? confirm(src, &state) : .none
+    }
+
+    /// Renews a peer's confirmation and, when it was not confirmed, tells the host (`Peer.confirmed`).
+    private func confirm(_ addr: String, _ state: inout State) -> Effect<Action> {
+        guard let peer = state.peers[addr] else { return .none }
+        state.peers[addr]?.confirmedAt = date.now
+        return peer.confirmed ? .none : .send(.delegate(.peerAdded(addr: addr, nic: peer.nic)))
     }
 
     /// `process_incoming` (`AI:613-615`, `AI:652-668`, spec §4.8).
@@ -464,7 +488,10 @@ public struct AutoInterface {
         if state.mif.count > AutoInterfaceWire.multiIfDequeLen {
             state.mif.removeFirst(state.mif.count - AutoInterfaceWire.multiIfDequeLen)
         }
-        return .send(.delegate(.packetReceived(addr: src, data: payload)))
+        // A peer sends data only to peers it holds: this one has us. The host hears of it first,
+        // so the packet arrives on a registered interface.
+        let confirmed = confirm(src, &state)
+        return .concatenate(confirmed, .send(.delegate(.packetReceived(addr: src, data: payload))))
     }
 
     // MARK: Peer job
@@ -482,6 +509,15 @@ public struct AutoInterface {
         let timedOut = state.peers.filter { now > $0.value.lastHeard.addingTimeInterval(AutoInterfaceWire.peeringTimeout) }
         for addr in timedOut.keys.sorted() {
             state.peers[addr] = nil
+            // The host knows only confirmed peers (`Peer.confirmed`).
+            if timedOut[addr]?.confirmed == true { removed.append(addr) }
+        }
+        // 1b. A peer we still hear that has stopped showing it holds us is withdrawn from the host,
+        //     and offered again at its next reverse announce (`Peer.confirmed`). ReTiCA addition.
+        for addr in state.peers.keys.sorted() {
+            guard let at = state.peers[addr]?.confirmedAt,
+                  now > at.addingTimeInterval(AutoInterfaceWire.peeringTimeout) else { continue }
+            state.peers[addr]?.confirmedAt = nil
             removed.append(addr)
         }
 
@@ -584,8 +620,9 @@ public struct AutoInterface {
     private func removeNIC(_ name: String, _ state: inout State, removed: inout [String]) -> Effect<Action> {
         state.nics[name] = nil
         for addr in state.peers.keys.sorted() where state.peers[addr]?.nic == name {
+            // The host knows only confirmed peers (`Peer.confirmed`).
+            if state.peers[addr]?.confirmed == true { removed.append(addr) }
             state.peers[addr] = nil
-            removed.append(addr)
         }
         let epoch = state.epoch, generation = epoch.current
         return .run { [driver] _ in

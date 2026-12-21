@@ -134,7 +134,18 @@ private final class AutoEndpointHarness {
         await settle()
     }
 
+    /// A working peer: its multicast announce, then the reverse announce a peer that holds us sends,
+    /// which confirms it to the host (`AutoInterface.Peer.confirmed`).
     func discover(_ addr: String, on nic: AutoNIC) async {
+        let token = AutoInterfaceWire.discoveryToken(groupID: AutoInterfaceWire.defaultGroupID, linkLocal: addr)
+        await socket(.datagram(nic: nic.name, plane: .multicastDiscovery, source: addr, sourceScope: nic.index,
+                               payload: token))
+        await socket(.datagram(nic: nic.name, plane: .unicastDiscovery, source: addr, sourceScope: nic.index,
+                               payload: token))
+    }
+
+    /// A peer that announces but has not peered with us.
+    func hear(_ addr: String, on nic: AutoNIC) async {
         await socket(.datagram(nic: nic.name, plane: .multicastDiscovery, source: addr, sourceScope: nic.index,
                                payload: AutoInterfaceWire.discoveryToken(groupID: AutoInterfaceWire.defaultGroupID,
                                                                          linkLocal: addr)))
@@ -196,6 +207,21 @@ private func dataPacket(to destHash: Data) -> Data {
     #expect(h.store.state.interfaces[idB] == .auto)
     #expect(h.store.state.interfaces.count == 2, "the parent is never registered: one interface per peer")
     #expect(h.count(.startMaintenance) == 1, "maintenance arms on the node's first interface only")
+    await h.finish()
+}
+
+/// Field failure 2026-12-19: a phone heard the hub's multicast, registered it as an interface, routed
+/// through it, and the hub (which had not peered with the phone) dropped every packet. A peer that
+/// has only announced is not an interface: nothing can be routed to it.
+@Test @MainActor func aPeerThatHasOnlyAnnouncedIsNoInterfaceUntilItPeersBack() async {
+    let h = AutoEndpointHarness()
+    await h.startAndAccept()
+    await h.hear(peerA, on: en0)
+    await h.hear(peerA, on: en0)
+    #expect(h.store.state.interfaces.isEmpty, "no route can choose a peer that does not hear us")
+    #expect(h.count(.startMaintenance) == 0)
+    await h.discover(peerA, on: en0)
+    #expect(h.store.state.interfaces[idA] == .auto, "registered once it reverse-announces")
     await h.finish()
 }
 

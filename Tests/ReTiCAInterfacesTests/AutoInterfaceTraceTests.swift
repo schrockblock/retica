@@ -85,8 +85,20 @@ import ComposableArchitecture
             #expect(packets - delivered <= 1, "step \(i): more than one delivery")
             delivered = packets
         }
-        let added = h.delegates.value.filter { if case .peerAdded = $0 { true } else { false } }.count
-        #expect(added == trace.results.last!.peers.count, "one peerAdded per reference peer")
+        // The peer TABLE matches the reference above. The host hears only of a peer that has shown
+        // it holds us: a reverse announce (unicast plane) or a delivered data packet
+        // (`AutoInterface.Peer.confirmed`, a deliberate divergence).
+        var confirmed = Set<String>()
+        for (step, want) in zip(trace.steps, trace.results) {
+            guard let src = step.src, want.peers[src] != nil else { continue }
+            if step.kind == "discovery", step.plane == "unicastDiscovery" { confirmed.insert(src) }
+            if step.kind == "data", want.delivered == true { confirmed.insert(src) }
+        }
+        let added = h.delegates.value.compactMap { if case let .peerAdded(addr, _) = $0 { addr } else { nil } }
+        #expect(added.sorted() == confirmed.sorted(), "one peerAdded per confirmed reference peer")
+        if name == "discovery" {
+            #expect(confirmed == ["fe80::aa"], "the trace keeps one peer that never sent a reverse announce")
+        }
         await h.finish()
     }
 }

@@ -21,6 +21,16 @@ extension MessagingWorld {
     /// `node` is on the LAN again. Datagrams written while it was away were lost, not queued.
     func rejoinLAN(_ node: Messenger) { restore(node, on: .lan) }
 
+    /// From now on every LAN datagram `node` writes leaves from a link-local address other than the
+    /// one its discovery token names, as a kernel choosing the source of an unbound socket on a NIC
+    /// with two link-local addresses did before the driver bound its senders (2026-12-21). Every
+    /// peer then rejects its announces (the token does not hash the source) and drops its data
+    /// (unknown source), while `node` still hears them all: a one-way LAN. The node is told nothing.
+    func sendFromAnotherLinkLocal(_ node: Messenger) {
+        precondition(node.port.media.contains(.lan), "\(node.name) is not on the LAN")
+        node.port.lanSourceOverride = newLinkLocal()
+    }
+
     /// The node's connection to its relay fails: it is told, the relay's side is not, and nothing
     /// crosses until it dials again. The LAN is untouched. With `redialable`, the node must have been
     /// built with `reconnectingUplinks` and dials again 5 s later; without, it must not have been, and

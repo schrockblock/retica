@@ -84,7 +84,7 @@ import ComposableArchitecture
         await h.advance(to: 1.92)
         #expect(h.store.state.accepting)
         #expect(h.store.state.status == .running)
-        await h.discovery(autoEn0, from: "fe80::aa")
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
         #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0")])
         await h.finish()
     }
@@ -95,16 +95,17 @@ import ComposableArchitecture
         await h.advance(to: 2)
         await h.discovery(autoEn0, from: "fe80::aa")
         #expect(h.store.state.peers["fe80::aa"] == AutoInterface.Peer(nic: "en0", index: 4, lastHeard: h.at(2), lastOutbound: h.at(2)))
+        #expect(h.delegates.value.isEmpty, "heard on multicast only: not yet confirmed")
         await h.advance(to: 3)
         // Heard again on the other NIC and the other plane: refresh only, the first NIC stays.
         await h.discovery(autoEn1, from: "fe80::aa", plane: .unicastDiscovery)
-        #expect(h.store.state.peers["fe80::aa"] == AutoInterface.Peer(nic: "en0", index: 4, lastHeard: h.at(3), lastOutbound: h.at(2)))
+        #expect(h.store.state.peers["fe80::aa"] == AutoInterface.Peer(nic: "en0", index: 4, lastHeard: h.at(3), lastOutbound: h.at(2), confirmedAt: h.at(3)))
         await h.discovery(autoEn0, from: "fe80::bb", payload: autoToken("fe80::cc"))                     // bad hash
         await h.discovery(autoEn0, from: "fe80::bb", payload: autoToken("fe80::bb").prefix(31))          // short
         await h.discovery(autoEn0, from: "fe80::bb", payload: autoToken("fe80::bb", group: Data("othergroup".utf8)))
         await h.discovery(autoEn0, from: "fe80::bb", payload: Data())
         #expect(h.store.state.peers["fe80::bb"] == nil)
-        await h.discovery(autoEn1, from: "fe80::bb", payload: autoToken("fe80::bb") + Data([1, 2, 3]))   // trailing bytes
+        await h.discovery(autoEn1, from: "fe80::bb", payload: autoToken("fe80::bb") + Data([1, 2, 3]), plane: .unicastDiscovery)   // trailing bytes
         #expect(h.store.state.peers["fe80::bb"]?.nic == "en1")
         #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0"), .peerAdded(addr: "fe80::bb", nic: "en1")])
         await h.finish()
@@ -115,8 +116,8 @@ import ComposableArchitecture
         await h.startAndAccept()
         await h.discovery(autoEn0, from: "fe80::aa", scope: 99)
         #expect(h.store.state.peers.isEmpty)
-        await h.discovery(autoEn0, from: "fe80::aa")
-        await h.discovery(autoEn0, from: "fe80::bb")
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
+        await h.discovery(autoEn0, from: "fe80::bb", plane: .unicastDiscovery)
         #expect(Array(h.store.state.peers.keys) == ["fe80::aa"])
         #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0")])
         await h.finish()
@@ -126,8 +127,111 @@ import ComposableArchitecture
         let h = AutoHarness()
         await h.startAndAccept()
         // An embedded-scope source (`fe80:4::aa`) hashes as `fe80::aa`, the sender's own text (§4.3).
-        await h.discovery(autoEn0, from: "fe80:4::aa", payload: autoToken("fe80::aa"))
+        await h.discovery(autoEn0, from: "fe80:4::aa", payload: autoToken("fe80::aa"), plane: .unicastDiscovery)
         #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0")])
+        await h.finish()
+    }
+
+    // MARK: confirmation (field failure 2026-12-19)
+
+    /// A peer we hear on multicast may not hear us: a reference peer drops data from an address it
+    /// has not peered with (`AI:613-615`). The host is told of it only when it sends a reverse
+    /// announce, which a reference peer sends only to peers it holds (`AI:399-405`).
+    @Test func aPeerHeardOnlyOnMulticastIsNotOfferedToTheHostUntilItReverseAnnounces() async {
+        let h = AutoHarness()
+        await h.startAndAccept()
+        for t in [2.0, 3.6, 5.2, 6.8] {
+            await h.advance(to: t)
+            await h.discovery(autoEn0, from: "fe80::aa")
+        }
+        #expect(h.store.state.peers["fe80::aa"] != nil, "it is in the table, as in the reference")
+        #expect(h.delegates.value.isEmpty, "but the host never routes to it")
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
+        #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0")])
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
+        await h.discovery(autoEn0, from: "fe80::aa")
+        #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0")], "told once")
+        await h.finish()
+    }
+
+    /// A data packet confirms its sender too (a peer sends data only to peers it holds), and the host
+    /// hears of the peer before the packet, so the packet arrives on a registered interface.
+    @Test func aDataPacketConfirmsItsPeerBeforeItIsDelivered() async {
+        let h = AutoHarness()
+        await h.startAndAccept()
+        await h.discovery(autoEn0, from: "fe80::aa")
+        #expect(h.delegates.value.isEmpty, "the multicast alone confirms nothing")
+        let packet = blob("first")
+        await h.data(autoEn0, from: "fe80::aa", packet)
+        #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0"),
+                                      .packetReceived(addr: "fe80::aa", data: packet)])
+        #expect(h.store.state.peers["fe80::aa"]?.confirmed == true)
+        await h.finish()
+    }
+
+    /// A peer that once held us and has dropped us (it evicted us after we went quiet, or it no longer
+    /// accepts our address) still announces, so we still hear it; it no longer reverse-announces.
+    /// 22 s after its last reverse announce the host is told it is gone, and nothing more is routed
+    /// to it; its next reverse announce offers it again.
+    @Test func aPeerThatStopsReverseAnnouncingIsWithdrawnFromTheHostThoughStillHeard() async {
+        let h = AutoHarness()
+        await h.startAndAccept()
+        await h.advance(to: 2)
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
+        #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0")])
+        // Its reverse announces stop at 2; its multicast goes on every 1.6 s.
+        var t = 3.6
+        while t < 24 {
+            await h.advance(to: t)
+            await h.discovery(autoEn0, from: "fe80::aa")
+            t += 1.6
+        }
+        #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0")], "24 is not past 2 + 22")
+        while t < 30 {
+            await h.advance(to: t)
+            await h.discovery(autoEn0, from: "fe80::aa")
+            t += 1.6
+        }
+        #expect(h.store.state.peers["fe80::aa"] != nil, "still heard, still in the table")
+        #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0"), .peersRemoved(addrs: ["fe80::aa"])],
+                "withdrawn at the first peer job past 2 + 22")
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
+        #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0"), .peersRemoved(addrs: ["fe80::aa"]),
+                                      .peerAdded(addr: "fe80::aa", nic: "en0")], "offered again")
+        await h.finish()
+    }
+
+    /// A peer that keeps reverse-announcing, as a reference peer does every 5.2 s, is never withdrawn.
+    @Test func aPeerThatKeepsReverseAnnouncingStaysOffered() async {
+        let h = AutoHarness()
+        await h.startAndAccept()
+        var t = 2.0
+        while t < 60 {
+            await h.advance(to: t)
+            await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
+            t += 5.2
+        }
+        #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0")])
+        await h.finish()
+    }
+
+    /// The host is told of no peer it was never told of: an unconfirmed peer that times out, or whose
+    /// NIC goes, leaves silently.
+    @Test func anUnconfirmedPeerLeavesWithoutTellingTheHost() async {
+        let h = AutoHarness()
+        await h.startAndAccept()
+        await h.advance(to: 2.5)
+        await h.discovery(autoEn0, from: "fe80::aa")
+        await h.discovery(autoEn1, from: "fe80::bb")
+        await h.discovery(autoEn1, from: "fe80::cc", plane: .unicastDiscovery)
+        await h.advance(to: 20)
+        await h.discovery(autoEn1, from: "fe80::bb")        // fresh at 28, so it goes with its NIC
+        await h.discovery(autoEn1, from: "fe80::cc")
+        h.nics.setValue([autoEn0])
+        await h.advance(to: 28)
+        #expect(h.store.state.peers.isEmpty)
+        let removals = h.delegates.value.filter { if case .peersRemoved = $0 { true } else { false } }
+        #expect(removals == [.peersRemoved(addrs: ["fe80::cc"])], "aa (timed out) and bb (NIC gone) were never offered")
         await h.finish()
     }
 
@@ -187,7 +291,7 @@ import ComposableArchitecture
         let h = AutoHarness()
         await h.startAndAccept()
         await h.advance(to: 2.5)
-        await h.discovery(autoEn0, from: "fe80::aa")
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
         await h.discovery(autoEn1, from: "fe80::bb")
         await h.advance(to: 20)
         await h.data(autoEn1, from: "fe80::bb", blob("keepalive"))
@@ -211,10 +315,10 @@ import ComposableArchitecture
         let h = AutoHarness()
         await h.startAndAccept()
         await h.advance(to: 2.5)
-        await h.discovery(autoEn1, from: "fe80::bb")
-        await h.discovery(autoEn0, from: "fe80::aa")
+        await h.discovery(autoEn1, from: "fe80::bb", plane: .unicastDiscovery)
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
         await h.advance(to: 20)
-        await h.discovery(autoEn1, from: "fe80::cc")       // fresh, so not evicted at 28
+        await h.discovery(autoEn1, from: "fe80::cc", plane: .unicastDiscovery)       // fresh, so not evicted at 28
         await h.advance(to: 24)                             // 24 is not past 2.5 + 22: nothing goes
         #expect(h.store.state.peers.count == 3)
         h.nics.setValue([autoEn0])                          // en1 vanishes at the 28 s tick
@@ -354,7 +458,7 @@ import ComposableArchitecture
         await h.advance(to: 4)
         #expect(h.rebinds == [.rebind(autoBinding("en0", 4, "fe80::1"))])
         #expect(h.store.state.status == .running)
-        await h.discovery(autoEn0, from: "fe80::aa")
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
         await h.advance(to: 4.85)
         #expect(h.multicasts.last == .multicast(nic: "en0", token: autoToken("fe80::1"), port: 29716))
         h.nics.setValue([])
@@ -576,7 +680,7 @@ import ComposableArchitecture
         let h = AutoHarness()
         await h.startAndAccept()
         let session = try #require(h.sessions.value.first)
-        session.yield(.datagram(nic: "en0", plane: .multicastDiscovery, source: "fe80::aa", sourceScope: 4, payload: autoToken("fe80::aa")))
+        session.yield(.datagram(nic: "en0", plane: .unicastDiscovery, source: "fe80::aa", sourceScope: 4, payload: autoToken("fe80::aa")))
         for _ in 0..<200 where h.store.state.peers.isEmpty { await Task.megaYield() }
         #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0")], "the stream reaches the reducer")
         await h.store.send(.stop)
@@ -690,5 +794,15 @@ extension Data {
             i = j
         }
         self = out
+    }
+}
+
+/// The peer delegates only: a long test that feeds no echoes also sees each NIC's no-echo reports.
+@MainActor private func peerDelegates(_ h: AutoHarness) -> [AutoInterface.Action.Delegate] {
+    h.delegates.value.filter {
+        switch $0 {
+        case .peerAdded, .peersRemoved: true
+        default: false
+        }
     }
 }

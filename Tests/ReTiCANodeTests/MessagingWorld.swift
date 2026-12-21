@@ -404,6 +404,9 @@ final class NetworkPort {
     let wiring: Wiring
     var carried: [String: Int] = [:]
     var lanCarried = 0
+    /// When set, this node's LAN datagrams leave from this address instead of the link-local its
+    /// discovery token names (`MessagingWorld.sendFromAnotherLinkLocal`).
+    var lanSourceOverride: String?
     var online = false
     var plugged = true
     var framesToLose = 0
@@ -814,7 +817,7 @@ final class MessagingWorld {
 
     // MARK: Building nodes
 
-    private func newLinkLocal() -> String {
+    func newLinkLocal() -> String {
         addressesIssued += 1
         return "fe80::\(addressesIssued)"
     }
@@ -1072,10 +1075,13 @@ final class MessagingWorld {
 
     private func replace(_ old: Messenger) async -> Messenger {
         await quit(old)
-        return makeMessenger(old.name, identity: old.identity, media: old.port.media, uplinkTo: old.port.uplinkTo,
-                             dialing: old.port.dialsListener, linkLocal: old.port.wiring.linkLocal, ratchets: old.ratchets,
-                             reconnects: old.reconnects, announcesOnReconnect: old.announcesOnReconnect,
-                             quietAnnounces: old.quietAnnounces, configure: old.configure)
+        let fresh = makeMessenger(old.name, identity: old.identity, media: old.port.media, uplinkTo: old.port.uplinkTo,
+                                  dialing: old.port.dialsListener, linkLocal: old.port.wiring.linkLocal, ratchets: old.ratchets,
+                                  reconnects: old.reconnects, announcesOnReconnect: old.announcesOnReconnect,
+                                  quietAnnounces: old.quietAnnounces, configure: old.configure)
+        // The same device: a source-address fault it had, it still has.
+        fresh.port.lanSourceOverride = old.port.lanSourceOverride
+        return fresh
     }
 
     /// End a client's process. Nothing is told to anyone.
@@ -1230,7 +1236,7 @@ final class MessagingWorld {
                 sender.lanCarried += 1
                 moved = true
                 guard sender.reachable, !sender.offLAN else { continue }
-                let source = sender.wiring.linkLocal
+                let source = sender.lanSourceOverride ?? sender.wiring.linkLocal
                 for receiver in ports where receiver !== sender && receiver.reachable && !receiver.offLAN
                     && receiver.media.contains(.lan) {
                     let nic = receiver.wiring.nic
