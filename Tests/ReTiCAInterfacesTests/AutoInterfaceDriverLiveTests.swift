@@ -32,6 +32,50 @@ struct AutoInterfaceDriverLiveTests {
                   sourceScope: Self.loopbackIndex, payload: payload)
     }
 
+    // Every packet leaves from the address the binding adopted, the one our discovery token is
+    // derived from and peers send data to. A reference peer accepts a discovery token only if it
+    // hashes the packet's SOURCE address (`AI:367-374`), and accepts data only from a peered address
+    // (`AI:613-615`). With an unbound sender the kernel chose the source: on a NIC with more than one
+    // link-local address it could choose another, and every peer then rejected us without a word,
+    // while we still heard them and routed through them (suspected in the 2026-12-19 field failure).
+    //
+    // lo0 has two addresses, `::1` and `fe80::1`, and the kernel picks `fe80::1` for these
+    // destinations (probed 2026-12-21), so a binding that adopted `::1` shows which one a send used.
+    @Test func multicastAndUnicastSendsLeaveFromTheAdoptedAddress() async throws {
+        let receiverDriver = AutoInterfaceDriver.liveValue
+        let receiver = binding(discoveryPort: 39_810, dataPort: 52_810)
+        let received = EventLog(receiverDriver.run([receiver]))
+        defer { Task { await receiverDriver.stop() } }
+        #expect(await received.waitFor { $0.contains(.bound(nic: "lo0")) }, "receiver never bound: \(received.snapshot())")
+
+        let senderDriver = AutoInterfaceDriver.liveValue
+        var sender = binding(discoveryPort: 39_800, dataPort: 52_800)
+        sender.linkLocal = "::1"
+        let senderLog = EventLog(senderDriver.run([sender]))
+        defer { Task { await senderDriver.stop() } }
+        // The sender's own receivers may or may not bind `::1` with a scope; only its sends matter.
+        _ = await senderLog.waitFor { !$0.isEmpty }
+
+        let token = Data(repeating: 0x5A, count: 32)
+        #expect(await senderDriver.sendMulticast("lo0", token, receiver.discoveryPort) == .sent)
+        let unicast = Data(repeating: 0xA5, count: 32)
+        #expect(await senderDriver.sendUnicast(Self.loopbackAddress, Self.loopbackIndex,
+                                               receiver.discoveryPort + 1, unicast) == .sent)
+
+        @Sendable func source(of payload: Data, on plane: AutoPlane) -> String? {
+            for event in received.snapshot() {
+                if case let .datagram(_, p, source, _, data) = event, p == plane, data == payload { return source }
+            }
+            return nil
+        }
+        #expect(await received.waitFor { _ in source(of: token, on: .multicastDiscovery) != nil },
+                "multicast never arrived: \(received.snapshot())")
+        #expect(await received.waitFor { _ in source(of: unicast, on: .unicastDiscovery) != nil },
+                "unicast never arrived: \(received.snapshot())")
+        #expect(source(of: token, on: .multicastDiscovery) == "::1")
+        #expect(source(of: unicast, on: .unicastDiscovery) == "::1")
+    }
+
     // 0. `interfaces()` reports lo0 raw: its index and its `fe80::1` link-local in inet_ntop text.
     @Test func interfacesListsLoopbackLinkLocal() {
         let nics = AutoInterfaceDriver.liveValue.interfaces()

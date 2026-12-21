@@ -252,9 +252,14 @@ private actor AutoSocketActor {
         var binding: AutoBinding
         var generation: UInt64
         var sources: [AutoPlane: ReadSocket]
-        /// Unbound announce socket with `IPV6_MULTICAST_IF`, opened on first use. Never read, so it
+        /// The NIC's send socket, opened on first use: `IPV6_MULTICAST_IF`, BOUND to the adopted
+        /// link-local address (port 0), so every announce, reverse announce and data packet leaves
+        /// from the address our token is derived from. A reference peer authenticates the token
+        /// against the packet's source (`AI:367-374`) and takes data only from a peered address
+        /// (`AI:613-615`); left unbound, the kernel picked the source and on a NIC with more than one
+        /// link-local could pick another, and every peer then rejected us silently. Never read, so it
         /// has no dispatch source and is closed directly.
-        var multicastSender: Int32
+        var sender: Int32
     }
 
     /// A read socket's dispatch source, and a semaphore its cancel handler signals once it has
@@ -315,7 +320,8 @@ private actor AutoSocketActor {
     /// Bind and read outcomes the full stream refused, oldest first. Yielded again, ahead of any
     /// datagram, at every actor entry, so none is lost (the reducer's retries depend on them).
     private var pendingControl: [AutoSocketEvent] = []
-    /// The one shared unbound socket for every unicast send (§5.3.3), opened on first use.
+    /// An unbound socket for a unicast send whose interface index matches no bound NIC (§5.3.3),
+    /// opened on first use. A peer's sends normally go through its NIC's bound `sender`.
     private var unicastSender: Int32 = -1
 
     init(deliveryGate: (@Sendable () async -> Void)?, queue: DispatchQueue) {
@@ -326,7 +332,7 @@ private actor AutoSocketActor {
     deinit {
         for nic in nics.values {
             for socket in nic.sources.values { socket.source.cancel() }
-            if nic.multicastSender >= 0 { close(nic.multicastSender) }
+            if nic.sender >= 0 { close(nic.sender) }
         }
         if unicastSender >= 0 { close(unicastSender) }
     }
@@ -422,7 +428,7 @@ private actor AutoSocketActor {
         // on `queue` waits for the actor (the event handler only drains and spawns a Task).
         for socket in entry.sources.values { socket.source.cancel() }
         for socket in entry.sources.values { socket.closed.wait() }
-        if entry.multicastSender >= 0 { close(entry.multicastSender) }
+        if entry.sender >= 0 { close(entry.sender) }
     }
 
     private func bind(_ binding: AutoBinding) {
@@ -430,7 +436,7 @@ private actor AutoSocketActor {
         teardown(binding.nic)
         generation &+= 1
         let gen = generation
-        var entry = NICSockets(binding: binding, generation: gen, sources: [:], multicastSender: -1)
+        var entry = NICSockets(binding: binding, generation: gen, sources: [:], sender: -1)
         var allBound = true
         // The data plane FIRST, and when it fails open neither discovery socket. Those carry
         // SO_REUSEPORT, and on Darwin the most recently bound reuseport socket receives all unicast
@@ -508,18 +514,28 @@ private actor AutoSocketActor {
         // Every announce tick passes here, so a control event held back by a flood that has since
         // ended is yielded within 1.6 s even if no datagram arrives.
         flushControl()
-        guard var entry = nics[nic] else { return .failed(errno: ENXIO) }
-        if entry.multicastSender < 0 {
-            switch Self.openMulticastSender(index: entry.binding.index) {
-            case let .success(fd):
-                entry.multicastSender = fd
-                nics[nic] = entry
-            case let .failure(err):
-                return .failed(errno: err.code)
-            }
+        guard nics[nic] != nil else { return .failed(errno: ENXIO) }
+        let fd: Int32
+        switch sender(for: nic) {
+        case let .success(s): fd = s
+        case let .failure(err): return .failed(errno: err.code)
         }
         // Destination scope 0, as the reference sends (`AI:504-513`, spec §4.4.1).
-        return Self.send(fd: entry.multicastSender, token, to: entry.binding.group, port: port, scope: 0)
+        return Self.send(fd: fd, token, to: nics[nic]!.binding.group, port: port, scope: 0)
+    }
+
+    /// The NIC's bound send socket, opened on first use (see `NICSockets.sender`).
+    private func sender(for nic: String) -> Result<Int32, SocketError> {
+        guard var entry = nics[nic] else { return .failure(SocketError(code: ENXIO)) }
+        if entry.sender >= 0 { return .success(entry.sender) }
+        switch Self.openSender(entry.binding) {
+        case let .success(fd):
+            entry.sender = fd
+            nics[nic] = entry
+            return .success(fd)
+        case let .failure(err):
+            return .failure(err)
+        }
     }
 
     func sendUnicast(addr: String, index: UInt32, port: UInt16, datagram: Data) -> AutoSendResult {
@@ -528,6 +544,13 @@ private actor AutoSocketActor {
         guard continuation != nil else { return .failed(errno: ENXIO) }
         flushControl()
         guard let bytes = Self.parseIPv6(addr) else { return .failed(errno: EINVAL) }
+        // From the NIC the peer is on, so the packet carries the address the peer knows us by.
+        if let nic = nics.first(where: { $0.value.binding.index == index })?.key {
+            switch sender(for: nic) {
+            case let .success(fd): return Self.send(fd: fd, datagram, to: bytes, port: port, scope: index)
+            case let .failure(err): return .failed(errno: err.code)
+            }
+        }
         if unicastSender < 0 {
             switch Self.openSocket() {
             case let .success(fd): unicastSender = fd
@@ -627,15 +650,28 @@ private actor AutoSocketActor {
         return .success(fd)
     }
 
-    private static func openMulticastSender(index: UInt32) -> Result<Int32, SocketError> {
+    /// A NIC's send socket: `IPV6_MULTICAST_IF` on the NIC, bound to its adopted link-local address
+    /// on an ephemeral port (see `NICSockets.sender`). The scope goes with a link-local address only:
+    /// the kernel refuses a scope on any other.
+    private static func openSender(_ b: AutoBinding) -> Result<Int32, SocketError> {
+        guard let address = parseIPv6(b.linkLocal) else { return .failure(SocketError(code: EINVAL)) }
         switch openSocket() {
         case let .failure(e): return .failure(e)
         case let .success(fd):
-            guard setInt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, Int32(bitPattern: index)) else {
+            func fail() -> Result<Int32, SocketError> {
                 let code = errno
                 close(fd)
                 return .failure(SocketError(code: code))
             }
+            guard setInt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, Int32(bitPattern: b.index)) else { return fail() }
+            let linkLocal = address[0] == 0xfe && address[1] & 0xc0 == 0x80
+            var sa = sockaddr(address, port: 0, scope: linkLocal ? b.index : 0)
+            let rc = withUnsafePointer(to: &sa) {
+                $0.withMemoryRebound(to: Darwin.sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            guard rc == 0 else { return fail() }
             return .success(fd)
         }
     }
