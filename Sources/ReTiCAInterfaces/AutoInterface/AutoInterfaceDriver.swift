@@ -260,6 +260,47 @@ private actor AutoSocketActor {
         /// link-local could pick another, and every peer then rejected us silently. Never read, so it
         /// has no dispatch source and is closed directly.
         var sender: Int32
+        /// What this binding sent and received, for `WireDiagnostics` (written at teardown).
+        var tally = SendTally()
+    }
+
+    /// Counts for one NIC binding's `auto.end` line. Discovery sends to a peer (reverse announces)
+    /// and data sends are told apart by destination port.
+    struct SendTally {
+        var announcesSent = 0, announcesFailed = 0
+        var reverseSent = 0, reverseFailed = 0
+        var dataSent = 0, dataFailed = 0
+        var received: [AutoPlane: Int] = [:]
+        /// The last errno logged as `auto.sendError`, so a failure repeating every 1.6 s is one line.
+        var loggedErrno: Int32?
+        /// Set once the sender failed to open, so that failure is one line too.
+        var senderFailureLogged = false
+
+        enum Kind: String { case announce, reverse, data }
+
+        /// Counts one send. Returns the line to log for a failure with a new errno, else nil.
+        mutating func record(_ kind: Kind, _ result: AutoSendResult, nic: String) -> String? {
+            let ok = result == .sent
+            switch kind {
+            case .announce: if ok { announcesSent += 1 } else { announcesFailed += 1 }
+            case .reverse: if ok { reverseSent += 1 } else { reverseFailed += 1 }
+            case .data: if ok { dataSent += 1 } else { dataFailed += 1 }
+            }
+            guard case let .failed(code) = result, code != loggedErrno else { return nil }
+            loggedErrno = code
+            return "auto.sendError nic=\(nic) kind=\(kind.rawValue) errno=\(code)"
+        }
+
+        func endLine(_ b: AutoBinding) -> String {
+            "auto.end nic=\(b.nic) src=\(b.linkLocal)"
+                + " announce=\(announcesSent)/\(announcesFailed)"
+                + " reverse=\(reverseSent)/\(reverseFailed)"
+                + " data=\(dataSent)/\(dataFailed)"
+                + " rx.multicast=\(received[.multicastDiscovery, default: 0])"
+                + " rx.unicastDiscovery=\(received[.unicastDiscovery, default: 0])"
+                + " rx.data=\(received[.data, default: 0])"
+                + " lastErrno=\(loggedErrno.map(String.init) ?? "-")"
+        }
     }
 
     /// A read socket's dispatch source, and a semaphore its cancel handler signals once it has
@@ -421,6 +462,7 @@ private actor AutoSocketActor {
 
     private func teardown(_ nic: String) {
         guard let entry = nics.removeValue(forKey: nic) else { return }
+        WireDiagnostics.log(entry.tally.endLine(entry.binding))
         // The fd of each read socket is closed in its source's cancel handler, never here. Wait for
         // those closes: the cancel handler runs later on `queue`, and a `rebind` that binds the data
         // port before the old fd is closed fails EADDRINUSE (no reuse options on that plane). A probe
@@ -456,6 +498,8 @@ private actor AutoSocketActor {
             }
         }
         nics[binding.nic] = entry
+        WireDiagnostics.log("auto.bind nic=\(binding.nic) idx=\(binding.index) src=\(binding.linkLocal)"
+                            + " planes=\(entry.sources.count)/3")
         if allBound { emitControl(.bound(nic: binding.nic)) }
     }
 
@@ -493,6 +537,7 @@ private actor AutoSocketActor {
     ) {
         // Stale: read by a socket that `rebind`/`unbind`/`stop` has since replaced or closed.
         guard let continuation, let entry = nics[nic], entry.generation == gen else { return }
+        nics[nic]?.tally.received[plane, default: 0] += datagrams.count
         // Held-back control events go first; while any is still refused the stream is full and
         // these datagrams would be refused too.
         if flushControl() {
@@ -515,13 +560,23 @@ private actor AutoSocketActor {
         // ended is yielded within 1.6 s even if no datagram arrives.
         flushControl()
         guard nics[nic] != nil else { return .failed(errno: ENXIO) }
-        let fd: Int32
+        let result: AutoSendResult
         switch sender(for: nic) {
-        case let .success(s): fd = s
-        case let .failure(err): return .failed(errno: err.code)
+        case let .success(fd):
+            // Destination scope 0, as the reference sends (`AI:504-513`, spec §4.4.1).
+            result = Self.send(fd: fd, token, to: nics[nic]!.binding.group, port: port, scope: 0)
+        case let .failure(err):
+            result = .failed(errno: err.code)
         }
-        // Destination scope 0, as the reference sends (`AI:504-513`, spec §4.4.1).
-        return Self.send(fd: fd, token, to: nics[nic]!.binding.group, port: port, scope: 0)
+        tally(nic, .announce, result)
+        return result
+    }
+
+    /// Counts a send on `nic`'s binding and logs a failure with a new errno (`SendTally`).
+    private func tally(_ nic: String, _ kind: SendTally.Kind, _ result: AutoSendResult) {
+        guard WireDiagnostics.isEnabled, nics[nic] != nil,
+              let line = nics[nic]!.tally.record(kind, result, nic: nic) else { return }
+        WireDiagnostics.log(line)
     }
 
     /// The NIC's bound send socket, opened on first use (see `NICSockets.sender`).
@@ -532,8 +587,15 @@ private actor AutoSocketActor {
         case let .success(fd):
             entry.sender = fd
             nics[nic] = entry
+            WireDiagnostics.log("auto.sender nic=\(nic) src=\(entry.binding.linkLocal) open")
             return .success(fd)
         case let .failure(err):
+            // Retried at every send, so logged once per binding: a sender that cannot bind the
+            // adopted address sends nothing at all, and every peer stops hearing us.
+            if !entry.tally.senderFailureLogged {
+                nics[nic]?.tally.senderFailureLogged = true
+                WireDiagnostics.log("auto.senderFailed nic=\(nic) src=\(entry.binding.linkLocal) errno=\(err.code)")
+            }
             return .failure(err)
         }
     }
@@ -546,10 +608,13 @@ private actor AutoSocketActor {
         guard let bytes = Self.parseIPv6(addr) else { return .failed(errno: EINVAL) }
         // From the NIC the peer is on, so the packet carries the address the peer knows us by.
         if let nic = nics.first(where: { $0.value.binding.index == index })?.key {
+            let result: AutoSendResult
             switch sender(for: nic) {
-            case let .success(fd): return Self.send(fd: fd, datagram, to: bytes, port: port, scope: index)
-            case let .failure(err): return .failed(errno: err.code)
+            case let .success(fd): result = Self.send(fd: fd, datagram, to: bytes, port: port, scope: index)
+            case let .failure(err): result = .failed(errno: err.code)
             }
+            tally(nic, port == nics[nic]!.binding.dataPort ? .data : .reverse, result)
+            return result
         }
         if unicastSender < 0 {
             switch Self.openSocket() {

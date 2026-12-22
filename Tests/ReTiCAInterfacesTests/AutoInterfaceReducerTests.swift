@@ -95,7 +95,8 @@ import ComposableArchitecture
         await h.advance(to: 2)
         await h.discovery(autoEn0, from: "fe80::aa")
         #expect(h.store.state.peers["fe80::aa"] == AutoInterface.Peer(nic: "en0", index: 4, lastHeard: h.at(2), lastOutbound: h.at(2)))
-        #expect(h.delegates.value.isEmpty, "heard on multicast only: not yet confirmed")
+        #expect(h.delegates.value == [.peerHeard(addr: "fe80::aa", nic: "en0")],
+                "heard on multicast only: reported as heard, not added")
         await h.advance(to: 3)
         // Heard again on the other NIC and the other plane: refresh only, the first NIC stays.
         await h.discovery(autoEn1, from: "fe80::aa", plane: .unicastDiscovery)
@@ -107,7 +108,9 @@ import ComposableArchitecture
         #expect(h.store.state.peers["fe80::bb"] == nil)
         await h.discovery(autoEn1, from: "fe80::bb", payload: autoToken("fe80::bb") + Data([1, 2, 3]), plane: .unicastDiscovery)   // trailing bytes
         #expect(h.store.state.peers["fe80::bb"]?.nic == "en1")
-        #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0"), .peerAdded(addr: "fe80::bb", nic: "en1")])
+        // A peer first heard on the unicast plane is confirmed at once: no `peerHeard`.
+        #expect(h.delegates.value == [.peerHeard(addr: "fe80::aa", nic: "en0"), .peerAdded(addr: "fe80::aa", nic: "en0"),
+                                      .peerAdded(addr: "fe80::bb", nic: "en1")])
         await h.finish()
     }
 
@@ -145,12 +148,34 @@ import ComposableArchitecture
             await h.discovery(autoEn0, from: "fe80::aa")
         }
         #expect(h.store.state.peers["fe80::aa"] != nil, "it is in the table, as in the reference")
-        #expect(h.delegates.value.isEmpty, "but the host never routes to it")
+        let heard = AutoInterface.Action.Delegate.peerHeard(addr: "fe80::aa", nic: "en0")
+        #expect(h.delegates.value == [heard], "but the host is told only that it was heard, once")
         await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
-        #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0")])
+        #expect(h.delegates.value == [heard, .peerAdded(addr: "fe80::aa", nic: "en0")])
         await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
         await h.discovery(autoEn0, from: "fe80::aa")
-        #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0")], "told once")
+        #expect(h.delegates.value == [heard, .peerAdded(addr: "fe80::aa", nic: "en0")], "told once")
+        await h.finish()
+    }
+
+    /// `peerHeard` is once per peer created: a peer that goes quiet is evicted without a word (the
+    /// host never had it), and heard again it is reported again. So an unconfirmed peer we keep
+    /// hearing is one line per session, and one heard on and off is one line per return.
+    @Test func anUnconfirmedPeerIsReportedHeardAgainOnlyAfterItWasEvicted() async {
+        let h = AutoHarness()
+        await h.startAndAccept()
+        await h.advance(to: 2)
+        await h.discovery(autoEn0, from: "fe80::aa")
+        await h.advance(to: 20)
+        await h.discovery(autoEn0, from: "fe80::aa")
+        let heard = AutoInterface.Action.Delegate.peerHeard(addr: "fe80::aa", nic: "en0")
+        #expect(h.delegates.value.filter { $0 == heard } == [heard])
+        await h.advance(to: 45)
+        #expect(h.store.state.peers["fe80::aa"] == nil, "evicted 22 s after it was last heard")
+        await h.discovery(autoEn0, from: "fe80::aa")
+        #expect(h.delegates.value.filter { $0 == heard } == [heard, heard])
+        #expect(!h.delegates.value.contains { if case .peersRemoved = $0 { true } else { false } },
+                "the host never had it, so it is not told it left")
         await h.finish()
     }
 
@@ -160,10 +185,12 @@ import ComposableArchitecture
         let h = AutoHarness()
         await h.startAndAccept()
         await h.discovery(autoEn0, from: "fe80::aa")
-        #expect(h.delegates.value.isEmpty, "the multicast alone confirms nothing")
+        #expect(h.delegates.value == [.peerHeard(addr: "fe80::aa", nic: "en0")],
+                "the multicast alone confirms nothing")
         let packet = blob("first")
         await h.data(autoEn0, from: "fe80::aa", packet)
-        #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0"),
+        #expect(h.delegates.value == [.peerHeard(addr: "fe80::aa", nic: "en0"),
+                                      .peerAdded(addr: "fe80::aa", nic: "en0"),
                                       .packetReceived(addr: "fe80::aa", data: packet)])
         #expect(h.store.state.peers["fe80::aa"]?.confirmed == true)
         await h.finish()
@@ -379,7 +406,8 @@ import ComposableArchitecture
         await h.data(autoEn0, from: "fe80::aa", Data())
         let max = blob("max", 1212)     // HW_MTU 1196 + IFAC 16 (TP:2017-2018)
         await h.data(autoEn0, from: "fe80::aa", max)
-        #expect(h.delegates.value == [.peerAdded(addr: "fe80::aa", nic: "en0"), .packetReceived(addr: "fe80::aa", data: max)])
+        #expect(h.delegates.value == [.peerHeard(addr: "fe80::aa", nic: "en0"), .peerAdded(addr: "fe80::aa", nic: "en0"),
+                                      .packetReceived(addr: "fe80::aa", data: max)])
         await h.finish()
     }
 

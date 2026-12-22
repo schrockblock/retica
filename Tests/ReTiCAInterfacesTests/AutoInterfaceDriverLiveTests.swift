@@ -569,7 +569,7 @@ struct AutoInterfaceDriverLiveTests {
 }
 
 /// Polls `condition` every 10 ms until it holds or `timeout` passes.
-private func poll(timeout: Duration = .seconds(3), _ condition: @Sendable () async -> Bool) async -> Bool {
+func poll(timeout: Duration = .seconds(3), _ condition: @Sendable () async -> Bool) async -> Bool {
     let deadline = ContinuousClock.now + timeout
     while ContinuousClock.now < deadline {
         if await condition() { return true }
@@ -580,7 +580,8 @@ private func poll(timeout: Duration = .seconds(3), _ condition: @Sendable () asy
 
 /// Drains a driver stream into a buffer so a test can wait for an event, or assert that one never
 /// arrives, without cancelling the stream (cancelling an `AsyncStream` consumer terminates it).
-private final class EventLog: @unchecked Sendable {
+/// Also used by the AutoInterface lines in `WireDiagnosticsLiveTests`.
+final class EventLog: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [AutoSocketEvent] = []
     private var finished = false

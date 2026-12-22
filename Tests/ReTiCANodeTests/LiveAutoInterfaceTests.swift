@@ -74,6 +74,7 @@ private struct AutoHarness {
             case let .endpoint(.auto(.interface(.delegate(d)))):
                 switch d {
                 case let .peerAdded(addr, nic): sink("peerAdded addr=\(addr) nic=\(nic)")
+                case let .peerHeard(addr, nic): sink("peerHeard addr=\(addr) nic=\(nic)")
                 case let .peersRemoved(addrs): sink("peersRemoved addrs=\(addrs)")
                 case let .dataPortInUse(nic): sink("dataPortInUse nic=\(nic)")
                 case .noUsableInterfaces: sink("noUsableInterfaces")

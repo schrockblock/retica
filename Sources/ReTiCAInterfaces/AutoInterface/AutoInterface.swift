@@ -146,6 +146,11 @@ public struct AutoInterface {
         @CasePathable
         public enum Delegate: Equatable, Sendable {
             case peerAdded(addr: String, nic: String)
+            /// Diagnostic only: a new peer was heard on multicast and is not yet `peerAdded`, because
+            /// it has not shown that it holds us (`Peer.confirmed`). Once each time the peer is
+            /// created, so at most once per peering timeout while it stays unconfirmed. A peer heard
+            /// here that never reaches `peerAdded` cannot hear us, or rejects us.
+            case peerHeard(addr: String, nic: String)
             /// Every peer that left in one reduction (an eviction tick, vanished NICs, a skipped NIC),
             /// sorted, never empty. One delegate for the lot, so the host sees them leave together:
             /// reported one by one, each of the host's arms would still see the others registered
@@ -459,7 +464,7 @@ public struct AutoInterface {
         // D4 (spec R4): the reference has no cap.
         guard state.peers.count < state.config.peerCap else { return .none }
         state.peers[src] = Peer(nic: name, index: nic.index, lastHeard: now, lastOutbound: now)
-        return unicast ? confirm(src, &state) : .none
+        return unicast ? confirm(src, &state) : .send(.delegate(.peerHeard(addr: src, nic: name)))
     }
 
     /// Renews a peer's confirmation and, when it was not confirmed, tells the host (`Peer.confirmed`).
