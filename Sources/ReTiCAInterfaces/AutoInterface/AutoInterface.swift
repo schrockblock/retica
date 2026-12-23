@@ -99,9 +99,11 @@ public struct AutoInterface {
         /// alone. Field failure 2026-12-19: a phone heard the hub's multicast, routed through it,
         /// and every packet was dropped, because the hub had never peered back.
         ///
-        /// A confirmation lapses like peering does: with no reverse announce or data for the peering
-        /// timeout (22 s; a reference peer reverse-announces every 5.2 s, `AI:147`), the peer has
-        /// dropped us, and the host is told it is gone (`peersRemoved`) although we still hear it.
+        /// A confirmation lapses like peering does: with no reverse announce or data for
+        /// `AutoInterfaceWire.confirmationTimeout` (31.2 s: the 22 s peering timeout plus the longest
+        /// gap between a holding peer's reverse announces, `AI:147`), the peer has dropped us, and the
+        /// host is told it is gone (`peersRemoved`) although we still hear it. A peer that falls
+        /// silent altogether goes on the peering timeout first.
         public var confirmedAt: Date?
         public var confirmed: Bool { confirmedAt != nil }
     }
@@ -546,7 +548,7 @@ public struct AutoInterface {
         //     and offered again at its next reverse announce (`Peer.confirmed`). ReTiCA addition.
         for addr in state.peers.keys.sorted() {
             guard let at = state.peers[addr]?.confirmedAt,
-                  now > at.addingTimeInterval(AutoInterfaceWire.peeringTimeout) else { continue }
+                  now > at.addingTimeInterval(AutoInterfaceWire.confirmationTimeout) else { continue }
             state.peers[addr]?.confirmedAt = nil
             removed.append(addr)
         }

@@ -36,6 +36,13 @@ public enum AutoInterfaceWire {
     /// that peer one within this many seconds (`AutoInterface.handshake`). Bounds the answers to one
     /// a second per peer, and stops two ReTiCA nodes answering each other's answers.
     public static let handshakeReplyGap: Double = 1.0
+    /// ReTiCA addition: how long a peer stays confirmed with no reverse announce or data from it
+    /// (`AutoInterface.Peer.confirmed`). The peering timeout, plus the longest gap between two
+    /// reverse announces from a peer that still holds us: its 5.2 s interval, sent on the first 4 s
+    /// peer-job tick past it. With the peering timeout alone, a peer silenced in both directions was
+    /// withdrawn up to 9.2 s before it timed out (app scenario
+    /// `aSilencedPhoneIsNotHeardAndGoesDownOnlyAtTheMediumsTimeout(lan)`, down before 20 s).
+    public static let confirmationTimeout: Double = peeringTimeout + reversePeeringInterval + peerJobInterval
     /// Initial peering wait, `1.6 * 1.2` = 1.92 s (`AI:332`).
     public static let initialPeeringWait: Double = 1.92
     /// `BITRATE_GUESS` (`AI:70`).

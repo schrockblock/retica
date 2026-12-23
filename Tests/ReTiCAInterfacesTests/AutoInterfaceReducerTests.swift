@@ -198,8 +198,8 @@ import ComposableArchitecture
 
     /// A peer that once held us and has dropped us (it evicted us after we went quiet, or it no longer
     /// accepts our address) still announces, so we still hear it; it no longer reverse-announces.
-    /// 22 s after its last reverse announce the host is told it is gone, and nothing more is routed
-    /// to it; its next reverse announce offers it again.
+    /// `AutoInterfaceWire.confirmationTimeout` (31.2 s) after its last reverse announce the host is
+    /// told it is gone, and nothing more is routed to it; its next reverse announce offers it again.
     @Test func aPeerThatStopsReverseAnnouncingIsWithdrawnFromTheHostThoughStillHeard() async {
         let h = AutoHarness()
         await h.startAndAccept()
@@ -208,23 +208,48 @@ import ComposableArchitecture
         #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0")])
         // Its reverse announces stop at 2; its multicast goes on every 1.6 s.
         var t = 3.6
-        while t < 24 {
+        while t < 33 {
             await h.advance(to: t)
             await h.discovery(autoEn0, from: "fe80::aa")
             t += 1.6
         }
-        #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0")], "24 is not past 2 + 22")
-        while t < 30 {
+        #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0")], "the job at 32 is not past 2 + 31.2")
+        while t < 38 {
             await h.advance(to: t)
             await h.discovery(autoEn0, from: "fe80::aa")
             t += 1.6
         }
         #expect(h.store.state.peers["fe80::aa"] != nil, "still heard, still in the table")
         #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0"), .peersRemoved(addrs: ["fe80::aa"])],
-                "withdrawn at the first peer job past 2 + 22")
+                "withdrawn at the first peer job past 2 + 31.2 (36)")
         await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
         #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0"), .peersRemoved(addrs: ["fe80::aa"]),
                                       .peerAdded(addr: "fe80::aa", nic: "en0")], "offered again")
+        await h.finish()
+    }
+
+    /// A peer that falls silent altogether goes on the peering timeout, not earlier because its
+    /// confirmation lapsed first. The worst case: its last reverse announce 9.2 s (5.2 s plus a peer
+    /// job) before its last multicast. With a 22 s confirmation it went at the peer job at 28, under
+    /// 17 s after it was last heard (app scenario
+    /// `aSilencedPhoneIsNotHeardAndGoesDownOnlyAtTheMediumsTimeout(lan)`).
+    @Test func aPeerThatFallsSilentGoesOnThePeeringTimeoutNotBefore() async {
+        let h = AutoHarness()
+        await h.startAndAccept()
+        await h.advance(to: 2)
+        await h.discovery(autoEn0, from: "fe80::aa", plane: .unicastDiscovery)
+        for k in 0...5 {   // multicast at 3.2, 4.8, … 11.2
+            await h.advance(to: 3.2 + 1.6 * Double(k))
+            await h.discovery(autoEn0, from: "fe80::aa")
+        }
+        // Silent from 11.2: the peering timeout passes at 33.2, so the peer job at 36 evicts it.
+        await h.advance(to: 33)
+        #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0")],
+                "not withdrawn while it is within the peering timeout (last heard 11.2)")
+        await h.advance(to: 37)
+        #expect(peerDelegates(h) == [.peerAdded(addr: "fe80::aa", nic: "en0"), .peersRemoved(addrs: ["fe80::aa"])],
+                "removed once, at the eviction")
+        #expect(h.store.state.peers["fe80::aa"] == nil)
         await h.finish()
     }
 
