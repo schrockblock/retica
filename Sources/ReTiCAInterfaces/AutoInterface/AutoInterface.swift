@@ -457,14 +457,39 @@ public struct AutoInterface {
               arrival.value.failed.isEmpty else { return .none }
         let name = arrival.key, nic = arrival.value
 
-        if state.peers[src] != nil {
+        if let known = state.peers[src] {
             state.peers[src]?.lastHeard = now   // `refresh_peer` (`AI:606-611`)
-            return unicast ? confirm(src, &state) : .none
+            guard unicast else { return .none }
+            // It holds us and has said so; answer at once unless we just did (see `handshake`).
+            let answer = now > known.lastOutbound.addingTimeInterval(AutoInterfaceWire.handshakeReplyGap)
+            return .merge(confirm(src, &state), answer ? handshake(src, &state, now: now) : .none)
         }
         // D4 (spec R4): the reference has no cap.
         guard state.peers.count < state.config.peerCap else { return .none }
         state.peers[src] = Peer(nic: name, index: nic.index, lastHeard: now, lastOutbound: now)
-        return unicast ? confirm(src, &state) : .send(.delegate(.peerHeard(addr: src, nic: name)))
+        let added: Effect<Action> = unicast ? confirm(src, &state) : .send(.delegate(.peerHeard(addr: src, nic: name)))
+        return .merge(added, handshake(src, &state, now: now))
+    }
+
+    /// A reverse announce to `addr` NOW, outside the peer job's schedule. ReTiCA addition (the
+    /// reference waits for its next peer job, `AI:399-405`). A peer is offered to the host only once
+    /// it has reverse-announced (`Peer.confirmed`), and on the schedule alone that took up to a
+    /// peer-job tick plus the 5.2 s interval (about 8 s), so a node coming up on a LAN routed nothing
+    /// over it for that long: app scenario `aLongerQuietChangesNothing` delivered 23 s after a
+    /// relaunch instead of within 5.6 s. Sent to a peer when it is first heard, and in answer to its
+    /// reverse announce unless we sent one in the last `handshakeReplyGap`; two ReTiCA nodes then
+    /// confirm each other within a round trip, and each answer resets the schedule, so steady-state
+    /// traffic stays one reverse announce per peer per cycle.
+    private func handshake(_ addr: String, _ state: inout State, now: Date) -> Effect<Action> {
+        guard let peer = state.peers[addr], let nic = state.nics[peer.nic] else { return .none }
+        state.peers[addr]?.lastOutbound = now
+        let token = AutoInterfaceWire.discoveryToken(groupID: state.config.groupID, linkLocal: nic.linkLocal)
+        let port = state.config.unicastDiscoveryPort
+        let epoch = state.epoch, generation = epoch.current
+        return .run { [driver] _ in
+            guard epoch.current == generation else { return }
+            _ = await driver.sendUnicast(addr, peer.index, port, token)
+        }
     }
 
     /// Renews a peer's confirmation and, when it was not confirmed, tells the host (`Peer.confirmed`).

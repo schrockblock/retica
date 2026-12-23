@@ -32,6 +32,10 @@ public enum AutoInterfaceWire {
     public static let multicastEchoTimeout: Double = 6.5
     /// Reverse peering interval, `1.6 * 3.25` = 5.2 s (`AI:147`).
     public static let reversePeeringInterval: Double = 5.2
+    /// ReTiCA addition: a reverse announce arriving from a peer is answered at once unless we sent
+    /// that peer one within this many seconds (`AutoInterface.handshake`). Bounds the answers to one
+    /// a second per peer, and stops two ReTiCA nodes answering each other's answers.
+    public static let handshakeReplyGap: Double = 1.0
     /// Initial peering wait, `1.6 * 1.2` = 1.92 s (`AI:332`).
     public static let initialPeeringWait: Double = 1.92
     /// `BITRATE_GUESS` (`AI:70`).

@@ -384,14 +384,17 @@ import ComposableArchitecture
         await h.advance(to: 2.5)
         await h.discovery(autoEn1, from: "fe80::aa")
         let reverse = AutoCall.unicast(addr: "fe80::aa", index: 5, port: 29717, datagram: autoToken("fe80::2"))
-        await h.advance(to: 4)
-        #expect(h.unicasts.isEmpty)
-        await h.advance(to: 8)
+        await h.settle()
+        // The handshake: one at once when the peer is first heard (`AutoInterface.handshake`).
         #expect(h.unicasts == [reverse])
-        await h.advance(to: 12)
-        #expect(h.unicasts == [reverse], "12 is not past 8 + 5.2")
-        await h.advance(to: 16)
+        await h.advance(to: 4)
+        #expect(h.unicasts == [reverse], "4 is not past 2.5 + 5.2")
+        await h.advance(to: 8)
         #expect(h.unicasts == [reverse, reverse])
+        await h.advance(to: 12)
+        #expect(h.unicasts == [reverse, reverse], "12 is not past 8 + 5.2")
+        await h.advance(to: 16)
+        #expect(h.unicasts == [reverse, reverse, reverse])
         await h.finish()
     }
 
@@ -440,6 +443,41 @@ import ComposableArchitecture
 
     // MARK: §7.2.6 send
 
+    /// The handshake's answer (`AutoInterface.handshake`): a reverse announce from a peer is answered
+    /// at once, so the peer confirms us within a round trip instead of after up to ~8 s, but never
+    /// within `handshakeReplyGap` of our last one. That bound stops two ReTiCA nodes answering each
+    /// other's answers, and caps a peer that floods us at one answer a second.
+    @Test func aReverseAnnounceIsAnsweredAtOnceButAtMostOnceASecond() async {
+        let h = AutoHarness()
+        await h.startAndAccept()
+        await h.advance(to: 2)
+        await h.discovery(autoEn1, from: "fe80::aa")
+        let ours = AutoCall.unicast(addr: "fe80::aa", index: 5, port: 29717, datagram: autoToken("fe80::2"))
+        await h.settle()
+        #expect(h.unicasts == [ours], "the handshake when first heard")
+        // Its answer arrives within the gap: not answered back (no ping-pong).
+        await h.advance(to: 2.5)
+        await h.discovery(autoEn1, from: "fe80::aa", plane: .unicastDiscovery)
+        await h.settle()
+        #expect(h.unicasts == [ours])
+        #expect(h.store.state.peers["fe80::aa"]?.confirmed == true)
+        // Its next one, from its own schedule, past the gap: answered at once, before our peer job.
+        await h.advance(to: 3.5)
+        await h.discovery(autoEn1, from: "fe80::aa", plane: .unicastDiscovery)
+        await h.settle()
+        #expect(h.unicasts == [ours, ours])
+        // A flood within the gap gets nothing more.
+        for _ in 0..<20 { await h.discovery(autoEn1, from: "fe80::aa", plane: .unicastDiscovery) }
+        await h.settle()
+        #expect(h.unicasts == [ours, ours])
+        // Multicast never draws an answer from a peer we already hold.
+        await h.advance(to: 4.9)
+        await h.discovery(autoEn1, from: "fe80::aa")
+        await h.settle()
+        #expect(h.unicasts == [ours, ours])
+        await h.finish()
+    }
+
     @Test func sendGoesToThePeersNICOnTheDataPortAndUnknownAddressesAreDropped() async {
         let h = AutoHarness()
         await h.startAndAccept()
@@ -447,7 +485,10 @@ import ComposableArchitecture
         await h.store.send(.send(addr: "fe80::aa", data: blob("out")))
         await h.store.send(.send(addr: "fe80::zz", data: blob("nowhere")))
         await h.settle()
-        #expect(h.unicasts == [.unicast(addr: "fe80::aa", index: 5, port: 42671, datagram: blob("out"))])
+        #expect(h.unicasts == [
+            .unicast(addr: "fe80::aa", index: 5, port: 29717, datagram: autoToken("fe80::2")),   // the handshake
+            .unicast(addr: "fe80::aa", index: 5, port: 42671, datagram: blob("out")),
+        ])
         await h.finish()
     }
 
