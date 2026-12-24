@@ -1,7 +1,12 @@
 #!/usr/bin/env python
 """Reference LXMF peer for LiveStampInteropTests. Those tests start and stop it themselves.
 
-Needs a current reference stack, the conda env `rns-latest` (rns 1.6.0, lxmf 1.3.0).
+Needs a current reference stack: the conda env `rns-latest` (rns 1.6.0, lxmf 1.3.0) or `rns-162`
+(rns 1.6.2, lxmf 1.3.2). Under 1.6.2 every node stamps its own announces and enforces network stamps,
+whatever its config says. Its own stamp is mined to `destination_value`, which this script sets low
+(12) unless `--stock`, so a peer announces within a second instead of after Python's two-minute search
+at the default 25. For the same reason it accepts announce stamps of 10 (`destination_cost`) instead
+of 23.5. Neither value changes the wire layout or the checks, only how long the searches take.
 
 By default it configures its router the way MeshChatX 4.10.7 does: an inbound stamp cost of 8, and
 enforce_stamps(), which stock LXMF leaves off (identity_context.py:345-353). A sender's own view of
@@ -21,14 +26,16 @@ ap.add_argument("--cost", type=int, default=8)
 ap.add_argument("--announce-every", type=float, default=0, help="0 = only answer path requests")
 ap.add_argument("--network-stamps", action="store_true", help="[stamps] stamp_destinations = yes")
 ap.add_argument("--destination-value", type=float, default=12,
-                help="with --network-stamps, the value of our own announce stamp. A receiver reads our link "
-                     "cost only from a stamp of 23.5 or more; 24 takes Python about half a minute to mine")
+                help="the value of our own announce stamp (under 1.6.0 only with --network-stamps). A receiver "
+                     "reads our link cost only from a stamp of 23.5 or more; 24 takes Python about a minute")
 ap.add_argument("--enforce-network", action="store_true",
                 help="[stamps] enforce_stamps = yes: drop link requests, announces and path requests "
                      "whose network stamp falls short")
 ap.add_argument("--destination-cost", type=float,
                 help="[stamps] destination_cost: the stamp value an announce must carry to be accepted here. "
-                     "Default 10 with --network-stamps, otherwise the reference default of 23.5")
+                     "Default 10, or the reference default of 23.5 with --stock")
+ap.add_argument("--stock", action="store_true",
+                help="no [stamps] section: the reference defaults (from 1.6.2: value 25, cost 23.5, enforced)")
 ap.add_argument("--link-cost", type=float,
                 help="announce this link-request cost instead of LXMF's 3.25. A random key meets 3.25 about "
                      "one time in ten, too often for a test of refusal; 12 is one in 4,096")
@@ -48,9 +55,11 @@ os.makedirs(args.dir)
 # One [stamps] section, whichever flags fill it.
 stamp_options = []
 if args.network_stamps:
+    stamp_options.append("stamp_destinations = yes")
+if not args.stock:
     # Low values keep generation fast. The value does not change the wire layout.
-    stamp_options += ["stamp_destinations = yes", f"destination_value = {args.destination_value}"]
-destination_cost = args.destination_cost if args.destination_cost is not None else (10 if args.network_stamps else None)
+    stamp_options.append(f"destination_value = {args.destination_value}")
+destination_cost = args.destination_cost if args.destination_cost is not None else (None if args.stock else 10)
 if destination_cost is not None:
     stamp_options.append(f"destination_cost = {destination_cost}")
 if args.enforce_network:
@@ -82,9 +91,16 @@ import LXMF
 
 RNS.Reticulum(args.dir)
 # The config must have taken: a test that expects refusals proves nothing against a lenient peer.
-assert RNS.Transport.LR_STAMPS_ENFORCED == args.enforce_network
-# Path requests (and announces) are enforced by this one, at ingress (Transport.py:2128-2129).
-assert RNS.Transport.STAMPS_ENFORCED == args.enforce_network
+# From RNS 1.6.2 enforcement is the default and the config cannot turn it off (Reticulum.py:535-539),
+# so only "asked for, and on" can be checked; what was in force is recorded for the tests to read.
+if args.enforce_network:
+    assert RNS.Transport.LR_STAMPS_ENFORCED
+    # Path requests (and announces) are enforced by this one, at ingress.
+    assert RNS.Transport.STAMPS_ENFORCED
+with open(os.path.join(args.dir, "stamp_mode"), "w") as f:
+    f.write(f"rns={RNS.__version__ if hasattr(RNS, '__version__') else '?'} "
+            f"enforced={RNS.Transport.STAMPS_ENFORCED} lr_enforced={RNS.Transport.LR_STAMPS_ENFORCED} "
+            f"stamp_destinations={RNS.Transport.STAMP_DESTINATIONS} always_stamp_lrs={RNS.Transport.ALWAYS_STAMP_LRS}\n")
 if destination_cost is not None:
     assert RNS.Transport.DESTINATION_COST == destination_cost
 identity = RNS.Identity.from_file(args.identity) if args.identity else RNS.Identity()

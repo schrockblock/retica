@@ -86,6 +86,19 @@ public enum LXStamper {
         hashValid(Crypto.fullHash(workblock + stamp), targetCost: targetCost)
     }
 
+    /// The stamp's value over `material` when it meets `targetCost` in either format, else nil.
+    ///
+    /// LXMF 1.3.2 makes stamps over the material itself (`expand_rounds=0`) and still accepts the older
+    /// expanded workblock (LXMessage.py:295-309, LXStamper.py:29-58), checking the new format first as
+    /// here. That order also makes a new-format stamp cost one SHA-256 and no workblock. We still
+    /// GENERATE the expanded format: every released LXMF accepts it, and 1.3.0 and older accept nothing else.
+    static func acceptedValue(stamp: Data, material: Data, targetCost: Double, expandRounds: Int) -> Double? {
+        let plain = Crypto.fullHash(material + stamp)
+        if hashValid(plain, targetCost: targetCost) { return NetworkStamp.value(hash: plain) }
+        let expanded = Crypto.fullHash(stampWorkblock(material: material, expandRounds: expandRounds) + stamp)
+        return hashValid(expanded, targetCost: targetCost) ? NetworkStamp.value(hash: expanded) : nil
+    }
+
     /// The validity rule on a hash already in hand: `hash <= target(fixedPoint(targetCost))`. False
     /// for a non-finite cost (see the type's note).
     static func hashValid(_ hash: Data, targetCost: Double) -> Bool {
@@ -165,11 +178,11 @@ public enum LXStamper {
     public static let workblockExpandRoundsPeering = 25     // RNS WORKBLOCK_EXPAND_ROUNDS_PEERING
     public static let workblockExpandRoundsPN = 1000        // RNS WORKBLOCK_EXPAND_ROUNDS_PN
 
-    /// Validate a peering key: a stamp over `peeringId` with the short (25-round) workblock
-    /// (RNS LXStamper.validate_peering_key).
+    /// Validate a peering key: a stamp over `peeringId`, plain or with the short (25-round) workblock
+    /// (LXMF 1.3.2 LXStamper.validate_peering_key; see `acceptedValue`).
     public static func validatePeeringKey(peeringId: Data, peeringKey: Data, targetCost: Double) -> Bool {
-        stampValid(stamp: peeringKey, targetCost: targetCost,
-                   workblock: stampWorkblock(material: peeringId, expandRounds: workblockExpandRoundsPeering))
+        acceptedValue(stamp: peeringKey, material: peeringId, targetCost: targetCost,
+                      expandRounds: workblockExpandRoundsPeering) != nil
     }
 
     /// Generate a peering key: search random 32-byte stamps until one is valid for `targetCost` over
@@ -218,7 +231,8 @@ public enum LXStamper {
         /// The stamp is worth `value` (`stampValue`, on the 1/256 grid), which does not meet the
         /// cost asked. One workblock was derived.
         case underCost(value: Double)
-        /// The stamp meets the cost asked: what `validatePnStamp` returns. One workblock was derived.
+        /// The stamp meets the cost asked: what `validatePnStamp` returns. One workblock was derived for
+        /// an expanded stamp, none for a new-format one.
         case valid(transientId: Data, lxmfData: Data, value: Double, stamp: Data)
     }
 
@@ -235,10 +249,20 @@ public enum LXStamper {
         let lxmfData = Data(transientData.dropLast(stampSize))
         let stamp = Data(transientData.suffix(stampSize))
         let transientId = Crypto.fullHash(lxmfData)
+        // The new format first (see `acceptedValue`). When neither is valid, the value reported is the
+        // higher of the two: we cannot tell which format the sender aimed at, and the one it aimed at is
+        // the one it came closer to (a miss in the other is a value of about 0).
+        let plain = Crypto.fullHash(transientId + stamp)
+        if hashValid(plain, targetCost: targetCost) {
+            return .valid(transientId: transientId, lxmfData: lxmfData, value: NetworkStamp.value(hash: plain),
+                          stamp: stamp)
+        }
         let wb = stampWorkblock(material: transientId, expandRounds: workblockExpandRoundsPN)
         let hash = Crypto.fullHash(wb + stamp)
         let value = NetworkStamp.value(hash: hash)
-        guard hashValid(hash, targetCost: targetCost) else { return .underCost(value: value) }
+        guard hashValid(hash, targetCost: targetCost) else {
+            return .underCost(value: max(value, NetworkStamp.value(hash: plain)))
+        }
         return .valid(transientId: transientId, lxmfData: lxmfData, value: value, stamp: stamp)
     }
 }

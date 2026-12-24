@@ -97,7 +97,7 @@ private func makeStore(_ pnIdentity: Identity, peeringCost: Double = 0, targetSt
             #expect(announced.targetStampCost == store.state.node.store.targetStampCost)
             #expect(announced.stampCostFlexibility == 0)
             #expect(announced.peeringCost == store.state.peeringCost)
-            #expect(announced.metadata == .map([]))
+            #expect(announced.metadata == PNAnnounce.implementationMetadata, "LXMF 1.3.2 refuses a node announce without it")
         }
     }
 }

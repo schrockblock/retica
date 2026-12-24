@@ -122,6 +122,11 @@ public struct LinkPlane {
         /// the link (`ACCEPT_NONE`), so the limit from the start is never stricter than reference.
         /// Bounded: one entry per destination whose link open never reached creation.
         public var initiatorResourceLimits: [Data: Int] = [:]
+        /// Stamp a link request to a destination whose link cost we do not know, at
+        /// `NetworkStamp.defaultLinkRequestCost` (RNS `Transport.ALWAYS_STAMP_LRS`, on from 1.6.2). A
+        /// 1.6.2 destination demands that much whether or not we heard its cost (Destination.get_link_cost,
+        /// Link.py:198). Off by default, as in 1.6.0. A host sets it at construction.
+        public var alwaysStampLinkRequests = false
         public init(links: IdentifiedArrayOf<LinkSession.State> = [],
                     registrations: [Data: RequestRegistration] = [:],
                     maxResponderLinks: Int? = 256,
@@ -301,6 +306,7 @@ public struct LinkPlane {
     @Dependency(\.uuid) var uuid
     @Dependency(\.requestResponder) var requestResponder
     @Dependency(\.continuousClock) var clock
+    @Dependency(\.linkKeyStampGenerator) var linkKeyStampGenerator
 
     private enum CancelID: Hashable { case stampSearch(UUID) }
 
@@ -431,9 +437,10 @@ public struct LinkPlane {
                 if let owner { state.linkOwners[newID] = owner }
                 // Reference stamps when `stamp_cost` is truthy (Link.py:313): no cost, or zero, means an
                 // ordinary random key and no search. A negative or NaN cost is met by any key, so it
-                // gets the same. STAMP_LRS is on by default in 1.6.0 and ALWAYS_STAMP_LRS off, so we
-                // never stamp a request to a destination that announced no cost.
-                guard let cost = linkCost, cost > 0 else {
+                // gets the same. No cost known (nil) is stamped at the default only when
+                // `alwaysStampLinkRequests` is on (Link.py:319-320 in 1.6.2); an announced 0 never is.
+                let wanted = linkCost ?? (state.alwaysStampLinkRequests ? NetworkStamp.defaultLinkRequestCost : nil)
+                guard let cost = wanted, cost > 0 else {
                     state.links.append(Self.initiatorLink(id: newID, to: identity,
                                                           destinationHash: destinationHash,
                                                           interfaceID: interfaceID,
@@ -459,15 +466,14 @@ public struct LinkPlane {
                 state.stampingLinks.append(pending)
                 let material = destinationHash + pending.ed25519PublicKey
                 let clock = clock
+                let generator = linkKeyStampGenerator
                 return .run { send in
                     // Whichever ends first: the search, or `linkStampTimeout` (reference's
                     // `stamp_watchdog`, Link.py:348-353). The loser is cancelled; `generateKey` stops
                     // within `searchYieldInterval` rounds of that.
                     let found = await withTaskGroup(of: (privateKey: Data, publicKey: Data)?.self) { group in
                         group.addTask {
-                            guard let key = await NetworkStamp.generateKey(material: material, cost: cost)
-                            else { return nil }
-                            return (key.privateKey, key.publicKey)
+                            await generator.generate(material, cost)
                         }
                         group.addTask {
                             try? await clock.sleep(for: .seconds(NetworkStamp.linkStampTimeout))

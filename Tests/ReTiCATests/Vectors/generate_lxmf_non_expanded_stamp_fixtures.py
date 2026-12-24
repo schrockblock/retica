@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-# Run in the conda `rns-latest` env (rns 1.6.0, lxmf 1.3.0) by absolute path, from this directory:
-#   /Users/ell/opt/anaconda3/envs/rns-latest/bin/python generate_lxmf_non_expanded_stamp_fixtures.py > lxmf_non_expanded_stamp_fixtures.json
+# Run in the conda `rns-162` env (rns 1.6.2, lxmf 1.3.2) by absolute path, from this directory:
+#   /Users/ell/opt/anaconda3/envs/rns-162/bin/python generate_lxmf_non_expanded_stamp_fixtures.py > lxmf_non_expanded_stamp_fixtures.json
 #
-# NON-EXPANDED workblock stamps, and LXMF 1.3.0 rejecting them. RNS.Stamps.generate_stamp(material,
-# cost, no_expand=True, size=32) searches over the raw material as the workblock (no HKDF expansion).
-# LXMF 1.3.0 never produces such a stamp and its validators always expand the workblock, so a
-# non-expanded stamp is refused at the same cost. Every verdict below comes from genuine reference code:
-# RNS.Stamps.generate_stamp / stamp_valid / stamp_value, LXMF.LXStamper.validate_pn_stamp /
-# validate_peering_key / stamp_workblock, and LXMF.LXMessage.validate_stamp. Nothing is hand-rolled.
+# NON-EXPANDED workblock stamps, which LXMF 1.3.2 generates and accepts (its workblock is the raw
+# material, no HKDF expansion) beside the older expanded ones. LXMF 1.3.0 refused them. Also the
+# propagation node announce, which 1.3.2 refuses without an implementation name and a version in its
+# metadata. Every verdict below comes from genuine reference code: RNS.Stamps.generate_stamp / stamp_valid /
+# stamp_value, LXMF.LXStamper.validate_pn_stamp / validate_peering_key / stamp_workblock,
+# LXMF.LXMessage.validate_stamp and LXMF.pn_announce_data_is_valid. Nothing is hand-rolled.
 # Stubs: RNS.Transport.register_destination (network edge only, so Destinations can be built offline).
 #
 # Per kind (message id, transient id, peering id) the generator asserts the stamp is valid against the
 # non-expanded workblock at the cost, and that the EXPANDED value is below the cost (it regenerates
-# otherwise, so the rejection is never an accidental expanded pass).
+# otherwise, so the acceptance is never an accidental expanded pass).
 #
 # Stamps are random, so each run emits different bytes. The committed JSON is one run.
 
@@ -26,6 +26,8 @@ RNS.loglevel = -1
 from RNS import Stamps
 import LXMF
 import LXMF.LXStamper as LXStamper
+import RNS.vendor.umsgpack as msgpack
+from LXMF.LXMF import PN_META_IMPL_NAME, PN_META_VERSION, pn_announce_data_is_valid
 
 COST = 12
 SIZE = LXStamper.STAMP_SIZE
@@ -53,7 +55,7 @@ msg.timestamp = 1700000000.25
 msg.defer_stamp = False
 msg.pack()
 assert msg.stamp is None
-stamp, ne_value, expanded_value = non_expanded_stamp(msg.message_id, LXStamper.WORKBLOCK_EXPAND_ROUNDS)
+stamp, ne_value, expanded_value = non_expanded_stamp(msg.message_id, LXStamper.WORKBLOCK_EXPAND_ROUNDS_LEGACY)
 msg.stamp = stamp
 message = {
     "packed": msg.packed.hex(),
@@ -64,15 +66,15 @@ message = {
     "reference_validate_stamp": msg.validate_stamp(COST),
     "non_expanded_stamp_valid": Stamps.stamp_valid(stamp, COST, msg.message_id),
 }
-assert message["reference_validate_stamp"] is False and message["non_expanded_stamp_valid"] is True
+assert message["reference_validate_stamp"] is True and message["non_expanded_stamp_valid"] is True
 
 # --- propagation-node stamp ---------------------------------------------------------------------------
 # A transient: lxm_data longer than LXMF_OVERHEAD + STAMP_SIZE, so validate_pn_stamp reads it.
 lxm_data = RNS.Identity.full_hash(b"retica-non-expanded-pn") * 5
 transient_id = RNS.Identity.full_hash(lxm_data)
-pn_stamp, pn_ne_value, pn_expanded_value = non_expanded_stamp(transient_id, LXStamper.WORKBLOCK_EXPAND_ROUNDS_PN)
+pn_stamp, pn_ne_value, pn_expanded_value = non_expanded_stamp(transient_id, LXStamper.WORKBLOCK_EXPAND_ROUNDS_PN_LEGACY)
 pn_result = LXStamper.validate_pn_stamp(lxm_data + pn_stamp, COST)
-assert pn_result == (None, None, None, None)
+assert pn_result == (transient_id, lxm_data, pn_ne_value, pn_stamp)
 pn = {
     "lxm_data": lxm_data.hex(),
     "transient_id": transient_id.hex(),
@@ -86,7 +88,7 @@ assert pn["non_expanded_stamp_valid"] is True
 
 # --- peering key --------------------------------------------------------------------------------------
 peering_id = RNS.Identity.full_hash(b"retica-non-expanded-peering")
-pk_stamp, pk_ne_value, pk_expanded_value = non_expanded_stamp(peering_id, LXStamper.WORKBLOCK_EXPAND_ROUNDS_PEERING)
+pk_stamp, pk_ne_value, pk_expanded_value = non_expanded_stamp(peering_id, LXStamper.WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY)
 peering = {
     "peering_id": peering_id.hex(),
     "stamp": pk_stamp.hex(),
@@ -95,7 +97,17 @@ peering = {
     "reference_validate_peering_key": LXStamper.validate_peering_key(peering_id, pk_stamp, COST),
     "non_expanded_stamp_valid": Stamps.stamp_valid(pk_stamp, COST, peering_id),
 }
-assert peering["reference_validate_peering_key"] is False and peering["non_expanded_stamp_valid"] is True
+assert peering["reference_validate_peering_key"] is True and peering["non_expanded_stamp_valid"] is True
+
+# --- propagation node announce ------------------------------------------------------------------------
+def pn_announce(metadata):
+    data = msgpack.packb([False, 1700000000, True, 256, 10240, [16, 3, 18], metadata, [16.0, 3.0, 18.0]])
+    return {"app_data": data.hex(), "reference_valid": pn_announce_data_is_valid(data)}
+
+
+named = pn_announce({PN_META_IMPL_NAME: "ReTiCA", PN_META_VERSION: "1.0"})
+unnamed = pn_announce({})
+assert named["reference_valid"] is True and unnamed["reference_valid"] is False
 
 print(json.dumps({
     "versions": {"rns": RNS.__version__, "lxmf": LXMF.__version__},
@@ -103,4 +115,6 @@ print(json.dumps({
     "message": message,
     "pn": pn,
     "peering": peering,
+    "announce_with_metadata": named,
+    "announce_without_metadata": unnamed,
 }, indent=2))

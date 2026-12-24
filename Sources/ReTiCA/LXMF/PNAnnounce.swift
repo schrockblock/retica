@@ -23,6 +23,14 @@ public struct PNAnnounce: Equatable, Sendable {
     public var peeringCost: Double
     public var metadata: MsgPackValue          // element [6]; empty map by default
 
+    /// The metadata our own nodes announce. LXMF 1.3.2 refuses a node's announce without an
+    /// implementation name (`PN_META_IMPL_NAME`, 0xFE) and a version (`PN_META_VERSION`, 0x00), as
+    /// strings (LXMF.py:260-261, LXMRouter.py:382-383). It only stores and shows the values.
+    public static let implementationMetadata: MsgPackValue = .intMap([
+        .init(0xFE, .string("ReTiCA")),
+        .init(0x00, .string("1.0")),
+    ])
+
     public init(timebase: Int, nodeState: Bool, perTransferLimit: Int, perSyncLimit: Int,
                 targetStampCost: Double, stampCostFlexibility: Double, peeringCost: Double,
                 metadata: MsgPackValue = .map([])) {

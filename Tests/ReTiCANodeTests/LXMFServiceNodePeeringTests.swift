@@ -1025,7 +1025,8 @@ private let asksFour = PNAnnounce(timebase: 1, nodeState: true, perTransferLimit
 private func stampedEntry(_ label: String) async -> (bytes: Data, tid: Data) {
     let core = Data(repeating: 0xD7, count: 16) + Data(label.utf8) + Data(repeating: 0x5E, count: LXMessage.lxmfOverhead)
     let tid = LXMFPropagation.transientId(lxmfData: core)
-    let stamp = await LXStamper.generatePnStamp(transientId: tid, targetCost: 4)!
+    // Valid through its workblock only: the tests here count workblocks (`legacyOnlyPnStamp`).
+    let stamp = await legacyOnlyPnStamp(transientId: tid, targetCost: 4)
     return (core + stamp, tid)
 }
 

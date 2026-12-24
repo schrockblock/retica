@@ -193,7 +193,8 @@ private func container(_ entries: [Data]) -> Data {
     let dest = Data(repeating: 0xAB, count: LXMessage.destinationLength)
     let core = dest + Data("dedup-test-payload".utf8) + pastLengthRule
     let tid = LXMFPropagation.transientId(lxmfData: core)
-    let stamp = await LXStamper.generatePnStamp(transientId: tid, targetCost: 4)!
+    // Valid through its workblock only, so the novel ingest derives one (`legacyOnlyPnStamp`).
+    let stamp = await legacyOnlyPnStamp(transientId: tid, targetCost: 4)
     let stamped = core + stamp
     var store = PropagationStore(targetStampCost: 4)
 

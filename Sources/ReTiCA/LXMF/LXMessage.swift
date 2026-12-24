@@ -169,10 +169,13 @@ public struct LXMessage: Equatable, Sendable {
     /// property (`LXMessage.py:288-289` derives the workblock then checks bits), so this is parity,
     /// not a regression — but anyone sizing an inbound flood should budget it rather than assume a
     /// cheap bit-test.
+    ///
+    /// An LXMF 1.3.2 stamp, made over the message id alone, is accepted first and derives no
+    /// workblock; the cost above is what an expanded or invalid stamp takes (`LXStamper.acceptedValue`).
     public func validateStamp(targetCost: Double) -> Bool {
         guard let stamp else { return false }
-        return LXStamper.stampValid(stamp: stamp, targetCost: targetCost,
-                                    workblock: LXStamper.stampWorkblock(material: hash))
+        return LXStamper.acceptedValue(stamp: stamp, material: hash, targetCost: targetCost,
+                                       expandRounds: LXStamper.workblockExpandRounds) != nil
     }
 
     // MARK: - Stamp tickets (LXMF 1.3.0)

@@ -168,7 +168,8 @@ public struct PNNode {
                                          perSyncLimit: LXMFPropagation.defaultPropagationSyncLimitKB,
                                          targetStampCost: state.node.store.targetStampCost,
                                          stampCostFlexibility: state.node.store.stampCostFlexibility,
-                                         peeringCost: state.peeringCost).packed
+                                         peeringCost: state.peeringCost,
+                                         metadata: PNAnnounce.implementationMetadata).packed
                 // LXMF 1.3.0's propagation link cost (LXMRouter.py:634), on the wire when stamping.
                 return .merge(.send(.endpoint(.registerLocalDestination(d, linkCost: LXMFPropagation.propagationLinkCost))),
                               .send(.endpoint(.announce(destinationHash: d.hash, appData: appData))))

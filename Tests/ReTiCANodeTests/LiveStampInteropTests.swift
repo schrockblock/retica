@@ -127,8 +127,12 @@ private final class LiveNode {
     /// `stampPathRequests` and `stampDestinations` are the host's switches for RNS 1.6 path-request and
     /// announce stamps, set at construction; `destinationValue` is the value our announce stamp is mined to.
     /// `enforceStamps` and `destinationCost` are the switches for enforcing what we receive.
-    init(port: Int, stampPathRequests: Bool = false, stampDestinations: Bool = false,
-         destinationValue: Double = NetworkStamp.defaultDestinationValue,
+    ///
+    /// The defaults are ReTiCaMsgr's: everything we send stamped, as RNS 1.6.2 requires, announces held
+    /// until the stamp is mined (as reference holds them), and nothing enforced on what we receive. The value is 12, which
+    /// the peers accept (peer.py), instead of the app's 25, so a debug build mines it at once.
+    init(port: Int, stampPathRequests: Bool = true, stampDestinations: Bool = true,
+         destinationValue: Double = 12, announceWhileStamping: Bool = false, alwaysStampLinkRequests: Bool = true,
          enforceStamps: Bool = false, destinationCost: Double = NetworkStamp.defaultDestinationCost,
          ratchets: Bool = false, enforceRatchets: Bool = false) async throws {
         let (inbound, accepted, linkFailures) = (self.inbound, self.accepted, self.linkFailures)
@@ -137,6 +141,8 @@ private final class LiveNode {
         initial.node.endpoint.transport.stampPathRequests = stampPathRequests
         initial.node.endpoint.transport.stampDestinations = stampDestinations
         initial.node.endpoint.transport.destinationValue = destinationValue
+        initial.node.endpoint.transport.announceWhileStamping = announceWhileStamping
+        initial.node.endpoint.linkPlane.alwaysStampLinkRequests = alwaysStampLinkRequests
         initial.node.endpoint.transport.enforceStamps = enforceStamps
         initial.node.endpoint.transport.destinationCost = destinationCost
         store = Store(initialState: initial) {
@@ -294,7 +300,7 @@ private final class LiveNode {
         #expect(ourLink() == nil)
         node.store.send(.node(.endpoint(.linkPlane(.openLink(initiatorTo: learned.identity, destinationHash: dest,
                                                               interfaceID: learned.interfaceID, relayNextHop: nil,
-                                                              linkCost: nil)))))
+                                                              linkCost: 0)))))
         #expect(ourLink() != nil, "an unstamped link starts at once")
         // It must leave on its establishment deadline (15 s on TCP) without ever going active.
         var wentActive = false
@@ -369,7 +375,7 @@ private final class LiveNode {
                                                       "--destination-cost", "10", "--reply"])
         defer { peer.stop() }
         _ = try await peer.address()
-        let node = try await LiveNode(port: port, stampDestinations: false, destinationValue: 12)
+        let node = try await LiveNode(port: port, stampDestinations: false)
         defer { node.stop() }
         node.store.send(.node(.announceDelivery))
         let heard = await poll(seconds: 20) { node.inbound.value.contains("hello from the reference peer") ? true : nil }
@@ -382,11 +388,16 @@ private final class LiveNode {
     /// enforcing a destination cost of 10 learns only the stamped peer.
     @Test func anEnforcingReTiCALearnsOnlyTheStampedPeer() async throws {
         let port = nextPort()
+        // Cost 0 here: this peer also relays the other's announce, and a 1.6.2 relay enforces its own
+        // cost at ingress, so at 10 it would drop the weak announce before either of our nodes saw it.
         let stamped = try Peer("enforced-in-stamped", ["--listen", "\(port)", "--announce-every", "3",
-                                                       "--network-stamps"])
+                                                       "--network-stamps", "--destination-cost", "0"])
         defer { stamped.stop() }
         let stampedDest = try await stamped.address()
-        let unstamped = try Peer("enforced-in-plain", ["--connect", "\(port)", "--announce-every", "3"])
+        // Under 1.6.0 this peer sends no stamp. A 1.6.2 node always stamps, so there it mines one of
+        // value 8, below the cost of 10: the same refusal, for a stamp that falls short.
+        let unstamped = try Peer("enforced-in-plain", ["--connect", "\(port)", "--announce-every", "3",
+                                                       "--destination-value", "8"])
         defer { unstamped.stop() }
         let unstampedDest = try await unstamped.address()
 
@@ -436,6 +447,31 @@ private final class LiveNode {
         let log = try #require(await recipient.received(containing: "via the node", within: 60))
         #expect(log.contains("stamp_valid=True"))
         #expect(log.contains("method=3"), "3 is LXMessage.PROPAGATED")
+    }
+}
+
+// Its own suite for its time limit: a stock peer's first announce waits for Python to mine a
+// value-25 stamp, about two minutes on average and longer often enough to matter.
+@Suite(.serialized, .enabled(if: pythonPath != nil), .timeLimit(.minutes(10)))
+@MainActor struct LiveStockPeerTests {
+    /// The case the user reported: a stock RNS 1.6.2 peer (stamps enforced at cost 23.5, its own mined to
+    /// 25) and a node configured as ReTiCaMsgr is, at the real value of 25. The peer replies to the
+    /// first delivery announce it accepts, so its reply proves our announce got through; then our
+    /// message must reach it. Against 1.6.0 the peer neither stamps nor enforces, and this still passes.
+    /// Slow by nature: both sides mine a value-25 stamp (Python about two minutes, us about 16 s
+    /// optimised, about 50 s in a debug build).
+    @Test func aStockPeerAndAnAppConfiguredNodeReachEachOther() async throws {
+        let port = nextPort()
+        let peer = try Peer("stock", ["--listen", "\(port)", "--announce-every", "3", "--reply", "--stock"])
+        defer { peer.stop() }
+        let dest = try await peer.address()
+        let node = try await LiveNode(port: port, destinationValue: NetworkStamp.defaultDestinationValue)
+        defer { node.stop() }
+        let heard = await poll(seconds: 420) { node.inbound.value.contains("hello from the reference peer") ? true : nil }
+        #expect(heard == true, "the peer must accept our announce, stamped at 25")
+        node.send("to a stock peer", to: dest)
+        let log = try #require(await peer.received(containing: "to a stock peer", within: 120))
+        #expect(log.contains("stamp_valid=True"))
     }
 }
 

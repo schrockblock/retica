@@ -9,13 +9,14 @@ import CryptoKit
 /// Network stamps use `expand_rounds=0`, so the workblock is the `material` itself: there is no HKDF
 /// expansion, and one validation is one SHA-256.
 ///
-/// **Hash rates** (Mac figures only, release build, one task, measured as expected rounds over elapsed
-/// time across 60 and 100 searches of the real `generate` / `generateKey` loops, so statistical, about
-/// +/-15%; a phone will differ):
-///   * `generate`    (random 14-byte stamp, one SHA-256 per round): about 790,000 rounds/s
-///   * `generateKey` (fresh X25519 key per round, one SHA-256 per round): about 14,000 rounds/s
-/// So a cost-15.8 stamp (about 57,000 rounds) takes well under a second, cost 23.5 about 15 s, while a
-/// cost-12.5 key takes about 0.4 s and a cost-23.5 key would take about 15 minutes.
+/// **Hash rates** (Mac figures only, one task, measured as expected rounds over elapsed time across 100
+/// to 150 searches of the real loops, so statistical, about +/-15%; a phone will differ):
+///   * `generate` (14-byte counter over a hashed prefix): about 2,100,000 rounds/s optimised, 710,000 in
+///     a debug build (2026-12-23; the earlier loop, a fresh random stamp and a full hash per round,
+///     measured 525,000 optimised the same day). So the default destination value, 25, takes about 16 s
+///     on average, a cost-15.8 path request stamp well under a second.
+///   * `generateKey` (fresh X25519 key per round, one SHA-256 per round): about 14,000 rounds/s, so a
+///     cost-12.5 key takes about 0.4 s and a cost-23.5 key would take about 15 minutes.
 ///
 /// Every search is unbounded (about 2^cost rounds), so each one stops and returns nil as soon as the
 /// enclosing `Task` is cancelled, and yields every `searchYieldInterval` rounds so the cancellation can
@@ -165,12 +166,51 @@ public enum NetworkStamp {
 
     /// Search random 14-byte stamps until one is valid for `cost` over `material`. Nil only if the
     /// enclosing `Task` was cancelled first. `cost` clamps like `fixedPoint(cost:)`.
+    ///
+    /// The material is hashed once and its hash state copied for each candidate. Candidates count up from
+    /// a random 14 bytes instead of being drawn afresh: SHA-256 makes neighbours as independent as random
+    /// ones, so a restarted search still loses no expected work, and only the random start costs a draw.
     public static func generate(material: Data, cost: Double) async -> (stamp: Data, value: Double)? {
-        let found = await search(material: material, cost: cost) { (SecureRandom.bytes(stampLength), ()) }
-        return found.map { ($0.stamp, value(stamp: $0.stamp, material: material)) }
+        let target = [UInt8](target(fixedPoint: fixedPoint(cost: cost)))
+        var prefix = SHA256()
+        prefix.update(data: material)
+        var candidate = [UInt8](SecureRandom.bytes(stampLength))
+        while !Task.isCancelled {
+            if searchBatch(prefix: prefix, candidate: &candidate, target: target) {
+                let stamp = Data(candidate)
+                return (stamp, value(stamp: stamp, material: material))
+            }
+            await Task.yield()
+        }
+        return nil
     }
 
-    /// The loop `generate` and `generateKey` share: draw a candidate, hash `material ‖ stamp`, stop at the
+    /// Rounds `generate` runs between yields: about a millisecond, so a cancellation is prompt and the
+    /// yield is lost in the hashing.
+    private static let stampBatch = 4096
+
+    /// Up to `stampBatch` candidates. True, with `candidate` holding the stamp, once one meets `target`;
+    /// otherwise `candidate` is the next one to try.
+    private static func searchBatch(prefix: SHA256, candidate: inout [UInt8], target: [UInt8]) -> Bool {
+        for _ in 0..<stampBatch {
+            var hasher = prefix
+            candidate.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+            let meets = hasher.finalize().withUnsafeBytes { hash in
+                for i in 0..<32 where hash[i] != target[i] { return hash[i] < target[i] }
+                return true
+            }
+            if meets { return true }
+            var i = candidate.count - 1
+            while i >= 0 {
+                candidate[i] &+= 1
+                if candidate[i] != 0 { break }
+                i -= 1
+            }
+        }
+        return false
+    }
+
+    /// `generateKey`'s loop: draw a candidate, hash `material ‖ stamp`, stop at the
     /// first at or below the target for `cost`. Yields every `searchYieldInterval` rounds and returns nil
     /// as soon as the enclosing `Task` is cancelled.
     private static func search<Extra>(

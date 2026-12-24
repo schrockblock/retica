@@ -45,6 +45,12 @@ private func stamped(_ label: String, valid: Bool = true, other: Bool = false) -
         withUnsafeBytes(of: n.bigEndian) { stamp.append(contentsOf: $0) }
         n += 1
         guard LXStamper.stampValid(stamp: stamp, targetCost: cost, workblock: workblock) == valid else { continue }
+        // LXMF 1.3.2's order checks the stamp over the transient ID itself first, which takes no
+        // workblock, and reports a short stamp at the higher of the two values. So a valid stamp here
+        // must fail that check (it passes through its workblock only, one workblock each), and an
+        // invalid one must be worth no more there than at its workblock (its `value` is what is reported).
+        let plain = NetworkStamp.value(stamp: stamp, material: tid)
+        guard valid ? plain < cost : plain <= LXStamper.stampValue(workblock: workblock, stamp: stamp) else { continue }
         if toSkip > 0 { toSkip -= 1; continue }
         let made = Stamped(bytes: core + stamp, core: core, tid: tid,
                            value: LXStamper.stampValue(workblock: workblock, stamp: stamp))
@@ -212,7 +218,9 @@ private func request(_ items: [PropagationIntake.Item], cost: Double = cost) -> 
         #expect(tooShort == .tooShort && forShort == 0, "refused on its length, before any workblock")
         #expect(LXStamper.validatePnStamp(transientData: short, targetCost: cost) == nil)
         let (longEnough, forLongEnough) = workblocks { LXStamper.assessPnStamp(transientData: shortest, targetCost: 0) }
-        #expect(forLongEnough == 1, "145 bytes is validated")
+        // At cost 0 the check over the transient ID itself, which LXMF 1.3.2 makes first and which
+        // takes no workblock, accepts any stamp: validated, with none derived.
+        #expect(forLongEnough == 0, "145 bytes is validated, by the check that takes no workblock")
         if case .valid = longEnough {} else { Issue.record("at cost 0 every stamp is valid") }
 
         // The cost's two sides, with one stamp.

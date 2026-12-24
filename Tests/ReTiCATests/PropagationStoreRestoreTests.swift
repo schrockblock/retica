@@ -31,8 +31,9 @@ private let day0 = Date(timeIntervalSince1970: 1_700_000_000)
 private func stamped(_ label: String, dest: UInt8 = 0xAA, cost: Double = 4, padding: Int = 0) async -> Data {
     let core = Data(repeating: dest, count: 16) + Data(label.utf8)
         + Data(repeating: 0x5E, count: LXMessage.lxmfOverhead + padding)
-    let stamp = await LXStamper.generatePnStamp(transientId: LXMFPropagation.transientId(lxmfData: core),
-                                                targetCost: cost)!
+    // Valid through its workblock only: the tests here count workblocks (`legacyOnlyPnStamp`).
+    let stamp = await legacyOnlyPnStamp(transientId: LXMFPropagation.transientId(lxmfData: core),
+                                        targetCost: cost)
     return core + stamp
 }
 

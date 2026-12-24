@@ -496,7 +496,8 @@ public struct LXMFServiceNode {
                            stampCostFlexibility: state.pn.store.stampCostFlexibility,
                            // The cost `/offer` validates peering keys at, read from the same
                            // config, so advertised == enforced (lxmd's default 18).
-                           peeringCost: state.peering.config.peeringCost).packed
+                           peeringCost: state.peering.config.peeringCost,
+                           metadata: PNAnnounce.implementationMetadata).packed
             }
 
             /// A remote identity's propagation destination hash: reference's

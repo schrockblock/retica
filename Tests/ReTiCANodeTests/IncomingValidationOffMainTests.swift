@@ -349,6 +349,12 @@ private func stamped(_ label: String, valid: Bool = true, other: Bool = false, s
         withUnsafeBytes(of: n.bigEndian) { stamp.append(contentsOf: $0) }
         n += 1
         guard LXStamper.stampValid(stamp: stamp, targetCost: cost, workblock: workblock) == valid else { continue }
+        // LXMF 1.3.2's order checks the stamp over the transient ID itself first, which takes no
+        // workblock, and reports a short stamp at the higher of the two values. So a valid stamp here
+        // must fail that check (it passes through its workblock only, one workblock each), and an
+        // invalid one must be worth no more there than at its workblock (its `value` is what is reported).
+        let plain = NetworkStamp.value(stamp: stamp, material: tid)
+        guard valid ? plain < cost : plain <= LXStamper.stampValue(workblock: workblock, stamp: stamp) else { continue }
         if toSkip > 0 { toSkip -= 1; continue }
         let made = Stamped(bytes: core + stamp, tid: tid, value: LXStamper.stampValue(workblock: workblock, stamp: stamp))
         fixtures.withValue { $0[key] = made }
@@ -369,8 +375,9 @@ private func own(_ ours: Identity, _ text: String) async throws -> Own {
     let content = Data(text.utf8)
     let message = LXMessage.create(source: Identity(), destinationHash: LXMessage.deliveryHash(identityHash: ours.hash),
                                    timestamp: 1_700_000_000, title: Data("t".utf8), content: content)
-    let (packed, tid) = try #require(await LXMFPropagation.pack(message: message, recipientIdentity: ours,
-                                                                timestamp: 1_700_000_000, stampCost: cost))
+    // Valid through its workblock only: the tests here count workblocks (`legacyOnlyPack`).
+    let (packed, tid) = try #require(await legacyOnlyPack(message: message, recipientIdentity: ours,
+                                                          timestamp: 1_700_000_000, stampCost: cost))
     let entry = try #require(LXMFPropagation.parseContainer(packed)?.entries.first)
     let core = Data(entry.dropLast(LXStamper.stampSize))
     let badTail = try #require((0...255).lazy.map { Data(repeating: UInt8($0), count: LXStamper.stampSize) }

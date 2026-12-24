@@ -128,6 +128,31 @@ private struct FoundKeyCountingEndpoint: Reducer {
         }
     }
 
+    /// RNS 1.6.2 (`ALWAYS_STAMP_LRS`): a destination that announced no cost still demands
+    /// `LR_COST` (Destination.get_link_cost), so with `alwaysStampLinkRequests` an unknown cost is
+    /// paid at 12.5. An announced 0 is still no stamp, and the flag off keeps 1.6.0's behaviour.
+    @Test func alwaysStampingPaysTheDefaultCostWhenNoneIsKnown() async throws {
+        var state = LinkPlane.State()
+        state.alwaysStampLinkRequests = true
+        let store = TestStore(initialState: state) { LinkPlane() } withDependencies: {
+            $0.uuid = .incrementing
+            $0.continuousClock = TestClock()
+            $0.date = .constant(Date(timeIntervalSince1970: 0))
+        }
+        store.exhaustivity = .off
+        await store.send(.openLink(initiatorTo: Identity(), destinationHash: destHash,
+                                   interfaceID: iface, relayNextHop: nil, linkCost: nil))
+        #expect(store.state.stampingLinks.count == 1, "no known cost is searched for")
+        let request = try #require(await nextLinkRequest(store))
+        let ed25519Public = request.payload.dropFirst(32).prefix(32)
+        #expect(NetworkStamp.isValid(stamp: Data(request.payload.prefix(32)), cost: NetworkStamp.defaultLinkRequestCost,
+                                     material: destHash + ed25519Public))
+
+        await store.send(.openLink(initiatorTo: Identity(), destinationHash: Data(repeating: 0x5B, count: 16),
+                                   interfaceID: iface, relayNextHop: nil, linkCost: 0))
+        #expect(store.state.stampingLinks.isEmpty, "an announced 0 is not stamped")
+    }
+
     @Test func aSearchThatTimesOutFailsTheLinkWithoutSendingARequest() async {
         let clock = TestClock()
         let store = makePlane(clock: clock)

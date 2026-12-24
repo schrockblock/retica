@@ -265,6 +265,22 @@ public struct Transport {
         /// `.rehydrateDestinationStamp` (reference persists it, Stamps.py:888-930). A host sets this at
         /// construction, on `TransportEndpoint.State.transport`; there is no action to change it.
         public var stampDestinations = false
+        /// With `stampDestinations` on and no stamp yet, send each announce and path response at once
+        /// WITHOUT a stamp, and again with it once the stamp is found. Off by default: reference holds
+        /// them until then (DIVERGENCE when on).
+        ///
+        /// For a phone. Its first search can outlast a foreground session, and iOS suspends it with the
+        /// app, so holding announces would leave a new user unreachable on every network, including the
+        /// ones that ask for no stamp. An enforcing node ignores the unstamped copy and takes the stamped
+        /// one. The cost is one extra announce per waiting announce, only until the stamp exists, which
+        /// a host that rehydrates it pays once per destination. Announces waiting for the same interface
+        /// replace each other, so the stamped copies do not pile up.
+        public var announceWhileStamping = false
+        /// The second each destination last announced (or answered a path request) unstamped while its
+        /// stamp was being mined. The stamped copy is dated at least one second later: relays keep the
+        /// first of two announces with the same second (`shouldReplace`), and one that asks for no stamp
+        /// would then never pass the stamped copy to an enforcing node behind it.
+        var unstampedAnnounceSeconds: [Data: UInt64] = [:]
         /// The value our announce stamps are mined to (RNS `Transport.DESTINATION_VALUE`). Read through
         /// `Transport.clampedDestinationValue`, which clamps it to 0...`NetworkStamp.stampCostCap` as
         /// reference's config parser does (Reticulum.py:529-531).
@@ -993,7 +1009,10 @@ public struct Transport {
                     let linkCost = state.localLinkCosts[dest.hash] ?? NetworkStamp.defaultLinkRequestCost
                     wireAppData = (appData ?? Data()) + Transport.destinationStampExtension(stamp: stamp, linkCost: linkCost)
                 }
-                let now = UInt64(date.now.timeIntervalSince1970)
+                var now = UInt64(date.now.timeIntervalSince1970)
+                if stamp != nil, let unstamped = state.unstampedAnnounceSeconds[dest.hash], now <= unstamped {
+                    now = unstamped + 1
+                }
                 let randomHash = Announce.randomHash(now: now, randomPrefix: SecureRandom.bytes(5))
                 let payload = Announce.buildPayload(identity: identity, destinationHash: dest.hash,
                                                     nameHash: dest.nameHash, randomHash: randomHash,
@@ -1173,7 +1192,7 @@ public struct Transport {
             // phone. A first send to a new peer waits 21 s in LXMFNode (3 path requests, 7 s apart)
             // before going to the router unstamped, so a path request stuck behind that search
             // risks the send going out unstamped or failing (not measured).
-            // A destination search is memoryless (a fresh random stamp each round,
+            // A destination search is memoryless (each search counts up from a fresh random start,
             // `NetworkStamp.generate`), so restarting it loses no expected work: it costs only the
             // path-request search (at most `pathStampTimeout`). What waits for the destination's stamp
             // stays queued, and its search is picked again once path work has drained. Path responses
@@ -2091,9 +2110,15 @@ public struct Transport {
                             if let stamp = usableStamp(dest, identity, &state) {
                                 return emitPathResponse(dest, identity, on: interfaceID, stamp: stamp, &state)
                             }
-                            return waitForStamp(State.PendingStampedAnnounce(destinationHash: dest.hash,
-                                                                             kind: .pathResponse(interface: interfaceID)),
-                                                &state)
+                            var unstamped = Effect<Action>.none
+                            if state.announceWhileStamping {
+                                unstamped = emitPathResponse(dest, identity, on: interfaceID, stamp: nil, &state)
+                                state.unstampedAnnounceSeconds[dest.hash] = max(state.unstampedAnnounceSeconds[dest.hash] ?? 0, UInt64(date.now.timeIntervalSince1970))
+                            }
+                            return .merge(unstamped,
+                                          waitForStamp(State.PendingStampedAnnounce(
+                                            destinationHash: dest.hash, kind: .pathResponse(interface: interfaceID)),
+                                                       &state))
                         }
                         // (2) We are a relay that has learned + cached a path to the destination →
                         // re-emit the cached announce (verbatim payload, original signature) as a
@@ -2609,6 +2634,13 @@ public struct Transport {
                     return emitAnnounce(dest, identity, appData: appData, interface: interface, quiet: quiet,
                                         stamp: stamp, &state)
                 }
+                // Before the fit check below: an announce too long for a stamp still goes out without one.
+                var unstamped = Effect<Action>.none
+                if state.announceWhileStamping {
+                    unstamped = emitAnnounce(dest, identity, appData: appData, interface: interface, quiet: quiet,
+                                             stamp: nil, &state)
+                    state.unstampedAnnounceSeconds[dest.hash] = max(state.unstampedAnnounceSeconds[dest.hash] ?? 0, UInt64(date.now.timeIntervalSince1970))
+                }
                 // No stamp yet: the announce waits for one (reference `enqueue_stamped_announce`,
                 // Destination.py:297-301). Its sticky app data is captured NOW, so a path response
                 // released ahead of it replays it — but only if the stamped announce will pack, for
@@ -2618,12 +2650,14 @@ public struct Transport {
                 guard announceBytes(dest, identity, appData: announcedAppData,
                                     stamp: Data(count: NetworkStamp.stampLength),
                                     ratchet: ratchetPlaceholder(destinationHash, state), pathResponse: false, state) != nil
-                else { return .none }
+                else { return unstamped }
                 if let appData { state.localAppData[destinationHash] = appData }
-                return waitForStamp(State.PendingStampedAnnounce(destinationHash: destinationHash,
-                                                                 kind: .announce(appData: appData, interface: interface,
-                                                                                 quiet: quiet)),
-                                    &state)
+                return .merge(unstamped,
+                              waitForStamp(State.PendingStampedAnnounce(destinationHash: destinationHash,
+                                                                        kind: .announce(appData: appData,
+                                                                                        interface: interface,
+                                                                                        quiet: quiet)),
+                                           &state))
 
             case let .requestPath(destinationHash):
                 return requestPath(destinationHash, on: nil, &state)

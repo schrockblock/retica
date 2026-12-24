@@ -133,7 +133,7 @@ import ComposableArchitecture
             // 18, not the 0 this node advertised before it answered `/offer`: the announce now
             // carries the cost its `/offer` validates keys at, lxmd's default (LXMRouter.py:63).
             #expect(announced.peeringCost == 18)
-            #expect(announced.metadata == .map([]))
+            #expect(announced.metadata == PNAnnounce.implementationMetadata, "LXMF 1.3.2 refuses a node announce without it")
         }
     }
 }
@@ -1539,8 +1539,9 @@ import ComposableArchitecture
     // A genuinely stamped entry: the pre-scan must be able to accept it, or the replay never stores.
     let core = Data(repeating: 0xAA, count: LXMessage.destinationLength) + Data("replay-offer".utf8)
         + Data(repeating: 0x5E, count: LXMessage.lxmfOverhead)          // past the 144-byte length rule
-    let stamp = await LXStamper.generatePnStamp(
-        transientId: LXMFPropagation.transientId(lxmfData: core), targetCost: 4)!
+    // Valid through its workblock only, so the first offer derives one (`legacyOnlyPnStamp`).
+    let stamp = await legacyOnlyPnStamp(
+        transientId: LXMFPropagation.transientId(lxmfData: core), targetCost: 4)
     let container = LXMFPropagation.container(timestamp: 1700000000.5, entries: [core + stamp])
 
     await store.send(.registerPropagation)
@@ -1590,8 +1591,9 @@ import ComposableArchitecture
     let linkID = Data(repeating: 0xC2, count: 16)
     let message = LXMessage.create(source: Identity(), destinationHash: ours, timestamp: 1700000000.5,
                                    title: Data("t".utf8), content: Data("replayed to us".utf8))
-    let (container, tid) = try #require(await LXMFPropagation.pack(message: message, recipientIdentity: identity,
-                                                                   timestamp: 1700000000.5, stampCost: 4))
+    // Valid through its workblock only, so the first offer derives one (`legacyOnlyPack`).
+    let (container, tid) = try #require(await legacyOnlyPack(message: message, recipientIdentity: identity,
+                                                             timestamp: 1700000000.5, stampCost: 4))
 
     await store.send(.registerPropagation)
     await store.send(.client(.endpoint(.delegate(.linkEstablished(linkID: linkID,
